@@ -2236,28 +2236,26 @@ unset CLAUDE_SECURESTORAGE_CONFIG_DIR
 apply_common_antitelemetry
 
 if [[ "$PROFILE_KIND" == "magpie" ]]; then
-  # Reject CLI flags that can bypass ~/.claude/settings.json Magpie routing
-  for a in "$@"; do
-    case "$a" in
-      --bare|--settings|--settings=*|--setting-sources|--setting-sources=*)
-        printf '已阻止启动：Magpie 模式禁止使用 %s（可能绕过本地 Magpie 路由导致直连 Anthropic）。\n' "$a" >&2
-        exit 1
-        ;;
-    esac
-  done
+  # Frontend Magpie sessions only talk to loopback Magpie (ANTHROPIC_BASE_URL pinned below,
+  # all external egress sinkholed to 127.0.0.1:9 + LuLu *:* Block). Do NOT reject normal
+  # frontend CLI flags such as --setting-sources=user,project,local passed by Orca / IDEs
+  # when invoking Magpie models; Claude official account backends are strictly isolated above.
 
-  magpie_url=$(/usr/bin/osascript -l JavaScript -e '
-    ObjC.import("Foundation");
-    var p = $.NSHomeDirectory().js + "/.claude/settings.json";
-    var raw = $.NSString.stringWithContentsOfFileEncodingError(p, $.NSUTF8StringEncoding, null);
-    if (!raw || raw.isNil()) {{ ""; }}
-    else {{
-      try {{
-        var obj = JSON.parse(raw.js);
-        (obj && obj.env && obj.env.ANTHROPIC_BASE_URL) ? String(obj.env.ANTHROPIC_BASE_URL).trim() : "";
-      }} catch (e) {{ ""; }}
-    }}
-  ' 2>/dev/null || true)
+  magpie_url=$(/usr/bin/osascript -l JavaScript - "$HOME/.claude/settings.json" <<'JXA' 2>/dev/null || true
+function run(argv) {{
+  ObjC.import("Foundation");
+  var p = String(argv[0] || "");
+  var raw = $.NSString.stringWithContentsOfFileEncodingError(p, $.NSUTF8StringEncoding, null);
+  if (!raw || raw.isNil()) return "";
+  try {{
+    var obj = JSON.parse(raw.js);
+    return (obj && obj.env && obj.env.ANTHROPIC_BASE_URL) ? String(obj.env.ANTHROPIC_BASE_URL).trim() : "";
+  }} catch (e) {{
+    return "";
+  }}
+}}
+JXA
+  )
 
   if [[ -z "$magpie_url" || ! "$magpie_url" =~ ^https?://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/|$) ]]; then
     printf '已阻止启动：当前为 Magpie 共存模式，但 ~/.claude/settings.json 未检测到指向本机 (127.0.0.1/localhost) 的 Magpie 配置。\n为防止暴露本机真实 IP，已拒绝直连启动。\n' >&2
@@ -2470,6 +2468,32 @@ mod tests {
                 "Expected require_lulu_active to pass and fail on closed port 19999, got: {err_text}"
             );
         }
+
+        // 6. Frontend Magpie mode MUST NOT falsely block normal CLI flags like --setting-sources=user,project,local
+        //    passed by Orca / IDE integrations for Magpie models (it should reach the loopback Magpie check instead).
+        fs::create_dir_all(fake_hub.join("runtime/profiles")).unwrap();
+        fs::write(
+            fake_hub.join("runtime/profiles/magpie.sh"),
+            "PROFILE_ID='magpie'\nPROFILE_NAME='Magpie'\nPROFILE_ALIAS='magpie'\nPROFILE_KIND='magpie'\n",
+        )
+        .unwrap();
+        fs::write(fake_hub.join("runtime/default-account"), "magpie\n").unwrap();
+        let out_magpie_flags = Command::new(&shim_path)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", &fake_home)
+            .args(["--setting-sources=user,project,local", "--model", "mosshub/gpt-6.2-sol"])
+            .output()
+            .unwrap();
+        let magpie_flags_err = String::from_utf8_lossy(&out_magpie_flags.stderr);
+        assert!(
+            !magpie_flags_err.contains("禁止使用"),
+            "Magpie frontend must not falsely block --setting-sources=user,project,local, got: {magpie_flags_err}"
+        );
+        assert!(
+            magpie_flags_err.contains("未检测到指向本机"),
+            "Expected Magpie frontend to proceed to loopback settings verification, got: {magpie_flags_err}"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
