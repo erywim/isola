@@ -15,7 +15,6 @@ import {
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
-  Square,
   Terminal,
   Trash2,
   UserPlus,
@@ -61,8 +60,6 @@ interface Props {
   onTerminateMagpieBindingSessions: (bindingId: string) => Promise<void>;
   onDismissPendingLogin: () => Promise<void>;
   onStartOrReload: () => Promise<void>;
-  onStopEngine: () => Promise<void>;
-  onToggleAutostart: (enabled: boolean) => Promise<void>;
   onOpenLoginItems: () => Promise<void>;
   onCreateAccount: (input: {
     name: string;
@@ -122,8 +119,6 @@ export const AccountsView: React.FC<Props> = ({
   onTerminateMagpieBindingSessions,
   onDismissPendingLogin,
   onStartOrReload,
-  onStopEngine,
-  onToggleAutostart,
   onOpenLoginItems,
   onCreateAccount,
   onUpdateAccount,
@@ -301,11 +296,10 @@ export const AccountsView: React.FC<Props> = ({
     }
   };
 
-  const handleEngineToggle = async (action: "start" | "stop") => {
+  const handleEngineReload = async () => {
     setEngineBusy(true);
     try {
-      if (action === "start") await onStartOrReload();
-      else await onStopEngine();
+      await onStartOrReload();
     } finally {
       setEngineBusy(false);
     }
@@ -519,13 +513,11 @@ export const AccountsView: React.FC<Props> = ({
             </span>
             <span className="text-[12px] text-[#86868b] tabular-nums">
               {engine?.running
-                ? `${listeningCount} 个端口监听${engine.failClosedVerified ? " · 严格断网" : ""}${
-                    engine.autostartInstalled &&
-                    engine.autostartLoaded &&
-                    !engine.autostartDisabledBySystem
-                      ? " · 开机常驻"
-                      : " · 退出界面不断网"
-                  }`
+                ? listeningCount > 0
+                  ? `${listeningCount} 个端口监听${engine.failClosedVerified ? " · 严格断网" : ""} · 开机常驻`
+                  : hasAnyBoundNode
+                  ? "后台待命 · 点击启用绑定端口"
+                  : "开机后台常驻待命 · 绑定节点后自动接管"
                 : hasAnyBoundNode
                 ? "点击启动即可生效"
                 : "请先绑定节点"}
@@ -534,92 +526,44 @@ export const AccountsView: React.FC<Props> = ({
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          {engine?.autostartDisabledBySystem ? (
+          {engine?.autostartInstalled &&
+            engine?.autostartLoaded &&
+            !engine?.autostartDisabledBySystem && (
+              <button
+                onClick={async () => {
+                  setAutostartBusy(true);
+                  try {
+                    await onOpenLoginItems();
+                  } finally {
+                    setAutostartBusy(false);
+                  }
+                }}
+                disabled={autostartBusy}
+                className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100/80 text-emerald-700 text-[12.5px] font-medium disabled:opacity-50"
+                title="已获 macOS 开机自启权限并由系统后台常驻托管（退出界面不中断 Claude）；点击可查看系统「登录项与扩展」"
+              >
+                {autostartBusy ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Power className="w-3.5 h-3.5" />
+                )}
+                开机自启已开
+              </button>
+            )}
+
+          {engine?.running && listeningCount > 0 ? (
             <button
-              onClick={async () => {
-                setAutostartBusy(true);
-                try {
-                  await onOpenLoginItems();
-                } finally {
-                  setAutostartBusy(false);
-                }
-              }}
-              disabled={autostartBusy}
-              className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[12.5px] font-medium disabled:opacity-50"
-              title="macOS 后台自启权限被关闭，点击打开「登录项与扩展」重新允许"
+              onClick={handleEngineReload}
+              disabled={engineBusy}
+              className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-black/[0.04] hover:bg-black/[0.08] text-[12.5px] font-medium text-[#1d1d1f]"
+              title="热重载 sing-box 配置（后台常驻不中断）"
             >
-              {autostartBusy ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Power className="w-3.5 h-3.5" />
-              )}
-              允许后台自启
-            </button>
-          ) : engine?.autostartInstalled && engine?.autostartLoaded ? (
-            <button
-              onClick={async () => {
-                setAutostartBusy(true);
-                try {
-                  await onToggleAutostart(false);
-                } finally {
-                  setAutostartBusy(false);
-                }
-              }}
-              disabled={autostartBusy}
-              className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100/80 text-emerald-700 text-[12.5px] font-medium disabled:opacity-50"
-              title="已由 macOS LaunchAgent 托管：开机自动启动 sing-box，关闭或退出本软件不中断 Claude；点击可取消开机自启"
-            >
-              {autostartBusy ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Power className="w-3.5 h-3.5" />
-              )}
-              开机自启已开
+              <RefreshCw className={`w-3.5 h-3.5 ${engineBusy ? "animate-spin" : ""}`} />
+              重载
             </button>
           ) : (
             <button
-              onClick={async () => {
-                setAutostartBusy(true);
-                try {
-                  await onToggleAutostart(true);
-                } finally {
-                  setAutostartBusy(false);
-                }
-              }}
-              disabled={autostartBusy || !hasAnyBoundNode}
-              className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-black/[0.04] hover:bg-black/[0.08] text-[12.5px] font-medium text-[#424245] disabled:opacity-40"
-              title="注册 macOS 开机自启（LaunchAgent）：开机自动拉起 sing-box，无需打开本软件"
-            >
-              {autostartBusy ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Power className="w-3.5 h-3.5 text-[#6e6e73]" />
-              )}
-              开启开机自启
-            </button>
-          )}
-          {engine?.running ? (
-            <>
-              <button
-                onClick={() => handleEngineToggle("start")}
-                disabled={engineBusy}
-                className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-black/[0.04] hover:bg-black/[0.08] text-[12.5px] font-medium text-[#1d1d1f]"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${engineBusy ? "animate-spin" : ""}`} />
-                重载
-              </button>
-              <button
-                onClick={() => handleEngineToggle("stop")}
-                disabled={engineBusy}
-                className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg hover:bg-rose-50 text-[#6e6e73] hover:text-rose-600 text-[12.5px] font-medium"
-              >
-                <Square className="w-3.5 h-3.5" />
-                停止
-              </button>
-            </>
-          ) : (
-            <button
-              onClick={() => handleEngineToggle("start")}
+              onClick={handleEngineReload}
               disabled={engineBusy || !hasAnyBoundNode}
               className="btn-press inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[12.5px] font-medium disabled:opacity-40"
             >
@@ -628,7 +572,7 @@ export const AccountsView: React.FC<Props> = ({
               ) : (
                 <Play className="w-3.5 h-3.5" />
               )}
-              启动引擎
+              {engine?.running ? "启用绑定端口" : "启动引擎"}
             </button>
           )}
 

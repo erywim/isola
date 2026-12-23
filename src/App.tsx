@@ -399,6 +399,7 @@ export function App() {
           showAutostartGate || !engineChecked ? "pointer-events-none select-none" : ""
         }`}
         aria-hidden={showAutostartGate || !engineChecked}
+        inert={showAutostartGate || !engineChecked}
       >
         <div>
           {/* Traffic lights safe spacing + Minimal Brand */}
@@ -496,6 +497,7 @@ export function App() {
           showAutostartGate || !engineChecked ? "pointer-events-none select-none" : ""
         }`}
         aria-hidden={showAutostartGate || !engineChecked}
+        inert={showAutostartGate || !engineChecked}
       >
         {/* Clean Single-Line Sticky Header */}
         <header className="mac-header drag-region px-7 h-14 border-b border-black/[0.05] shrink-0 flex items-center justify-between">
@@ -636,25 +638,6 @@ export function App() {
                   showToast(true, "sing-box 多账号代理引擎已启动", detail);
                 } catch (err) {
                   showToast(false, "启动代理引擎失败", String(err));
-                }
-              }}
-              onStopEngine={async () => {
-                try {
-                  const eng = await api.stopEngine();
-                  setEngine(eng);
-                  await refreshAll();
-                  showToast(true, "代理引擎已停止");
-                } catch (err) {
-                  showToast(false, "停止代理引擎失败", String(err));
-                }
-              }}
-              onToggleAutostart={async (enabled) => {
-                try {
-                  const res = await api.setSingboxAutostart(enabled);
-                  showToast(res.ok, res.message, res.detail);
-                  await refreshAll();
-                } catch (err) {
-                  showToast(false, enabled ? "开启开机自启失败" : "关闭开机自启失败", String(err));
                 }
               }}
               onOpenLoginItems={async () => {

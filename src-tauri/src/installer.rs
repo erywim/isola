@@ -19,9 +19,9 @@ use crate::models::{
     FullDiagnosticReport, PreflightItem, PreflightReport,
 };
 use crate::singbox::{
-    build_multi_account_config, find_singbox_binary, get_singbox_version,
+    build_multi_account_or_standby_config, find_singbox_binary, get_singbox_version,
     is_launch_agent_disabled_by_system, is_launch_agent_loaded, probe_http_proxy,
-    verify_fail_closed, SingboxManager,
+    verify_fail_closed, verify_standby_fail_closed, SingboxManager,
 };
 use crate::storage::{
     atomic_write, count_unimported_legacy_nodes, ensure_hub_dirs, find_legacy_config_path,
@@ -1335,7 +1335,7 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
         });
     }
 
-    // 11. Login Autostart (LaunchAgent — sing-box stays alive after closing app & boots automatically!)
+    // 11. Login Autostart (LaunchAgent — mandatory so sing-box boots automatically & survives app exit!)
     let plist_exists = launch_agent_path().is_file();
     let btm_disabled = is_launch_agent_disabled_by_system();
     if is_autostart_enabled() && !btm_disabled {
@@ -1343,35 +1343,35 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
             id: "autostart".into(),
             title: "11. 开机后台自启 sing-box (LaunchAgent)".into(),
             status: CheckStatus::Ok,
-            detail: "已注册 macOS LaunchAgent（RunAtLoad + KeepAlive），开机登录自动启动，关闭或退出本软件后 sing-box 依然常驻不断网。".into(),
-            action_id: Some("disable_autostart".into()),
-            action_label: Some("关闭开机自启".into()),
-            secondary_action_id: Some("open_login_items_settings".into()),
-            secondary_action_label: Some("查看系统权限".into()),
+            detail: "已获 macOS 开机自启权限并由 LaunchAgent 常驻托管（RunAtLoad + KeepAlive），开机自动启动，关闭或退出本软件不中断 Claude。".into(),
+            action_id: Some("open_login_items_settings".into()),
+            action_label: Some("查看系统权限".into()),
+            secondary_action_id: None,
+            secondary_action_label: None,
         });
     } else if btm_disabled {
         items.push(PreflightItem {
             id: "autostart".into(),
             title: "11. 开机后台自启 sing-box (LaunchAgent)".into(),
-            status: CheckStatus::Warning,
-            detail: "macOS 系统设置中禁用了后台自启权限：请点右侧打开「通用 → 登录项与扩展 → 允许在后台」，开启 Claude Proxy Hub 后再点重新注册。".into(),
+            status: CheckStatus::Missing,
+            detail: "macOS 系统设置中禁用了后台自启权限：请在「通用 → 登录项与扩展 → 允许在后台」开启 Claude Proxy Hub。".into(),
             action_id: Some("open_login_items_settings".into()),
             action_label: Some("打开系统自启权限".into()),
             secondary_action_id: Some("enable_autostart".into()),
-            secondary_action_label: Some("重新注册".into()),
+            secondary_action_label: Some("重新检测".into()),
         });
     } else {
         items.push(PreflightItem {
             id: "autostart".into(),
             title: "11. 开机后台自启 sing-box (LaunchAgent)".into(),
-            status: CheckStatus::Warning,
+            status: CheckStatus::Missing,
             detail: if plist_exists {
                 "检测到自启配置文件但尚未向系统注册加载，点击一键注册使其开机自启且关闭软件不断网。".into()
             } else {
                 "尚未开启开机自启。开启后重启 Mac 登录即自动拉起 sing-box，关掉本软件也不会中断 Claude。".into()
             },
             action_id: Some("enable_autostart".into()),
-            action_label: Some("开启开机自启".into()),
+            action_label: Some("一键开启开机自启".into()),
             secondary_action_id: Some("open_login_items_settings".into()),
             secondary_action_label: Some("登录项设置".into()),
         });
@@ -2384,9 +2384,17 @@ pub fn set_autostart_launch_agent(
     let cfg_path = singbox_config_path();
     let log_path = crate::storage::singbox_log_path();
 
-    // Auto-build & validate live config.json right from current state if missing or outdated
-    let cfg_val = build_multi_account_config(state, Some(&log_path))?;
-    if !verify_fail_closed(&cfg_val) {
+    // Auto-build & validate live config.json right from current state;
+    // when no account is bound yet (e.g. first launch behind mandatory autostart gate),
+    // safely initialize with a strictly fail-closed 0-port standby config so LaunchAgent
+    // can be registered and verified immediately with zero deadlock!
+    let (cfg_val, is_standby) = build_multi_account_or_standby_config(state, Some(&log_path))?;
+    let verified = if is_standby {
+        verify_standby_fail_closed(&cfg_val)
+    } else {
+        verify_fail_closed(&cfg_val)
+    };
+    if !verified {
         return Err("安全拦截：生成的配置未通过 fail-closed 校验，已中止注册自启。".to_string());
     }
     let staged = hub_root()
@@ -2508,15 +2516,30 @@ pub fn set_autostart_launch_agent(
     // Wait up to 3s for launchd-managed sing-box to come online
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while std::time::Instant::now() < deadline {
-        if manager.status(state).running {
+        if is_launch_agent_loaded() && manager.status(state).running {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(120));
     }
 
+    if is_launch_agent_disabled_by_system() || !is_launch_agent_loaded() {
+        let _ = open_login_items_settings();
+        return Ok(ActionFeedback {
+            ok: false,
+            message: "尚未获取到系统后台自启权限，请在刚打开的系统设置中开启".into(),
+            detail: Some(
+                "请在「通用 → 登录项与扩展 → 允许在后台」中开启 Claude Proxy Hub，开启后界面会自动检测并解锁。".into(),
+            ),
+        });
+    }
+
     Ok(ActionFeedback {
         ok: true,
-        message: "已开启 macOS 开机自启并交由系统后台常驻（LaunchAgent）".into(),
+        message: if is_standby {
+            "已开启开机自启（后台待命已就绪，导入节点后自动接管）".into()
+        } else {
+            "已开启 macOS 开机自启并交由系统后台常驻（LaunchAgent）".into()
+        },
         detail: Some(
             "重启 Mac 登录会自动启动 sing-box；现在你可以随时关闭或退出本软件，sing-box 会继续后台运行不中断 Claude。".into(),
         ),
