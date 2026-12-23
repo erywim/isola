@@ -49,16 +49,17 @@ use crate::models::{
     AccountKind, AccountProfile, AccountRuntimeInfo, ActionFeedback, AppState, BatchImportResult,
     BrowserMode, CustomCheckerSite, EngineStatus, FullDiagnosticReport, LegacyImportResult,
     MagpieAccountBinding, MagpieBridgeStatus, MultiAccountAuditReport, NodeProbeResult,
-    PendingLoginUrl, PreflightReport, SecurityGuardReport,
+    PendingLoginUrl, PreflightReport, Protocol, SecurityGuardReport,
 };
-use crate::parser::{parse_link, parse_links_batch};
+use crate::parser::{build_residential_proxy_node, parse_link, parse_links_batch};
 use crate::singbox::{
-    auto_resolve_port_conflicts, probe_node_ephemeral, read_log_tail, restricted_region_name,
+    auto_resolve_port_conflicts, check_url_via_local_proxy, is_live_config_in_sync,
+    probe_node_ephemeral, read_log_tail, restricted_region_name, switch_residential_protocol,
     terminate_inspector_process, SingboxManager,
 };
 use crate::storage::{
-    allocate_port, home_dir, hub_root, import_legacy_nodes_from_claude_proxy, is_port_listening,
-    load_state, save_state, shim_bin_path,
+    allocate_port, allocate_socks_port, home_dir, hub_root, import_legacy_nodes_from_claude_proxy,
+    is_port_listening, load_state, save_state, shim_bin_path,
 };
 
 #[derive(Default)]
@@ -263,9 +264,81 @@ pub struct UpdateAccountInput {
 pub struct UpdateNodeInput {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub protocol: Option<Protocol>,
     pub detour_enabled: bool,
     pub detour_host: String,
     pub detour_port: u16,
+    #[serde(default)]
+    pub local_socks_enabled: Option<bool>,
+    #[serde(default)]
+    pub local_socks_port: Option<u16>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddResidentialNodeInput {
+    pub name: Option<String>,
+    pub protocol: Protocol,
+    pub server: String,
+    pub server_port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    #[serde(default)]
+    pub use_tls: bool,
+    #[serde(default)]
+    pub detour_enabled: bool,
+    #[serde(default)]
+    pub detour_host: String,
+    #[serde(default)]
+    pub detour_port: u16,
+    #[serde(default)]
+    pub local_socks_enabled: bool,
+    #[serde(default)]
+    pub local_socks_port: Option<u16>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportBatchOptions {
+    #[serde(default)]
+    pub default_detour_for_proxy: bool,
+    #[serde(default)]
+    pub detour_host: Option<String>,
+    #[serde(default)]
+    pub detour_port: Option<u16>,
+    #[serde(default)]
+    pub enable_local_socks: bool,
+}
+
+fn validate_custom_socks_port(
+    state: &AppState,
+    ignore_node_id: Option<&str>,
+    port: u16,
+) -> Result<u16, String> {
+    if port < 1024 {
+        return Err(format!("本地 SOCKS5 端口必须在 1024-65535 之间（收到 {port}）"));
+    }
+    let collide_acc = state
+        .accounts
+        .iter()
+        .any(|a| a.local_port == Some(port));
+    let collide_mb = state
+        .magpie_bindings
+        .iter()
+        .any(|b| b.local_port == Some(port));
+    let collide_slot = state
+        .magpie_signin_slot
+        .as_ref()
+        .map(|s| s.local_port == port)
+        .unwrap_or(false);
+    let collide_node = state.nodes.iter().any(|n| {
+        ignore_node_id.map(|id| n.id != id).unwrap_or(true) && n.local_socks_port == Some(port)
+    });
+    if collide_acc || collide_mb || collide_slot || collide_node {
+        return Err(format!("端口 {port} 已被本软件内其他账号或节点占用，请换一个端口"));
+    }
+    Ok(port)
 }
 
 /// Propagate reload failures loudly instead of swallowing them (prevents silent stale-IP routing!).
@@ -282,7 +355,11 @@ fn auto_reload_if_running(mgr: &ManagedState, snapshot: &AppState) -> Result<(),
                 .magpie_signin_slot
                 .as_ref()
                 .map(|s| s.expires_at_unix > now_unix)
-                .unwrap_or(false);
+                .unwrap_or(false)
+            || snapshot
+                .nodes
+                .iter()
+                .any(|n| n.local_socks_enabled && n.local_socks_port.is_some());
         if has_bound || crate::singbox::is_launch_agent_loaded() {
             mgr.singbox.start_or_reload(snapshot).map(|_| ())
         } else {
@@ -356,18 +433,438 @@ fn get_logs(max_lines: Option<usize>) -> Vec<String> {
 #[tauri::command]
 fn import_nodes_batch(
     raw_text: String,
+    options: Option<ImportBatchOptions>,
     mgr: State<'_, ManagedState>,
 ) -> Result<BatchImportResult, String> {
-    let (imported, errors) = parse_links_batch(&raw_text);
-    if !imported.is_empty() {
+    let opts = options.unwrap_or_default();
+    let detour_host = validate_detour_host(opts.detour_host.as_deref().unwrap_or("127.0.0.1"))?;
+    let detour_port = opts.detour_port.filter(|p| *p > 0).unwrap_or(7897);
+
+    let (mut imported, errors) = parse_links_batch(&raw_text);
+    let mut need_reload = false;
+    let snapshot_opt = if !imported.is_empty() {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
-        guard.nodes.extend(imported.clone());
+        for node in &mut imported {
+            if matches!(node.protocol, Protocol::Http | Protocol::Socks) && opts.default_detour_for_proxy {
+                node.detour_enabled = true;
+                node.detour_host = detour_host.clone();
+                node.detour_port = detour_port;
+            }
+            if opts.enable_local_socks {
+                let port = allocate_socks_port(&guard)?;
+                node.local_socks_enabled = true;
+                node.local_socks_port = Some(port);
+                need_reload = true;
+            }
+            guard.nodes.push(node.clone());
+        }
         save_state(&guard)?;
+        Some(guard.clone())
+    } else {
+        None
+    };
+
+    if need_reload {
+        if let Some(snapshot) = snapshot_opt {
+            // Immediately expose the newly requested local SOCKS5 ports on sing-box; propagate any error loudly!
+            mgr.singbox.start_or_reload(&snapshot)?;
+        }
     }
+
     Ok(BatchImportResult {
         imported: imported.iter().map(|n| n.redacted()).collect(),
         errors,
     })
+}
+
+#[tauri::command]
+fn add_residential_node(
+    input: AddResidentialNodeInput,
+    mgr: State<'_, ManagedState>,
+) -> Result<AppState, String> {
+    let detour_host = validate_detour_host(if input.detour_host.trim().is_empty() {
+        "127.0.0.1"
+    } else {
+        &input.detour_host
+    })?;
+    let detour_port = if input.detour_port == 0 {
+        7897
+    } else {
+        input.detour_port
+    };
+
+    let (snapshot, need_start_socks) = {
+        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let socks_port = if input.local_socks_enabled {
+            match input.local_socks_port {
+                Some(p) if p > 0 => Some(validate_custom_socks_port(&guard, None, p)?),
+                _ => Some(allocate_socks_port(&guard)?),
+            }
+        } else {
+            None
+        };
+        let node = build_residential_proxy_node(
+            input.name,
+            input.protocol,
+            &input.server,
+            input.server_port,
+            input.username.as_deref(),
+            input.password.as_deref(),
+            input.use_tls,
+            input.detour_enabled,
+            detour_host,
+            detour_port,
+            input.local_socks_enabled,
+            socks_port,
+        )?;
+        guard.nodes.push(node);
+        save_state(&guard)?;
+        (guard.clone(), input.local_socks_enabled)
+    };
+
+    if need_start_socks {
+        mgr.singbox.start_or_reload(&snapshot)?;
+    } else {
+        auto_reload_if_running(&mgr, &snapshot)?;
+    }
+    Ok(snapshot.redacted_for_ui())
+}
+
+#[tauri::command]
+fn toggle_node_local_socks(
+    node_id: String,
+    enabled: bool,
+    custom_port: Option<u16>,
+    mgr: State<'_, ManagedState>,
+) -> Result<AppState, String> {
+    let snapshot = {
+        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let target_port = if enabled {
+            match custom_port {
+                Some(p) if p > 0 => Some(validate_custom_socks_port(&guard, Some(&node_id), p)?),
+                _ => {
+                    let existing = guard
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == node_id)
+                        .and_then(|n| n.local_socks_port);
+                    match existing {
+                        Some(p) => Some(validate_custom_socks_port(&guard, Some(&node_id), p)?),
+                        None => Some(allocate_socks_port(&guard)?),
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        let node = guard
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == node_id)
+            .ok_or_else(|| "未找到该代理节点".to_string())?;
+        node.local_socks_enabled = enabled;
+        if enabled {
+            node.local_socks_port = target_port;
+        }
+        save_state(&guard)?;
+        guard.clone()
+    };
+
+    if enabled {
+        mgr.singbox.start_or_reload(&snapshot)?;
+    } else {
+        auto_reload_if_running(&mgr, &snapshot)?;
+    }
+    Ok(snapshot.redacted_for_ui())
+}
+
+struct StrictSocksProbeReport {
+    exit_ip: String,
+    google_status: u16,
+    anthropic_status: u16,
+    elapsed_ms: u128,
+}
+
+fn curl_via_socks5_clean(port: u16, extra_args: &[&str]) -> Result<std::process::Output, String> {
+    let proxy = format!("127.0.0.1:{port}");
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy")
+        .args([
+            "--socks5-hostname",
+            &proxy,
+            "--connect-timeout",
+            "8",
+            "--max-time",
+            "15",
+            "-sS",
+        ])
+        .args(extra_args);
+    cmd.output().map_err(|e| format!("调用 curl 失败: {e}"))
+}
+
+/// Strictly verify a local SOCKS5 port end-to-end across 4 concurrent checks:
+/// 1) `https://api.ipify.org` -> valid public exit IP
+/// 2) `https://www.google.com/generate_204` -> HTTP 200/204 (catches HTTP CONNECT EOF immediately!)
+/// 3) `https://api.anthropic.com/v1/messages` -> real TLS/HTTP response 200..=499 (no proxy EOF/reset)
+/// 4) `https://sentry.io` -> MUST FAIL (proves sing-box fail-closed telemetry block is live)
+async fn run_strict_socks5_live_probe(port: u16) -> Result<StrictSocksProbeReport, String> {
+    let started = Instant::now();
+    tokio::task::spawn_blocking(move || {
+        let (ip_res, google_res, anthropic_res, sentry_res) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| curl_via_socks5_clean(port, &["https://api.ipify.org"]));
+            let h2 = s.spawn(|| {
+                curl_via_socks5_clean(
+                    port,
+                    &[
+                        "-o",
+                        "/dev/null",
+                        "-w",
+                        "%{http_code}",
+                        "https://www.google.com/generate_204",
+                    ],
+                )
+            });
+            let h3 = s.spawn(|| {
+                curl_via_socks5_clean(
+                    port,
+                    &[
+                        "-o",
+                        "/dev/null",
+                        "-w",
+                        "%{http_code}",
+                        "https://api.anthropic.com/v1/messages",
+                    ],
+                )
+            });
+            let h4 = s.spawn(|| {
+                curl_via_socks5_clean(
+                    port,
+                    &[
+                        "--max-time",
+                        "6",
+                        "-o",
+                        "/dev/null",
+                        "-w",
+                        "%{http_code}",
+                        "https://sentry.io/",
+                    ],
+                )
+            });
+            (
+                h1.join().unwrap_or_else(|_| Err("ipify 探测线程崩溃".to_string())),
+                h2.join().unwrap_or_else(|_| Err("Google 探测线程崩溃".to_string())),
+                h3.join().unwrap_or_else(|_| Err("Anthropic 探测线程崩溃".to_string())),
+                h4.join().unwrap_or_else(|_| Err("遥测拦截探测线程崩溃".to_string())),
+            )
+        });
+
+        let ip_out = ip_res?;
+        if !ip_out.status.success() {
+            let err = String::from_utf8_lossy(&ip_out.stderr).trim().to_string();
+            return Err(format!(
+                "出口 IP 探测失败 (api.ipify.org): {}",
+                if err.is_empty() { "连接被关闭或超时" } else { &err }
+            ));
+        }
+        let exit_ip = String::from_utf8_lossy(&ip_out.stdout).trim().to_string();
+        if exit_ip.parse::<IpAddr>().is_err() || crate::parser::is_private_or_local_host(&exit_ip) {
+            return Err(format!("出口 IP 校验异常（返回非公网 IP: {exit_ip}）"));
+        }
+
+        let google_out = google_res?;
+        let google_code: u16 = String::from_utf8_lossy(&google_out.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        if !google_out.status.success() || !matches!(google_code, 200 | 204) {
+            let err = String::from_utf8_lossy(&google_out.stderr).trim().to_string();
+            return Err(format!(
+                "真实 HTTPS 网站连通失败 (www.google.com HTTP {google_code}): {}。若为住宅代理，通常因上游 HTTP CONNECT 断连，需改用 SOCKS5 协议。",
+                if err.is_empty() { "连接意外中断" } else { &err }
+            ));
+        }
+
+        let anthropic_out = anthropic_res?;
+        let anthropic_code: u16 = String::from_utf8_lossy(&anthropic_out.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        if !anthropic_out.status.success() || !(200..=499).contains(&anthropic_code) {
+            let err = String::from_utf8_lossy(&anthropic_out.stderr)
+                .trim()
+                .to_string();
+            return Err(format!(
+                "Anthropic / Cloudflare TLS 握手失败 (HTTP {anthropic_code}): {}",
+                if err.is_empty() { "上游重置连接 (EOF)" } else { &err }
+            ));
+        }
+
+        let sentry_out = sentry_res?;
+        let sentry_code: u16 = String::from_utf8_lossy(&sentry_out.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        if sentry_out.status.success() && sentry_code > 0 {
+            return Err(format!(
+                "安全告警：遥测域名 sentry.io 未被拦截（返回 HTTP {sentry_code}），请立即重载代理引擎！"
+            ));
+        }
+
+        Ok(StrictSocksProbeReport {
+            exit_ip,
+            google_status: google_code,
+            anthropic_status: anthropic_code,
+            elapsed_ms: started.elapsed().as_millis(),
+        })
+    })
+    .await
+    .map_err(|e| format!("执行 SOCKS5 严格实测线程异常: {e}"))?
+}
+
+#[tauri::command]
+async fn test_node_local_socks(
+    node_id: String,
+    mgr: State<'_, ManagedState>,
+) -> Result<ActionFeedback, String> {
+    let (snapshot, node_name, port, detour_enabled, detour_host, detour_port, is_proxy_proto) = {
+        let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let node = guard
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .ok_or_else(|| "未找到该代理节点".to_string())?;
+        if !node.local_socks_enabled {
+            return Err("该节点尚未开放本地 SOCKS5 端口，请先点击「开放 SOCKS5」".to_string());
+        }
+        let p = node
+            .local_socks_port
+            .ok_or_else(|| "该节点尚未分配本地 SOCKS5 端口".to_string())?;
+        (
+            guard.clone(),
+            node.name.clone(),
+            p,
+            node.detour_enabled,
+            node.detour_host.clone(),
+            node.detour_port,
+            matches!(node.protocol, Protocol::Http | Protocol::Socks),
+        )
+    };
+
+    if detour_enabled && is_proxy_proto && !is_port_listening(detour_port) {
+        return Err(format!(
+            "未检测到本地 Clash 跳板端口 {detour_host}:{detour_port}，请先启动 Clash 后再测。"
+        ));
+    }
+
+    // Auto-reconcile first: NEVER test against a stale sing-box/config.json!
+    let mut synced_just_now = false;
+    if !is_live_config_in_sync(&snapshot) || !is_port_listening(port) {
+        mgr.singbox.start_or_reload(&snapshot)?;
+        synced_just_now = true;
+    }
+
+    if !is_port_listening(port) {
+        return Err(format!(
+            "本地 SOCKS5 端口 127.0.0.1:{port} 未在监听，请确认代理引擎已运行。"
+        ));
+    }
+
+    match run_strict_socks5_live_probe(port).await {
+        Ok(rep) => {
+            let anthropic_note = if rep.anthropic_status == 403 {
+                format!("Anthropic 403(⚠️风控)")
+            } else {
+                format!("Anthropic {} ✓", rep.anthropic_status)
+            };
+            let sync_note = if synced_just_now {
+                "已先自动同步重载引擎 · "
+            } else {
+                ""
+            };
+            Ok(ActionFeedback {
+                ok: true,
+                message: format!(
+                    "「{node_name}」SOCKS5 严格实测通过 · 出口 IP {} ({}ms)",
+                    rep.exit_ip, rep.elapsed_ms
+                ),
+                detail: Some(format!(
+                    "{sync_note}Google {} ✓ · {anthropic_note} · 遥测拦截 ✓ · 本地地址 socks5://127.0.0.1:{port}（指纹浏览器选 SOCKS5，主机 127.0.0.1，端口 {port}，账密留空）",
+                    rep.google_status
+                )),
+            })
+        }
+        Err(first_err) => {
+            // Self-heal: if this residential node is still configured as HTTP upstream (e.g. Webshare HTTP CONNECT
+            // resetting HTTPS/Cloudflare connections with EOF), test SOCKS5 with the SAME strict 4-way probe,
+            // persist onto the fresh node, reload sing-box loudly, and re-verify on the ACTUAL live port!
+            let cur_node = {
+                let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+                guard.nodes.iter().find(|n| n.id == node_id).cloned()
+            };
+            if let Some(ref cur) = cur_node {
+                if cur.protocol == Protocol::Http {
+                    if let Some(socks_node) = switch_residential_protocol(cur, Protocol::Socks) {
+                        if let Ok((test_port, test_pid, test_cfg)) =
+                            mgr.singbox.spawn_inspector_proxy(&socks_node)
+                        {
+                            let retry_res = run_strict_socks5_live_probe(test_port).await;
+                            terminate_inspector_process(test_pid, &test_cfg);
+                            if let Ok(mut list) = mgr.singbox.inspector_registry().lock() {
+                                list.retain(|(p, _)| *p != test_pid);
+                            }
+                            if retry_res.is_ok() {
+                                let updated_snapshot = {
+                                    let mut guard =
+                                        mgr.app_state.lock().map_err(|e| e.to_string())?;
+                                    if let Some(n) =
+                                        guard.nodes.iter_mut().find(|n| n.id == node_id)
+                                    {
+                                        if let Some(up) =
+                                            switch_residential_protocol(n, Protocol::Socks)
+                                        {
+                                            *n = up;
+                                        }
+                                    }
+                                    save_state(&guard)?;
+                                    guard.clone()
+                                };
+                                // Reload sing-box loudly (NEVER swallow errors!) and verify the LIVE port!
+                                mgr.singbox.start_or_reload(&updated_snapshot)?;
+                                let live_rep = run_strict_socks5_live_probe(port).await?;
+                                let anthropic_note = if live_rep.anthropic_status == 403 {
+                                    "Anthropic 403(⚠️风控)".to_string()
+                                } else {
+                                    format!("Anthropic {} ✓", live_rep.anthropic_status)
+                                };
+                                return Ok(ActionFeedback {
+                                    ok: true,
+                                    message: format!(
+                                        "「{node_name}」已自动切换为 SOCKS5 上游并严格实测通过 · 出口 IP {} ({}ms)",
+                                        live_rep.exit_ip, live_rep.elapsed_ms
+                                    ),
+                                    detail: Some(format!(
+                                        "Google {} ✓ · {anthropic_note} · 遥测拦截 ✓ · 本地地址 socks5://127.0.0.1:{port} 已同步重载生效",
+                                        live_rep.google_status
+                                    )),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            Ok(ActionFeedback {
+                ok: false,
+                message: format!("SOCKS5 127.0.0.1:{port} 严格实测未通过"),
+                detail: Some(first_err),
+            })
+        }
+    }
 }
 
 #[tauri::command]
@@ -391,21 +888,66 @@ fn update_node(input: UpdateNodeInput, mgr: State<'_, ManagedState>) -> Result<A
         return Err("启用 Clash 跳板时，端口必须在 1-65535 之间".to_string());
     }
 
-    let snapshot = {
+    let (snapshot, enabled_socks) = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let next_socks_enabled = match input.local_socks_enabled {
+            Some(v) => v,
+            None => guard
+                .nodes
+                .iter()
+                .find(|n| n.id == input.id)
+                .map(|n| n.local_socks_enabled)
+                .unwrap_or(false),
+        };
+        let next_socks_port = if next_socks_enabled {
+            match input.local_socks_port {
+                Some(p) if p > 0 => Some(validate_custom_socks_port(&guard, Some(&input.id), p)?),
+                _ => {
+                    let existing = guard
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == input.id)
+                        .and_then(|n| n.local_socks_port);
+                    match existing {
+                        Some(p) => Some(validate_custom_socks_port(&guard, Some(&input.id), p)?),
+                        None => Some(allocate_socks_port(&guard)?),
+                    }
+                }
+            }
+        } else {
+            guard
+                .nodes
+                .iter()
+                .find(|n| n.id == input.id)
+                .and_then(|n| n.local_socks_port)
+        };
+
         let node = guard
             .nodes
             .iter_mut()
             .find(|n| n.id == input.id)
             .ok_or_else(|| "未找到该代理节点".to_string())?;
+        if let Some(target_proto) = input.protocol {
+            if target_proto != node.protocol {
+                if let Some(switched) = switch_residential_protocol(node, target_proto) {
+                    *node = switched;
+                }
+            }
+        }
         node.name = input.name.trim().to_string();
         node.detour_enabled = input.detour_enabled;
         node.detour_host = detour_host;
         node.detour_port = input.detour_port;
+        node.local_socks_enabled = next_socks_enabled;
+        node.local_socks_port = next_socks_port;
         save_state(&guard)?;
-        guard.clone()
+        (guard.clone(), next_socks_enabled)
     };
-    auto_reload_if_running(&mgr, &snapshot)?;
+    if enabled_socks {
+        mgr.singbox.start_or_reload(&snapshot)?;
+    } else {
+        auto_reload_if_running(&mgr, &snapshot)?;
+    }
     Ok(snapshot.redacted_for_ui())
 }
 
@@ -460,16 +1002,50 @@ async fn probe_node(
             .ok_or_else(|| "未找到该节点".to_string())?
     };
 
-    let result = probe_node_ephemeral(&node).await?;
+    let mut result = probe_node_ephemeral(&node).await?;
+    let mut upgraded_to_socks = false;
 
-    {
+    // Self-heal residential HTTP proxies (e.g. Webshare) whose HTTP CONNECT resets on Cloudflare/IPv6
+    // domains (Anthropic / ip.net.coffee) while SOCKS5 on the exact same IP:port succeeds 100%!
+    let restricted = result
+        .ip_report
+        .as_ref()
+        .map(|r| r.region_restricted)
+        .unwrap_or(false)
+        || result
+            .net_coffee
+            .as_ref()
+            .map(|nc| nc.region_restricted)
+            .unwrap_or(false);
+    if node.protocol == Protocol::Http && !result.ok && !restricted {
+        if let Some(socks_candidate) = switch_residential_protocol(&node, Protocol::Socks) {
+            if let Ok(socks_res) = probe_node_ephemeral(&socks_candidate).await {
+                if socks_res.ok || (socks_res.exit_ip.is_some() && result.exit_ip.is_none()) {
+                    result = socks_res;
+                    upgraded_to_socks = true;
+                }
+            }
+        }
+    }
+
+    let snapshot = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
         if let Some(n) = guard.nodes.iter_mut().find(|n| n.id == node_id) {
+            if upgraded_to_socks {
+                // Mutate the FRESH node inside the lock so concurrent edits (e.g. local_socks_enabled) are NEVER clobbered!
+                if let Some(up) = switch_residential_protocol(n, Protocol::Socks) {
+                    *n = up;
+                }
+            }
             n.last_probe = Some(result.clone());
         }
         save_state(&guard)?;
         let _ = sync_runtime_scripts(&guard);
+        guard.clone()
     };
+    if upgraded_to_socks || !is_live_config_in_sync(&snapshot) {
+        auto_reload_if_running(&mgr, &snapshot)?;
+    }
     Ok(result)
 }
 
@@ -508,6 +1084,13 @@ async fn open_node_checker_browsers(
                             && b.local_port.map(is_port_listening).unwrap_or(false)
                     })
                     .and_then(|b| b.local_port)
+            })
+            .or_else(|| {
+                if n.local_socks_enabled {
+                    n.local_socks_port.filter(|p| is_port_listening(*p))
+                } else {
+                    None
+                }
             });
         let chosen_urls = match urls {
             Some(list) if !list.is_empty() => list,
@@ -582,6 +1165,10 @@ async fn open_node_checker_browsers(
         .unwrap_or_else(|| "America/Los_Angeles".to_string());
 
     if let Some(port) = existing_listening_port {
+        let snap = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
+        if !is_live_config_in_sync(&snap) {
+            mgr.singbox.start_or_reload(&snap)?;
+        }
         return open_checkers_in_isolated_browser(port, &timezone, &node.name, target_urls, None);
     }
 
@@ -745,6 +1332,13 @@ async fn embed_open_checker_view(
                                 && b.local_port.map(is_port_listening).unwrap_or(false)
                         })
                         .and_then(|b| b.local_port)
+                })
+                .or_else(|| {
+                    if n.local_socks_enabled {
+                        n.local_socks_port.filter(|p| is_port_listening(*p))
+                    } else {
+                        None
+                    }
                 });
             (n, bound_port)
         };
@@ -806,6 +1400,11 @@ async fn embed_open_checker_view(
             .unwrap_or_else(|| "America/Los_Angeles".to_string());
 
         let (chosen_port, ep) = if let Some(p) = existing_listening_port {
+            // If reusing a main sing-box port, ensure sing-box/config.json is in sync before navigating!
+            let snap = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
+            if !is_live_config_in_sync(&snap) {
+                mgr.singbox.start_or_reload(&snap)?;
+            }
             (p, None)
         } else {
             let (p, pid, cfg) = mgr.singbox.spawn_inspector_proxy(&node)?;
@@ -822,6 +1421,65 @@ async fn embed_open_checker_view(
 
     if !is_port_listening(port) {
         return Err(format!("代理端口 127.0.0.1:{port} 未监听，已阻止加载内嵌网页。"));
+    }
+
+    // Pre-flight reachability check through the proxy before mounting WKWebView (prevents silent white screen!).
+    // If an HTTP residential proxy (e.g. Webshare) resets CONNECT on this site, automatically test & upgrade to SOCKS5!
+    let mut active_port = port;
+    if let Err(first_err) = check_url_via_local_proxy(active_port, &url_key).await {
+        let current_node = {
+            let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+            guard.nodes.iter().find(|n| n.id == node_id).cloned()
+        };
+        let mut recovered = false;
+        if let Some(ref cur) = current_node {
+            if cur.protocol == Protocol::Http {
+                if let Some(socks_node) = switch_residential_protocol(cur, Protocol::Socks) {
+                    if let Ok((test_port, test_pid, test_cfg)) =
+                        mgr.singbox.spawn_inspector_proxy(&socks_node)
+                    {
+                        if check_url_via_local_proxy(test_port, &url_key).await.is_ok() {
+                            // Persist the working SOCKS5 upgrade onto the FRESH node and reload sing-box loudly!
+                            let snapshot = {
+                                let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+                                if let Some(n) = guard.nodes.iter_mut().find(|n| n.id == node_id) {
+                                    if let Some(up) = switch_residential_protocol(n, Protocol::Socks)
+                                    {
+                                        *n = up;
+                                    }
+                                }
+                                save_state(&guard)?;
+                                guard.clone()
+                            };
+                            auto_reload_if_running(&mgr, &snapshot)?;
+
+                            // Replace embedded viewer session with the verified SOCKS5 inspector proxy
+                            close_embedded_session_inner(&app, &mgr);
+                            {
+                                let mut sess =
+                                    mgr.embedded_viewer.lock().map_err(|e| e.to_string())?;
+                                sess.node_id = Some(node_id.clone());
+                                sess.port = Some(test_port);
+                                sess.timezone = timezone.clone();
+                                sess.ephemeral_proxy = Some((test_pid, test_cfg));
+                            }
+                            active_port = test_port;
+                            recovered = true;
+                        } else {
+                            terminate_inspector_process(test_pid, &test_cfg);
+                            if let Ok(mut list) = mgr.singbox.inspector_registry().lock() {
+                                list.retain(|(p, _)| *p != test_pid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !recovered {
+            return Err(format!(
+                "通过节点代理访问 {url_key} 失败（已拦截避免白屏）：{first_err}。若为住宅代理，请在「节点设置」将出口协议切换为 SOCKS5 后重试。"
+            ));
+        }
     }
 
     let bounds = Rect {
@@ -855,7 +1513,7 @@ async fn embed_open_checker_view(
             let _ = wv.show();
             return Ok(EmbeddedViewInfo {
                 ok: true,
-                port,
+                port: active_port,
                 timezone,
                 url: url_key,
                 cached: true,
@@ -867,7 +1525,7 @@ async fn embed_open_checker_view(
         .get_window("main")
         .ok_or_else(|| "无法定位主窗口以挂载内嵌网页".to_string())?;
 
-    let proxy_url = url::Url::parse(&format!("http://127.0.0.1:{port}"))
+    let proxy_url = url::Url::parse(&format!("http://127.0.0.1:{active_port}"))
         .map_err(|e| format!("构造代理 URL 失败: {e}"))?;
     let label = format!("embed-chk-{}", &Uuid::new_v4().simple().to_string()[..10]);
     let hardening_js = build_embedded_hardening_script(&timezone);
@@ -909,7 +1567,7 @@ async fn embed_open_checker_view(
 
     Ok(EmbeddedViewInfo {
         ok: true,
-        port,
+        port: active_port,
         timezone,
         url: url_key,
         cached: false,
@@ -1830,7 +2488,7 @@ pub fn run() {
                 let snapshot = mgr.app_state.lock().ok().map(|g| g.clone());
                 if let Some(st) = snapshot {
                     let eng = mgr.singbox.status(&st);
-                    if !eng.autostart_loaded || !eng.running {
+                    if !eng.autostart_loaded || !eng.running || !eng.config_in_sync {
                         let _ = mgr.singbox.start_or_reload(&st);
                     }
                 }
@@ -1919,6 +2577,9 @@ pub fn run() {
             stop_engine,
             get_logs,
             import_nodes_batch,
+            add_residential_node,
+            toggle_node_local_socks,
+            test_node_local_socks,
             import_legacy_nodes,
             update_node,
             delete_node,

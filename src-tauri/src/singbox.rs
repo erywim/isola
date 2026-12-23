@@ -16,7 +16,7 @@ use crate::ip_checkers::{
 };
 use crate::models::{
     AccountKind, AppState, EngineStatus, NetCoffeeCheckResult, NetCoffeeThreat, NodeProbeResult,
-    PortBinding, ProxyNode,
+    PortBinding, Protocol, ProxyNode,
 };
 use crate::parser::is_private_or_local_host;
 use crate::storage::{
@@ -218,6 +218,7 @@ pub fn auto_resolve_port_conflicts(state: &mut AppState) -> Result<Vec<String>, 
     let mut notes = Vec::new();
     let mut used: HashSet<u16> = state.accounts.iter().filter_map(|a| a.local_port).collect();
     used.extend(state.magpie_bindings.iter().filter_map(|b| b.local_port));
+    used.extend(state.nodes.iter().filter_map(|n| n.local_socks_port));
     if let Some(ref slot) = state.magpie_signin_slot {
         used.insert(slot.local_port);
     }
@@ -289,6 +290,32 @@ pub fn auto_resolve_port_conflicts(state: &mut AppState) -> Result<Vec<String>, 
         }
     }
 
+    for node in &mut state.nodes {
+        if !node.local_socks_enabled {
+            continue;
+        }
+        let needs_new = match node.local_socks_port {
+            None => true,
+            Some(p) => is_port_held_by_external_process(p),
+        };
+        if needs_new {
+            let old_port = node.local_socks_port;
+            let new_port = (10801u16..=10999)
+                .chain(13801u16..=13999)
+                .find(|p| !used.contains(p) && !is_port_listening(*p))
+                .ok_or_else(|| "无法找到空闲本地端口供 SOCKS5 节点出口使用 (10801-10999)".to_string())?;
+            if let Some(op) = old_port {
+                used.remove(&op);
+                notes.push(format!(
+                    "检测到节点「{}」本地 SOCKS5 端口 {} 被占用，已自动改用端口 {}",
+                    node.name, op, new_port
+                ));
+            }
+            used.insert(new_port);
+            node.local_socks_port = Some(new_port);
+        }
+    }
+
     Ok(notes)
 }
 
@@ -353,8 +380,10 @@ fn build_node_outbounds(node: &ProxyNode, target_tag: &str) -> Result<Vec<Value>
         .get("type")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    if typ != "vless" && typ != "vmess" {
-        return Err(format!("拒绝非法的出站协议类型: '{typ}'（仅允许 vless / vmess）"));
+    if !["vless", "vmess", "http", "socks"].contains(&typ) {
+        return Err(format!(
+            "拒绝非法的出站协议类型: '{typ}'（仅允许 vless / vmess / http / socks）"
+        ));
     }
     if is_private_or_local_host(&node.server) {
         return Err(format!("拒绝指向内网/回环地址的节点: {}", node.server));
@@ -369,9 +398,27 @@ fn build_node_outbounds(node: &ProxyNode, target_tag: &str) -> Result<Vec<Value>
         return Ok(vec![base]);
     }
 
+    let jump_tag = format!("{target_tag}-jump");
+    let ob_jump = json!({
+        "type": "http",
+        "tag": jump_tag,
+        "server": node.detour_host,
+        "server_port": node.detour_port
+    });
+
+    // Homeport strict relay chain for HTTP/SOCKS5 residential exit proxies:
+    // ALWAYS dial through local Clash jump (encrypted transport) -> remote residential exit proxy.
+    // Never fall back to cleartext direct ISP handshake and never run urltest probes burning paid residential quota!
+    if typ == "http" || typ == "socks" {
+        if let Some(m) = base.as_object_mut() {
+            m.insert("tag".into(), json!(target_tag));
+            m.insert("detour".into(), json!(jump_tag));
+        }
+        return Ok(vec![ob_jump, base]);
+    }
+
     let direct_tag = format!("{target_tag}-direct");
     let chain_tag = format!("{target_tag}-chain");
-    let jump_tag = format!("{target_tag}-jump");
 
     let mut ob_direct = base.clone();
     if let Some(m) = ob_direct.as_object_mut() {
@@ -384,13 +431,6 @@ fn build_node_outbounds(node: &ProxyNode, target_tag: &str) -> Result<Vec<Value>
         m.insert("tag".into(), json!(chain_tag));
         m.insert("detour".into(), json!(jump_tag));
     }
-
-    let ob_jump = json!({
-        "type": "http",
-        "tag": jump_tag,
-        "server": node.detour_host,
-        "server_port": node.detour_port
-    });
 
     let ob_urltest = json!({
         "type": "urltest",
@@ -440,7 +480,7 @@ pub fn build_multi_account_config(
         let out_tag = format!("node-{}", node.id);
 
         inbounds.push(json!({
-            "type": "http",
+            "type": "mixed",
             "tag": in_tag,
             "listen": "127.0.0.1",
             "listen_port": port
@@ -453,12 +493,13 @@ pub fn build_multi_account_config(
 
         account_rules.push(json!({
             "inbound": [in_tag],
+            "network": ["tcp"],
             "action": "route",
             "outbound": out_tag
         }));
     }
 
-    // Magpie unified `/model` bound Claude accounts (each gets its own strict fail-closed loopback port!)
+    // Magpie unified `/model` bound Claude accounts (each gets its own strict fail-closed loopback mixed HTTP+SOCKS5 port!)
     for b in &state.magpie_bindings {
         let (Some(node_id), Some(port)) = (&b.node_id, b.local_port) else {
             continue;
@@ -474,7 +515,7 @@ pub fn build_multi_account_config(
         let out_tag = format!("node-{}", node.id);
 
         inbounds.push(json!({
-            "type": "http",
+            "type": "mixed",
             "tag": in_tag,
             "listen": "127.0.0.1",
             "listen_port": port
@@ -487,6 +528,7 @@ pub fn build_multi_account_config(
 
         account_rules.push(json!({
             "inbound": [in_tag],
+            "network": ["tcp"],
             "action": "route",
             "outbound": out_tag
         }));
@@ -501,7 +543,7 @@ pub fn build_multi_account_config(
                     let in_tag = "in-magpie-signin".to_string();
                     let out_tag = format!("node-{}", node.id);
                     inbounds.push(json!({
-                        "type": "http",
+                        "type": "mixed",
                         "tag": in_tag,
                         "listen": "127.0.0.1",
                         "listen_port": slot.local_port
@@ -512,6 +554,7 @@ pub fn build_multi_account_config(
                     }
                     account_rules.push(json!({
                         "inbound": [in_tag],
+                        "network": ["tcp"],
                         "action": "route",
                         "outbound": out_tag
                     }));
@@ -520,8 +563,39 @@ pub fn build_multi_account_config(
         }
     }
 
+    // Dedicated Node Local SOCKS5/HTTP Gateways (for AdsPower / fingerprint browsers / local apps)
+    for node in &state.nodes {
+        if !node.local_socks_enabled {
+            continue;
+        }
+        let Some(port) = node.local_socks_port else {
+            continue;
+        };
+        if !used_listen_ports.insert(port) {
+            continue;
+        }
+        let in_tag = format!("in-socks-{}", node.id);
+        let out_tag = format!("node-{}", node.id);
+        inbounds.push(json!({
+            "type": "mixed",
+            "tag": in_tag,
+            "listen": "127.0.0.1",
+            "listen_port": port
+        }));
+        inbound_tags.push(in_tag.clone());
+        if seen_nodes.insert(node.id.clone()) {
+            outbounds.extend(build_node_outbounds(node, &out_tag)?);
+        }
+        account_rules.push(json!({
+            "inbound": [in_tag],
+            "network": ["tcp"],
+            "action": "route",
+            "outbound": out_tag
+        }));
+    }
+
     if inbounds.is_empty() {
-        return Err("尚未有绑定了代理节点的官方账号或 Magpie 账号，无需启动 sing-box".to_string());
+        return Err("尚未有绑定了代理节点的账号或已开放本地 SOCKS5 的节点，无需启动 sing-box".to_string());
     }
 
     let mut rules: Vec<Value> = Vec::new();
@@ -535,7 +609,12 @@ pub fn build_multi_account_config(
         "domain_suffix": TELEMETRY_DOMAINS,
         "action": "reject"
     }));
-    // Rules 2..N: Strict 1:1 per-account routing
+    // Rule 2: Reject Anthropic IPv6 CIDRs (prevents 502 errors over IPv4-only residential proxies, per homeport)
+    rules.push(json!({
+        "ip_cidr": ["2607:6bc0::/48", "2607:6bc0:11::/48"],
+        "action": "reject"
+    }));
+    // Rules 3..N: Strict 1:1 per-account / per-node-gateway routing
     rules.extend(account_rules);
     // Final conditioned fail-closed catch-all
     rules.push(json!({
@@ -620,6 +699,10 @@ pub fn build_multi_account_or_standby_config(
             .as_ref()
             .map(|s| s.expires_at_unix > now_unix && node_ids.contains(s.node_id.as_str()))
             .unwrap_or(false)
+            || state
+                .nodes
+                .iter()
+                .any(|n| n.local_socks_enabled && n.local_socks_port.is_some())
     };
 
     if has_any_valid_binding {
@@ -673,7 +756,7 @@ pub fn build_single_node_probe_config(node: &ProxyNode, port: u16) -> Result<Val
             "timestamp": true
         },
         "inbounds": [{
-            "type": "http",
+            "type": "mixed",
             "tag": "probe-in",
             "listen": "127.0.0.1",
             "listen_port": port
@@ -690,7 +773,12 @@ pub fn build_single_node_probe_config(node: &ProxyNode, port: u16) -> Result<Val
                     "action": "reject"
                 },
                 {
+                    "ip_cidr": ["2607:6bc0::/48", "2607:6bc0:11::/48"],
+                    "action": "reject"
+                },
+                {
                     "inbound": ["probe-in"],
+                    "network": ["tcp"],
                     "action": "route",
                     "outbound": "upstream"
                 },
@@ -717,13 +805,18 @@ pub fn verify_fail_closed(config: &Value) -> bool {
         if typ == "direct" {
             return false;
         }
-        if !["vless", "vmess", "http", "urltest"].contains(&typ) {
+        if !["vless", "vmess", "http", "socks", "urltest"].contains(&typ) {
             return false;
         }
-        if typ == "http" {
-            if let Some(tag) = o.get("tag").and_then(|v| v.as_str()) {
-                jump_tags.insert(tag);
+        let tag = o.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+        let server = o.get("server").and_then(|v| v.as_str()).unwrap_or("");
+        let is_jump = tag.ends_with("-jump") || (!server.is_empty() && is_private_or_local_host(server));
+        if is_jump {
+            // Local jump relays may ONLY be HTTP loopback relays and must NEVER be routed directly
+            if typ != "http" || tag.is_empty() {
+                return false;
             }
+            jump_tags.insert(tag);
         }
     }
 
@@ -762,7 +855,19 @@ pub fn verify_fail_closed(config: &Value) -> bool {
             .unwrap_or(false)
     });
 
-    has_sniff && has_telemetry_reject && has_catchall_reject && !routes_to_jump
+    // Every route rule must strictly allow TCP only so UDP / QUIC / WebRTC STUN
+    // falls through to the final catch-all reject rule (zero UDP/QUIC leaks!)
+    let all_routes_tcp_only = rules
+        .iter()
+        .filter(|r| r.get("action").and_then(|a| a.as_str()) == Some("route"))
+        .all(|r| {
+            r.get("network")
+                .and_then(|n| n.as_array())
+                .map(|arr| arr.len() == 1 && arr[0].as_str() == Some("tcp"))
+                .unwrap_or(false)
+        });
+
+    has_sniff && has_telemetry_reject && has_catchall_reject && !routes_to_jump && all_routes_tcp_only
 }
 
 pub fn check_config_with_singbox(bin: &Path, cfg_path: &Path) -> Result<(), String> {
@@ -810,7 +915,7 @@ fn ensure_secure_log_file(log_path: &Path) {
 fn is_managed_singbox_pid(pid: u32) -> bool {
     let expected_cfg = singbox_config_path().to_string_lossy().to_string();
     let out = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "command="])
+        .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
         .output();
     match out {
         Ok(o) if o.status.success() => {
@@ -858,7 +963,7 @@ fn terminate_pid_gracefully(pid: u32) {
 fn is_managed_inspector_pid(pid: u32, cfg_path: &Path) -> bool {
     let expected = cfg_path.to_string_lossy().to_string();
     Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "command="])
+        .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
         .output()
         .map(|o| {
             o.status.success() && {
@@ -867,6 +972,83 @@ fn is_managed_inspector_pid(pid: u32, cfg_path: &Path) -> bool {
             }
         })
         .unwrap_or(false)
+}
+
+fn parse_ps_etime_secs(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (days, rest) = match s.split_once('-') {
+        Some((d, r)) => (d.trim().parse::<u64>().ok()?, r.trim()),
+        None => (0, s),
+    };
+    let parts: Vec<u64> = rest
+        .split(':')
+        .map(|p| p.trim().parse::<u64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    match parts.as_slice() {
+        [m, sec] => Some(days * 86_400 + m * 60 + sec),
+        [h, m, sec] => Some(days * 86_400 + h * 3_600 + m * 60 + sec),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `pid` has been running noticeably longer (> 5s) than `cfg_path` has been on disk,
+/// meaning `config.json` was overwritten without restarting the running `sing-box` process.
+fn is_pid_older_than_config(pid: u32, cfg_path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(cfg_path) else {
+        return false;
+    };
+    let Ok(mtime) = meta.modified() else {
+        return false;
+    };
+    let Ok(cfg_age) = mtime.elapsed() else {
+        return false;
+    };
+    let Ok(out) = Command::new("ps")
+        .args(["-ww", "-p", &pid.to_string(), "-o", "etime="])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let Some(proc_secs) = parse_ps_etime_secs(&String::from_utf8_lossy(&out.stdout)) else {
+        return false;
+    };
+    proc_secs > cfg_age.as_secs().saturating_add(5)
+}
+
+fn is_live_config_in_sync_with_pid(state: &AppState, running_pid: Option<u32>) -> bool {
+    let cfg_path = singbox_config_path();
+    let Ok(raw) = fs::read_to_string(&cfg_path) else {
+        return false;
+    };
+    let Ok(disk_val) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let log_path = singbox_log_path();
+    let Ok((expected_val, _)) = build_multi_account_or_standby_config(state, Some(&log_path)) else {
+        return false;
+    };
+    if disk_val != expected_val {
+        return false;
+    }
+    if let Some(pid) = running_pid {
+        if is_pid_older_than_config(pid, &cfg_path) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Compare the live `sing-box/config.json` on disk (and the running `sing-box` PID's age) against
+/// what `state` expects, so the app can immediately detect & auto-heal any config drift (e.g. UI
+/// shows SOCKS5 while sing-box is still running an older HTTP config!).
+pub fn is_live_config_in_sync(state: &AppState) -> bool {
+    is_live_config_in_sync_with_pid(state, find_running_hub_singbox_pid())
 }
 
 pub fn terminate_inspector_process(pid: u32, cfg_path: &Path) {
@@ -1102,6 +1284,9 @@ impl SingboxManager {
         // If LaunchAgent is loaded (or plist exists and isn't disabled by macOS BTM), coordinate via launchctl.
         // If macOS Login Items temporarily blocks bootstrap, fall back cleanly to detached spawn so Claude never drops!
 
+        let prev_pid = find_running_hub_singbox_pid();
+        let mut awaited_new_pid = false;
+
         if is_launch_agent_loaded() {
             self.stop_in_app_unlocked()?;
             let service = format!("gui/{}/{LAUNCH_AGENT_LABEL}", current_uid());
@@ -1118,6 +1303,7 @@ impl SingboxManager {
                 return Err(err);
             }
             *self.last_error.lock().unwrap() = None;
+            awaited_new_pid = prev_pid.is_some();
         } else if plist_path.is_file() && !is_launch_agent_disabled_by_system() {
             self.stop_in_app_unlocked()?;
             if let Some(pid) = find_running_hub_singbox_pid() {
@@ -1187,12 +1373,24 @@ impl SingboxManager {
                 expected_ports.push(slot.local_port);
             }
         }
+        expected_ports.extend(
+            state
+                .nodes
+                .iter()
+                .filter(|n| n.local_socks_enabled)
+                .filter_map(|n| n.local_socks_port),
+        );
         expected_ports.sort_unstable();
         expected_ports.dedup();
 
-        let deadline = Instant::now() + Duration::from_millis(3500);
+        let deadline = Instant::now() + Duration::from_millis(4000);
         while Instant::now() < deadline {
-            if expected_ports.iter().all(|p| is_port_listening(*p)) {
+            let pid_ready = if awaited_new_pid {
+                find_running_hub_singbox_pid().is_some_and(|p| Some(p) != prev_pid)
+            } else {
+                true
+            };
+            if pid_ready && expected_ports.iter().all(|p| is_port_listening(*p)) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(120));
@@ -1328,6 +1526,20 @@ impl SingboxManager {
                 }
             }
         }
+        for node in &state.nodes {
+            if node.local_socks_enabled {
+                if let Some(port) = node.local_socks_port {
+                    active_ports.push(PortBinding {
+                        account_id: format!("socks-{}", node.id),
+                        account_name: format!("SOCKS5 · {}", node.name),
+                        node_id: node.id.clone(),
+                        node_name: node.name.clone(),
+                        port,
+                        listening: is_port_listening(port),
+                    });
+                }
+            }
+        }
 
         let cfg_path = singbox_config_path();
         let fail_closed_verified = fs::read_to_string(&cfg_path)
@@ -1335,6 +1547,7 @@ impl SingboxManager {
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .map(|v| verify_fail_closed(&v) || verify_standby_fail_closed(&v))
             .unwrap_or(false);
+        let config_in_sync = is_live_config_in_sync_with_pid(state, pid);
 
         let last_error = self.last_error.lock().ok().and_then(|g| g.clone());
         let autostart_installed = launch_agent_plist_path().is_file();
@@ -1351,6 +1564,7 @@ impl SingboxManager {
             config_path: cfg_path.to_string_lossy().to_string(),
             active_ports,
             fail_closed_verified,
+            config_in_sync,
             last_error,
             auto_reassigned_notes: Vec::new(),
             autostart_installed,
@@ -2197,8 +2411,83 @@ impl Drop for EphemeralProbeGuard {
     }
 }
 
+/// Convert a residential exit proxy node between `Protocol::Http` and `Protocol::Socks`
+/// (e.g. Webshare serves both HTTP and SOCKS5 on the exact same IP:port:user:pass, and SOCKS5
+/// avoids HTTP CONNECT EOF failures on IPv6/Cloudflare-fronted sites like Anthropic & ip.net.coffee).
+pub fn switch_residential_protocol(node: &ProxyNode, target: Protocol) -> Option<ProxyNode> {
+    if !matches!(node.protocol, Protocol::Http | Protocol::Socks)
+        || !matches!(target, Protocol::Http | Protocol::Socks)
+    {
+        return None;
+    }
+    let mut cloned = node.clone();
+    cloned.protocol = target.clone();
+    if let Some(m) = cloned.outbound_json.as_object_mut() {
+        match target {
+            Protocol::Socks => {
+                m.insert("type".into(), json!("socks"));
+                m.insert("version".into(), json!("5"));
+                m.remove("tls");
+            }
+            Protocol::Http => {
+                m.insert("type".into(), json!("http"));
+                m.remove("version");
+            }
+            _ => unreachable!(),
+        }
+    }
+    Some(cloned)
+}
+
+/// Fast pre-flight reachability check for an HTTPS URL through a local `sing-box` port so
+/// embedded WKWebView never renders a silent white screen when the upstream proxy resets CONNECT.
+pub async fn check_url_via_local_proxy(port: u16, target_url: &str) -> Result<u16, String> {
+    let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
+        .map_err(|e| format!("代理配置无效: {e}"))?;
+    let client = reqwest::Client::builder()
+        .proxy(proxy)
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(7))
+        .timeout(Duration::from_secs(12))
+        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15")
+        .build()
+        .map_err(|e| format!("初始化探测客户端失败: {e}"))?;
+
+    let resp = client
+        .get(target_url)
+        .send()
+        .await
+        .map_err(|e| format!("代理连接目标网页失败: {e}"))?;
+    Ok(resp.status().as_u16())
+}
+
 /// Probe a single node in isolation using a temporary sing-box process inside 0o700 hub runtime dir.
 pub async fn probe_node_ephemeral(node: &ProxyNode) -> Result<NodeProbeResult, String> {
+    if node.detour_enabled
+        && matches!(node.protocol, Protocol::Http | Protocol::Socks)
+        && !is_port_listening(node.detour_port)
+    {
+        return Ok(NodeProbeResult {
+            ok: false,
+            exit_ip: None,
+            country: None,
+            region: None,
+            city: None,
+            org: None,
+            timezone: None,
+            api_ok: false,
+            api_status: None,
+            api_latency_ms: None,
+            telemetry_blocked: false,
+            net_coffee: None,
+            ip_report: None,
+            error: Some(format!(
+                "未检测到本地 Clash 跳板端口 {}:{}，请先启动你的 Clash/Mihomo（或在节点设置中修改跳板端口）。",
+                node.detour_host, node.detour_port
+            )),
+            checked_at: Utc::now().to_rfc3339(),
+        });
+    }
     ensure_hub_dirs()?;
     let bin = find_singbox_binary()
         .ok_or_else(|| "尚未安装内置 sing-box，请先在「环境引导」中一键下载。".to_string())?;
@@ -2372,8 +2661,8 @@ mod tests {
         assert_eq!(cfg["inbounds"][0]["listen_port"], 2081);
         assert_eq!(cfg["inbounds"][1]["listen_port"], 2082);
         assert_eq!(cfg["outbounds"].as_array().unwrap().len(), 2);
-        // sniff + telemetry reject + 2 account routes + catch-all reject = 5 rules
-        assert_eq!(cfg["route"]["rules"].as_array().unwrap().len(), 5);
+        // sniff + telemetry reject + ipv6 reject + 2 account routes + catch-all reject = 6 rules
+        assert_eq!(cfg["route"]["rules"].as_array().unwrap().len(), 6);
         assert_eq!(cfg["route"]["rules"][0]["action"], "sniff");
         assert!(TELEMETRY_DOMAINS.contains(&"browser-intake-us5-datadoghq.com"));
 
@@ -2411,8 +2700,79 @@ mod tests {
         assert_eq!(mcfg["inbounds"][0]["listen_port"], 2083);
         assert_eq!(mcfg["inbounds"][1]["listen_port"], 2084);
         assert_eq!(mcfg["outbounds"].as_array().unwrap().len(), 2);
-        // sniff + telemetry reject + 2 magpie routes + catch-all reject = 5 rules
-        assert_eq!(mcfg["route"]["rules"].as_array().unwrap().len(), 5);
+        // sniff + telemetry reject + ipv6 reject + 2 magpie routes + catch-all reject = 6 rules
+        assert_eq!(mcfg["route"]["rules"].as_array().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn test_homeport_residential_chain_and_local_socks_fail_closed() {
+        let mut res_node = parse_link(
+            r#"curl --proxy "http://demo_u:demo_p@198.51.100.88:7365/" https://ipv4.webshare.io/"#,
+        )
+        .unwrap();
+        res_node.detour_enabled = true;
+        res_node.detour_host = "127.0.0.1".into();
+        res_node.detour_port = 7897;
+        res_node.local_socks_enabled = true;
+        res_node.local_socks_port = Some(10801);
+
+        let state = AppState {
+            version: 1,
+            default_account_id: "magpie".into(),
+            auto_start_engine: true,
+            nodes: vec![res_node.clone()],
+            accounts: Vec::new(),
+            checker_sites: default_checker_sites(),
+            magpie_bindings: Vec::new(),
+            magpie_auto_guard: false,
+            magpie_signin_slot: None,
+        };
+
+        let (cfg, is_standby) =
+            build_multi_account_or_standby_config(&state, None).expect("builds homeport socks cfg");
+        assert!(!is_standby);
+        assert!(verify_fail_closed(&cfg));
+        assert_eq!(cfg["inbounds"].as_array().unwrap().len(), 1);
+        assert_eq!(cfg["inbounds"][0]["type"], "mixed");
+        assert_eq!(cfg["inbounds"][0]["listen"], "127.0.0.1");
+        assert_eq!(cfg["inbounds"][0]["listen_port"], 10801);
+
+        // Strict Homeport chain: jump (127.0.0.1:7897) + residential exit with detour -> jump (NO urltest, NO direct)
+        let obs = cfg["outbounds"].as_array().unwrap();
+        assert_eq!(obs.len(), 2);
+        assert_eq!(obs[0]["type"], "http");
+        assert_eq!(obs[0]["server"], "127.0.0.1");
+        assert_eq!(obs[0]["server_port"], 7897);
+        assert!(obs[0]["tag"].as_str().unwrap().ends_with("-jump"));
+        assert_eq!(obs[1]["type"], "http");
+        assert_eq!(obs[1]["server"], "198.51.100.88");
+        assert_eq!(obs[1]["detour"], obs[0]["tag"]);
+
+        // Tampering a route rule to target the local Clash jump directly MUST fail verify_fail_closed!
+        let mut tampered = cfg.clone();
+        tampered["route"]["rules"][3]["outbound"] = obs[0]["tag"].clone();
+        assert!(!verify_fail_closed(&tampered));
+    }
+
+    #[test]
+    fn test_switch_residential_protocol_http_to_socks5() {
+        let http_node = parse_link(
+            r#"curl --proxy "http://demo_u:demo_p@198.51.100.88:7365/" https://ipv4.webshare.io/"#,
+        )
+        .unwrap();
+        assert_eq!(http_node.protocol, Protocol::Http);
+        let socks_node = switch_residential_protocol(&http_node, Protocol::Socks)
+            .expect("should convert HTTP to SOCKS5");
+        assert_eq!(socks_node.protocol, Protocol::Socks);
+        assert_eq!(socks_node.outbound_json["type"], "socks");
+        assert_eq!(socks_node.outbound_json["version"], "5");
+        assert_eq!(socks_node.outbound_json["username"], "demo_u");
+        assert_eq!(socks_node.outbound_json["password"], "demo_p");
+        let back = switch_residential_protocol(&socks_node, Protocol::Http)
+            .expect("should convert SOCKS5 back to HTTP");
+        assert_eq!(back.protocol, Protocol::Http);
+        assert_eq!(back.outbound_json["type"], "http");
+        assert!(back.outbound_json.get("version").is_none());
     }
 
     #[test]
@@ -2501,5 +2861,43 @@ mod tests {
         tampered["outbounds"] = json!([{ "type": "direct", "tag": "direct" }]);
         assert!(!verify_standby_fail_closed(&tampered));
         assert!(!verify_fail_closed(&tampered));
+    }
+
+    #[test]
+    fn test_verify_fail_closed_enforces_tcp_only_routes_and_etime_parser() {
+        let mut res_node = parse_link(
+            r#"curl --proxy "socks5://demo_u:demo_p@198.51.100.88:7365/" https://ipv4.webshare.io/"#,
+        )
+        .unwrap();
+        res_node.detour_enabled = true;
+        res_node.detour_host = "127.0.0.1".into();
+        res_node.detour_port = 7897;
+        res_node.local_socks_enabled = true;
+        res_node.local_socks_port = Some(10801);
+
+        let cfg = build_single_node_probe_config(&res_node, 18088).expect("builds probe cfg");
+        assert!(verify_fail_closed(&cfg));
+
+        // Tampering the route rule to allow UDP or omitting network MUST fail verify_fail_closed!
+        let mut udp_tampered = cfg.clone();
+        udp_tampered["route"]["rules"][3]["network"] = json!(["tcp", "udp"]);
+        assert!(!verify_fail_closed(&udp_tampered));
+
+        let mut no_net_tampered = cfg.clone();
+        no_net_tampered["route"]["rules"][3]
+            .as_object_mut()
+            .unwrap()
+            .remove("network");
+        assert!(!verify_fail_closed(&no_net_tampered));
+
+        // Verify macOS ps etime parsing across MM:SS, HH:MM:SS, and DD-HH:MM:SS formats
+        assert_eq!(parse_ps_etime_secs("00:42"), Some(42));
+        assert_eq!(parse_ps_etime_secs("12:34"), Some(12 * 60 + 34));
+        assert_eq!(parse_ps_etime_secs("01:02:03"), Some(3600 + 120 + 3));
+        assert_eq!(
+            parse_ps_etime_secs("2-03:04:05"),
+            Some(2 * 86400 + 3 * 3600 + 4 * 60 + 5)
+        );
+        assert_eq!(parse_ps_etime_secs("  "), None);
     }
 }

@@ -427,7 +427,8 @@ export const AccountsView: React.FC<Props> = ({
   const hasAnyBoundNode =
     officialAccounts.some((a) => a.nodeId) ||
     (state.magpieBindings?.some((b) => b.nodeId) ?? false) ||
-    (magpieBridge?.accounts.some((a) => a.nodeId) ?? false);
+    (magpieBridge?.accounts.some((a) => a.nodeId) ?? false) ||
+    state.nodes.some((n) => n.localSocksEnabled && n.localSocksPort !== null);
   const reportNode = reportNodeId ? nodeMap.get(reportNodeId) ?? null : null;
 
   const showMagpieSection = Boolean(
@@ -498,22 +499,40 @@ export const AccountsView: React.FC<Props> = ({
       )}
 
       {/* Calm Engine Control Bar */}
-      <div className="mac-card rounded-2xl px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
+      <div
+        className={`mac-card rounded-2xl px-4 py-3.5 flex flex-wrap items-center justify-between gap-3 ${
+          engine?.running && !engine.configInSync ? "ring-1 ring-amber-300/90 bg-amber-50/40" : ""
+        }`}
+      >
         <div className="flex items-center gap-3">
           <span
             className={`w-2 h-2 rounded-full shrink-0 ${
               engine?.running
-                ? "bg-emerald-500 shadow-[0_0_0_3px_rgba(16,185,129,0.16)]"
+                ? engine.configInSync
+                  ? "bg-emerald-500 shadow-[0_0_0_3px_rgba(16,185,129,0.16)]"
+                  : "bg-amber-500 shadow-[0_0_0_3px_rgba(245,158,11,0.22)]"
                 : "bg-slate-300"
             }`}
           />
           <div className="flex items-baseline gap-2.5 flex-wrap">
             <span className="text-[14px] font-semibold text-[#1d1d1f]">
-              {engine?.running ? "代理引擎运行中" : "代理引擎未启动"}
-            </span>
-            <span className="text-[12px] text-[#86868b] tabular-nums">
               {engine?.running
-                ? listeningCount > 0
+                ? engine.configInSync
+                  ? "代理引擎运行中"
+                  : "代理引擎配置未同步"
+                : "代理引擎未启动"}
+            </span>
+            <span
+              className={`text-[12px] tabular-nums ${
+                engine?.running && !engine.configInSync
+                  ? "text-amber-700 font-medium"
+                  : "text-[#86868b]"
+              }`}
+            >
+              {engine?.running
+                ? !engine.configInSync
+                  ? "后台运行着旧配置 · 请点右侧重载立即生效"
+                  : listeningCount > 0
                   ? `${listeningCount} 个端口监听${engine.failClosedVerified ? " · 严格断网" : ""} · 开机常驻`
                   : hasAnyBoundNode
                   ? "后台待命 · 点击启用绑定端口"
@@ -1487,7 +1506,7 @@ export const AccountsView: React.FC<Props> = ({
                     );
                     return (
                       <option key={n.id} value={n.id}>
-                        {n.name} ({n.protocol.toUpperCase()})
+                        {n.name} ({n.protocol === "socks" ? "SOCKS5" : n.protocol.toUpperCase()})
                         {usedBy.length > 0 ? ` ⚠️ 已被 ${usedBy.join(",")} 使用` : ""}
                       </option>
                     );

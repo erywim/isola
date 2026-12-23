@@ -317,6 +317,8 @@ pub fn parse_vmess(raw: &str) -> Result<ProxyNode, String> {
         detour_enabled: false,
         detour_host: "127.0.0.1".to_string(),
         detour_port: 7897,
+        local_socks_enabled: false,
+        local_socks_port: None,
         last_probe: None,
         created_at: Utc::now().to_rfc3339(),
     })
@@ -543,33 +545,433 @@ pub fn parse_vless(raw: &str) -> Result<ProxyNode, String> {
         detour_enabled: false,
         detour_host: "127.0.0.1".to_string(),
         detour_port: 7897,
+        local_socks_enabled: false,
+        local_socks_port: None,
         last_probe: None,
         created_at: Utc::now().to_rfc3339(),
     })
 }
 
+/// Build an HTTP or SOCKS5 residential exit proxy node (Homeport relay pattern:
+/// local Clash handles encrypted transport handshake; remote residential proxy provides the clean exit IP).
+#[allow(clippy::too_many_arguments)]
+pub fn build_residential_proxy_node(
+    name: Option<String>,
+    protocol: Protocol,
+    server: &str,
+    server_port: u16,
+    username: Option<&str>,
+    password: Option<&str>,
+    use_tls: bool,
+    detour_enabled: bool,
+    detour_host: String,
+    detour_port: u16,
+    local_socks_enabled: bool,
+    local_socks_port: Option<u16>,
+) -> Result<ProxyNode, String> {
+    if !matches!(protocol, Protocol::Http | Protocol::Socks) {
+        return Err("住宅出口代理仅支持 HTTP 或 SOCKS5 协议".to_string());
+    }
+    let clean_server = server
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    if clean_server.is_empty() || is_private_or_local_host(&clean_server) {
+        return Err(format!(
+            "代理服务器地址无效或为内网/回环地址: {}",
+            if clean_server.is_empty() { "(空)" } else { &clean_server }
+        ));
+    }
+    if server_port == 0 {
+        return Err("代理端口必须在 1-65535 之间".to_string());
+    }
+
+    let clean_user = username.map(|u| u.trim()).filter(|u| !u.is_empty());
+    let clean_pass = password.map(|p| p.trim()).filter(|p| !p.is_empty());
+
+    let mut outbound = Map::new();
+    match protocol {
+        Protocol::Http => {
+            outbound.insert("type".into(), json!("http"));
+            outbound.insert("tag".into(), json!("upstream"));
+            outbound.insert("server".into(), json!(clean_server));
+            outbound.insert("server_port".into(), json!(server_port));
+            if let Some(u) = clean_user {
+                outbound.insert("username".into(), json!(u));
+            }
+            if let Some(p) = clean_pass {
+                outbound.insert("password".into(), json!(p));
+            }
+            if use_tls {
+                outbound.insert(
+                    "tls".into(),
+                    json!({ "enabled": true, "server_name": clean_server }),
+                );
+            }
+        }
+        Protocol::Socks => {
+            outbound.insert("type".into(), json!("socks"));
+            outbound.insert("tag".into(), json!("upstream"));
+            outbound.insert("server".into(), json!(clean_server));
+            outbound.insert("server_port".into(), json!(server_port));
+            outbound.insert("version".into(), json!("5"));
+            if let Some(u) = clean_user {
+                outbound.insert("username".into(), json!(u));
+            }
+            if let Some(p) = clean_pass {
+                outbound.insert("password".into(), json!(p));
+            }
+        }
+        _ => unreachable!(),
+    }
+
+    let proto_label = match protocol {
+        Protocol::Http => "住宅HTTP",
+        Protocol::Socks => "住宅SOCKS5",
+        _ => "住宅IP",
+    };
+    let final_name = name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{proto_label}-{clean_server}:{server_port}"));
+
+    Ok(ProxyNode {
+        id: Uuid::new_v4().to_string(),
+        name: final_name,
+        protocol,
+        server: clean_server,
+        server_port,
+        raw_link: String::new(),
+        outbound_json: Value::Object(outbound),
+        detour_enabled,
+        detour_host,
+        detour_port,
+        local_socks_enabled,
+        local_socks_port,
+        last_probe: None,
+        created_at: Utc::now().to_rfc3339(),
+    })
+}
+
+/// Shell-quote-aware tokenizer for parsing pasted `curl --proxy ...` commands.
+fn split_shell_tokens(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+
+    for ch in input.chars() {
+        if escape {
+            current.push(ch);
+            escape = false;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\\' => escape = true,
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            c if c.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            other => current.push(other),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Parse `http://`, `https://`, `socks5://`, `socks5h://`, `socks://` proxy URLs.
+pub fn parse_http_or_socks_url(
+    raw: &str,
+    fallback_user: Option<&str>,
+    fallback_pass: Option<&str>,
+    default_proto: Option<Protocol>,
+) -> Result<ProxyNode, String> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    let has_scheme = trimmed.contains("://");
+    let normalized = if has_scheme {
+        trimmed.to_string()
+    } else {
+        let prefix = match default_proto {
+            Some(Protocol::Socks) => "socks5://",
+            _ => "http://",
+        };
+        format!("{prefix}{trimmed}")
+    };
+
+    let parsed = Url::parse(&normalized).map_err(|e| format!("代理 URL 解析失败: {e}"))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let (protocol, use_tls) = match scheme.as_str() {
+        "http" => (Protocol::Http, false),
+        "https" => (Protocol::Http, true),
+        "socks" | "socks5" | "socks5h" => (Protocol::Socks, false),
+        other => return Err(format!("不支持的代理协议: {other}")),
+    };
+
+    let server = parsed
+        .host_str()
+        .ok_or_else(|| "代理地址缺少主机名或 IP".to_string())?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let port = parsed
+        .port()
+        .ok_or_else(|| "代理地址缺少端口（例如 :7365）".to_string())?;
+
+    let url_user = percent_decode_str(parsed.username())
+        .decode_utf8_lossy()
+        .to_string();
+    let url_pass = parsed
+        .password()
+        .map(|p| percent_decode_str(p).decode_utf8_lossy().to_string());
+
+    let user = if !url_user.is_empty() {
+        Some(url_user)
+    } else {
+        fallback_user.map(|s| s.to_string())
+    };
+    let pass = if url_pass.as_deref().map(|p| !p.is_empty()).unwrap_or(false) {
+        url_pass
+    } else {
+        fallback_pass.map(|s| s.to_string())
+    };
+
+    let frag_name = parsed
+        .fragment()
+        .map(|f| percent_decode_str(f).decode_utf8_lossy().trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    build_residential_proxy_node(
+        frag_name,
+        protocol,
+        &server,
+        port,
+        user.as_deref(),
+        pass.as_deref(),
+        use_tls,
+        false,
+        "127.0.0.1".to_string(),
+        7897,
+        false,
+        None,
+    )
+}
+
+/// Parse a pasted `curl` command such as:
+/// `curl --proxy "http://user:pass@198.51.100.88:7365/" https://ipv4.webshare.io/`
+/// or `curl -x 198.51.100.88:7365 -U user:pass https://...`
+/// or `curl --socks5-hostname user:pass@198.51.100.88:7365 https://...`
+pub fn parse_curl_proxy_command(raw: &str) -> Result<ProxyNode, String> {
+    let tokens = split_shell_tokens(raw);
+    if tokens.is_empty() || !tokens[0].eq_ignore_ascii_case("curl") {
+        return Err("不是有效的 curl 代理命令".to_string());
+    }
+
+    let mut proxy_arg: Option<String> = None;
+    let mut default_proto: Option<Protocol> = None;
+    let mut proxy_user: Option<(String, String)> = None;
+
+    let mut i = 1usize;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok == "--proxy" || tok == "-x" {
+            if let Some(val) = tokens.get(i + 1) {
+                proxy_arg = Some(val.clone());
+                default_proto = Some(Protocol::Http);
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = tok.strip_prefix("--proxy=") {
+            proxy_arg = Some(val.to_string());
+            default_proto = Some(Protocol::Http);
+        } else if tok.len() > 2 && tok.starts_with("-x") {
+            proxy_arg = Some(tok[2..].to_string());
+            default_proto = Some(Protocol::Http);
+        } else if tok == "--socks5" || tok == "--socks5-hostname" {
+            if let Some(val) = tokens.get(i + 1) {
+                proxy_arg = Some(val.clone());
+                default_proto = Some(Protocol::Socks);
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = tok
+            .strip_prefix("--socks5=")
+            .or_else(|| tok.strip_prefix("--socks5-hostname="))
+        {
+            proxy_arg = Some(val.to_string());
+            default_proto = Some(Protocol::Socks);
+        } else if tok == "-U" || tok == "--proxy-user" {
+            if let Some(val) = tokens.get(i + 1) {
+                if let Some((u, p)) = val.split_once(':') {
+                    proxy_user = Some((u.to_string(), p.to_string()));
+                } else {
+                    proxy_user = Some((val.clone(), String::new()));
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = tok.strip_prefix("--proxy-user=") {
+            if let Some((u, p)) = val.split_once(':') {
+                proxy_user = Some((u.to_string(), p.to_string()));
+            } else {
+                proxy_user = Some((val.to_string(), String::new()));
+            }
+        } else if tok.len() > 2 && tok.starts_with("-U") {
+            let val = &tok[2..];
+            if let Some((u, p)) = val.split_once(':') {
+                proxy_user = Some((u.to_string(), p.to_string()));
+            } else {
+                proxy_user = Some((val.to_string(), String::new()));
+            }
+        }
+        i += 1;
+    }
+
+    let raw_proxy = proxy_arg.ok_or_else(|| {
+        "curl 命令中未找到 --proxy / -x / --socks5 参数".to_string()
+    })?;
+    let (fu, fp) = match proxy_user {
+        Some((u, p)) => (Some(u), Some(p)),
+        None => (None, None),
+    };
+    parse_http_or_socks_url(&raw_proxy, fu.as_deref(), fp.as_deref(), default_proto)
+}
+
+/// Parse `host:port:user:pass`, `host:port`, or `user:pass@host:port` lines commonly exported by Webshare / residential proxy panels.
+fn parse_delimited_proxy_line(raw: &str) -> Result<ProxyNode, String> {
+    let trimmed = raw.trim();
+    if trimmed.contains('@') && !trimmed.contains(' ') {
+        return parse_http_or_socks_url(trimmed, None, None, Some(Protocol::Http));
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() == 4 {
+        let host = parts[0].trim();
+        let port: u16 = parts[1]
+            .trim()
+            .parse()
+            .map_err(|_| format!("代理端口无效: {}", parts[1]))?;
+        let user = parts[2].trim();
+        let pass = parts[3].trim();
+        return build_residential_proxy_node(
+            None,
+            Protocol::Http,
+            host,
+            port,
+            Some(user),
+            Some(pass),
+            false,
+            false,
+            "127.0.0.1".to_string(),
+            7897,
+            false,
+            None,
+        );
+    }
+    if parts.len() == 2 {
+        let host = parts[0].trim();
+        if let Ok(port) = parts[1].trim().parse::<u16>() {
+            if port > 0 && (is_ip_literal(host) || host.contains('.')) {
+                return build_residential_proxy_node(
+                    None,
+                    Protocol::Http,
+                    host,
+                    port,
+                    None,
+                    None,
+                    false,
+                    false,
+                    "127.0.0.1".to_string(),
+                    7897,
+                    false,
+                    None,
+                );
+            }
+        }
+    }
+    Err("仅支持 vless://、vmess://、http://、socks5://、curl --proxy ... 或 IP:端口:用户名:密码".to_string())
+}
+
 pub fn parse_link(raw: &str) -> Result<ProxyNode, String> {
     let trimmed = raw.trim();
-    if trimmed.starts_with("vless://") {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("vless://") {
         parse_vless(trimmed)
-    } else if trimmed.starts_with("vmess://") {
+    } else if lower.starts_with("vmess://") {
         parse_vmess(trimmed)
+    } else if lower.starts_with("curl ") || lower.starts_with("curl\t") {
+        parse_curl_proxy_command(trimmed)
+    } else if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("socks5://")
+        || lower.starts_with("socks5h://")
+        || lower.starts_with("socks://")
+    {
+        parse_http_or_socks_url(trimmed, None, None, None)
     } else {
-        Err("仅支持 vless:// 或 vmess:// 链接".to_string())
+        parse_delimited_proxy_line(trimmed)
     }
 }
 
 pub fn parse_links_batch(text: &str) -> (Vec<ProxyNode>, Vec<String>) {
+    // Join backslash line continuations (e.g. multi-line `curl \` commands) before splitting lines
+    let mut logical_lines: Vec<(usize, String)> = Vec::new();
+    let mut acc = String::new();
+    let mut start_line = 1usize;
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed_end = raw_line.trim_end();
+        if acc.is_empty() {
+            start_line = line_no;
+        }
+        if let Some(without_slash) = trimmed_end.strip_suffix('\\') {
+            acc.push_str(without_slash.trim());
+            acc.push(' ');
+        } else {
+            if acc.is_empty() {
+                logical_lines.push((line_no, raw_line.trim().to_string()));
+            } else {
+                acc.push_str(raw_line.trim());
+                logical_lines.push((start_line, std::mem::take(&mut acc)));
+            }
+        }
+    }
+    if !acc.trim().is_empty() {
+        logical_lines.push((start_line, acc.trim().to_string()));
+    }
+
     let mut nodes = Vec::new();
     let mut errors = Vec::new();
-    for (idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
+    for (line_no, trimmed) in logical_lines {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        match parse_link(trimmed) {
+        match parse_link(&trimmed) {
             Ok(node) => nodes.push(node),
-            Err(err) => errors.push(format!("第 {} 行: {}", idx + 1, err)),
+            Err(err) => errors.push(format!("第 {} 行: {}", line_no, err)),
         }
     }
     (nodes, errors)
@@ -629,5 +1031,56 @@ mod tests {
         assert!(is_private_or_local_host("100.64.1.2"));
         assert!(!is_private_or_local_host("fcdn.example.com"));
         assert!(!is_private_or_local_host("fd-us1.example.com"));
+    }
+
+    #[test]
+    fn test_parse_homeport_curl_http_socks_and_delimited() {
+        // 1. Webshare-style curl command with quoted URL & trailing slash
+        let curl_cmd = r#"curl --proxy "http://demo_user:demo_pass_123@198.51.100.42:7365/" https://ipv4.webshare.io/"#;
+        let n1 = parse_link(curl_cmd).expect("should parse curl --proxy command");
+        assert_eq!(n1.protocol, Protocol::Http);
+        assert_eq!(n1.server, "198.51.100.42");
+        assert_eq!(n1.server_port, 7365);
+        assert_eq!(n1.outbound_json["type"], "http");
+        assert_eq!(n1.outbound_json["username"], "demo_user");
+        assert_eq!(n1.outbound_json["password"], "demo_pass_123");
+
+        // 2. curl -x + -U separate flags + SOCKS5
+        let curl_socks = "curl --socks5-hostname 203.0.113.88:1080 -U bob:s3cr3t https://api.ipify.org";
+        let n2 = parse_link(curl_socks).expect("should parse curl --socks5-hostname");
+        assert_eq!(n2.protocol, Protocol::Socks);
+        assert_eq!(n2.server, "203.0.113.88");
+        assert_eq!(n2.server_port, 1080);
+        assert_eq!(n2.outbound_json["type"], "socks");
+        assert_eq!(n2.outbound_json["version"], "5");
+        assert_eq!(n2.outbound_json["username"], "bob");
+        assert_eq!(n2.outbound_json["password"], "s3cr3t");
+
+        // 3. Direct socks5:// URL with fragment name
+        let socks_url = "socks5://alice:pw99@198.51.100.55:9050#US-Home-Webshare";
+        let n3 = parse_link(socks_url).expect("should parse socks5 url");
+        assert_eq!(n3.protocol, Protocol::Socks);
+        assert_eq!(n3.name, "US-Home-Webshare");
+        assert_eq!(n3.outbound_json["username"], "alice");
+
+        // 4. Delimited IP:PORT:USER:PASS line
+        let line = "198.51.100.77:8000:u1:p1";
+        let n4 = parse_link(line).expect("should parse ip:port:user:pass");
+        assert_eq!(n4.protocol, Protocol::Http);
+        assert_eq!(n4.server, "198.51.100.77");
+        assert_eq!(n4.server_port, 8000);
+        assert_eq!(n4.outbound_json["username"], "u1");
+        assert_eq!(n4.outbound_json["password"], "p1");
+
+        // 5. Private IP proxy MUST be rejected
+        assert!(parse_link("http://u:p@127.0.0.1:7897").is_err());
+        assert!(parse_link("curl --proxy http://192.168.1.5:8080 https://example.com").is_err());
+
+        // 6. Multi-line backslash-continued curl batch
+        let batch = "curl \\\n  --proxy \"http://u2:p2@198.51.100.99:7365/\" \\\n  https://ipv4.webshare.io/\n";
+        let (nodes, errs) = parse_links_batch(batch);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].server, "198.51.100.99");
     }
 }

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   CheckCircle2,
   ExternalLink,
   Loader2,
@@ -9,6 +10,7 @@ import {
   ShieldCheck,
   Stethoscope,
   Users,
+  X,
   XCircle,
 } from "lucide-react";
 import { api } from "./api";
@@ -50,12 +52,14 @@ export function App() {
   const [pendingLogin, setPendingLogin] = useState<PendingLoginUrl | null>(null);
   const [toast, setToast] = useState<Toast | null>(null);
   const [restarting, setRestarting] = useState(false);
+  const [syncReloading, setSyncReloading] = useState(false);
   const [engineChecked, setEngineChecked] = useState(false);
   const [gateBusy, setGateBusy] = useState(false);
   const [gateError, setGateError] = useState<string | null>(null);
   const prevSigninActiveRef = useRef(false);
   const prevBtmDisabledRef = useRef(false);
   const autoReenablingRef = useRef(false);
+  const toastTimerRef = useRef<number | null>(null);
 
   const handleRestartApp = async () => {
     setRestarting(true);
@@ -67,11 +71,37 @@ export function App() {
     }
   };
 
+  const handleSyncReloadEngine = async () => {
+    setSyncReloading(true);
+    try {
+      const eng = await api.startOrReloadEngine();
+      setEngine(eng);
+      await refreshAll();
+      showToast(true, "已同步配置并重载后台 sing-box 引擎");
+    } catch (err) {
+      showToast(false, "同步重载引擎失败", String(err));
+    } finally {
+      setSyncReloading(false);
+    }
+  };
+
+  const dismissToast = useCallback(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToast(null);
+  }, []);
+
   const showToast = useCallback((ok: boolean, message: string, detail?: string | null) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
     const id = Date.now();
     setToast({ id, ok, message, detail });
-    setTimeout(() => {
+    toastTimerRef.current = window.setTimeout(() => {
       setToast((prev) => (prev?.id === id ? null : prev));
+      toastTimerRef.current = null;
     }, 5200);
   }, []);
 
@@ -460,13 +490,27 @@ export function App() {
         {/* Calm Bottom Status & In-App Restart */}
         <div className="p-3 m-2.5 rounded-xl bg-white/75 border border-black/[0.05] space-y-2">
           <div className="flex items-center justify-between text-[11.5px]">
-            <span className="inline-flex items-center gap-1.5 text-[#515154]">
+            <span
+              className={`inline-flex items-center gap-1.5 ${
+                engine?.running && !engine.configInSync
+                  ? "text-amber-700 font-medium"
+                  : "text-[#515154]"
+              }`}
+            >
               <span
                 className={`w-1.5 h-1.5 rounded-full ${
-                  engine?.running ? "bg-emerald-500" : "bg-slate-300"
+                  engine?.running
+                    ? engine.configInSync
+                      ? "bg-emerald-500"
+                      : "bg-amber-500"
+                    : "bg-slate-300"
                 }`}
               />
-              {engine?.running ? "引擎运行中" : "引擎已停止"}
+              {engine?.running
+                ? engine.configInSync
+                  ? "引擎运行中"
+                  : "配置待同步"
+                : "引擎已停止"}
             </span>
             <span className="font-mono text-[11px] text-[#86868b] tabular-nums">
               {engine?.activePorts.filter((p) => p.listening).length ?? 0} 端口
@@ -516,6 +560,30 @@ export function App() {
             </button>
           </div>
         </header>
+
+        {/* Global Live Config Drift Alert (ONLY shown if running sing-box differs from state.json) */}
+        {engine?.running && !engine.configInSync && (
+          <div className="px-7 py-2.5 bg-amber-50 border-b border-amber-200/90 flex items-center justify-between gap-4 shrink-0">
+            <div className="flex items-center gap-2.5 min-w-0 text-[12.5px] text-amber-950">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+              <span className="truncate">
+                检测到后台 <code className="font-mono font-medium">sing-box</code> 仍在运行旧配置，与当前节点/协议不一致，请立即重载以防断连或配置偏差。
+              </span>
+            </div>
+            <button
+              onClick={handleSyncReloadEngine}
+              disabled={syncReloading}
+              className="btn-press shrink-0 inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[12px] font-medium disabled:opacity-60"
+            >
+              {syncReloading ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RotateCw className="w-3.5 h-3.5" />
+              )}
+              {syncReloading ? "同步中..." : "立即同步重载"}
+            </button>
+          </div>
+        )}
 
         {/* Scrollable Workspace with Calm Max-Width */}
         <div className="flex-1 overflow-y-auto px-7 py-6">
@@ -739,13 +807,27 @@ export function App() {
           {tab === "nodes" && state && (
             <NodesView
               state={state}
+              engine={engine}
+              detectedClashPort={preflight?.clashPort ?? null}
+              clashDetected={preflight?.clashDetected ?? false}
               legacyAvailable={preflight?.legacyImportAvailable ?? false}
-              onImportBatch={async (rawText) => {
+              onImportBatch={async (rawText, options) => {
                 try {
-                  const res = await api.importNodesBatch(rawText);
+                  const res = await api.importNodesBatch(rawText, options);
                   await refreshAll();
                   if (res.imported.length > 0 && res.errors.length === 0) {
-                    showToast(true, `成功导入 ${res.imported.length} 个代理节点`);
+                    const socksNodes = res.imported.filter(
+                      (n) => n.localSocksEnabled && n.localSocksPort
+                    );
+                    showToast(
+                      true,
+                      `成功导入 ${res.imported.length} 个代理节点`,
+                      socksNodes.length > 0
+                        ? `本地 SOCKS5 已开放：${socksNodes
+                            .map((n) => `127.0.0.1:${n.localSocksPort}`)
+                            .join("、")}`
+                        : null
+                    );
                   } else if (res.imported.length > 0) {
                     showToast(
                       true,
@@ -759,6 +841,53 @@ export function App() {
                   showToast(false, "导入节点失败", String(err));
                 }
               }}
+              onAddResidentialNode={async (input) => {
+                try {
+                  const next = await api.addResidentialNode(input);
+                  setState(next);
+                  await refreshAll();
+                  const added = next.nodes[next.nodes.length - 1];
+                  showToast(
+                    true,
+                    `已添加住宅出口 IP「${added?.name ?? input.server}」`,
+                    added?.localSocksEnabled && added.localSocksPort
+                      ? `本地 SOCKS5 已就绪：socks5://127.0.0.1:${added.localSocksPort}（可直接填入指纹浏览器或绑定 Claude 账号）`
+                      : "可在「账号与 IP」绑定给任意 Claude 账号，或随时一键开放本地 SOCKS5"
+                  );
+                } catch (err) {
+                  showToast(false, "添加住宅出口 IP 失败", String(err));
+                  throw err;
+                }
+              }}
+              onToggleNodeLocalSocks={async (nodeId, enabled, customPort) => {
+                try {
+                  const next = await api.toggleNodeLocalSocks(nodeId, enabled, customPort);
+                  setState(next);
+                  await refreshAll();
+                  const target = next.nodes.find((n) => n.id === nodeId);
+                  if (enabled && target?.localSocksPort) {
+                    showToast(
+                      true,
+                      `已开放本地 SOCKS5：127.0.0.1:${target.localSocksPort}`,
+                      "指纹浏览器选择 SOCKS5，主机 127.0.0.1，账密留空即可使用"
+                    );
+                  } else {
+                    showToast(true, "已关闭该节点的本地 SOCKS5 端口");
+                  }
+                } catch (err) {
+                  showToast(false, "切换本地 SOCKS5 端口失败", String(err));
+                }
+              }}
+              onTestNodeLocalSocks={async (nodeId) => {
+                try {
+                  const res = await api.testNodeLocalSocks(nodeId);
+                  await refreshAll();
+                  showToast(res.ok, res.message, res.detail);
+                } catch (err) {
+                  showToast(false, "实测本地 SOCKS5 失败", String(err));
+                }
+              }}
+              onCopyText={handleCopyText}
               onImportLegacy={handleImportLegacy}
               onProbeNode={handleProbeNode}
               onOpenCheckers={handleOpenCheckers}
@@ -994,15 +1123,18 @@ export function App() {
         </div>
       )}
 
-      {/* Floating Apple-style Toast */}
+      {/* Floating Apple-style Toast (top-right with close button) */}
       {toast && (
-        <div className="fixed bottom-5 right-5 z-50 max-w-md mac-card rounded-2xl px-4 py-3 flex items-start gap-2.5 shadow-lg border border-black/[0.08]">
+        <div
+          role="status"
+          className="no-drag fixed top-4 right-5 z-[60] max-w-md bg-white/95 backdrop-blur-md rounded-2xl pl-4 pr-2.5 py-3 flex items-start gap-2.5 shadow-[0_10px_30px_rgba(0,0,0,0.12)] border border-black/[0.08]"
+        >
           {toast.ok ? (
             <CheckCircle2 className="w-4 h-4 text-emerald-500 mt-0.5 shrink-0" />
           ) : (
             <XCircle className="w-4 h-4 text-rose-500 mt-0.5 shrink-0" />
           )}
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1 pr-1">
             <div className="text-[13px] font-semibold text-[#1d1d1f]">
               {toast.message}
             </div>
@@ -1012,6 +1144,15 @@ export function App() {
               </div>
             )}
           </div>
+          <button
+            type="button"
+            onClick={dismissToast}
+            className="btn-press p-1 rounded-lg hover:bg-black/[0.06] text-[#86868b] hover:text-[#1d1d1f] shrink-0"
+            aria-label="关闭提示"
+            title="关闭"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
     </div>

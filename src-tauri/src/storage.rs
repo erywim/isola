@@ -208,6 +208,7 @@ pub fn allocate_port(state: &AppState) -> Result<u16, String> {
         .filter_map(|a| a.local_port)
         .collect();
     used.extend(state.magpie_bindings.iter().filter_map(|b| b.local_port));
+    used.extend(state.nodes.iter().filter_map(|n| n.local_socks_port));
     if let Some(ref slot) = state.magpie_signin_slot {
         used.push(slot.local_port);
     }
@@ -218,6 +219,27 @@ pub fn allocate_port(state: &AppState) -> Result<u16, String> {
         }
     }
     Err("2081-2199 与 12081-12999 本地端口均被占用".to_string())
+}
+
+/// Allocate a dedicated loopback port (10801..10999) for exposing a node as a local SOCKS5/HTTP gateway
+/// for fingerprint browsers (AdsPower / BitBrowser) or other local apps.
+pub fn allocate_socks_port(state: &AppState) -> Result<u16, String> {
+    let mut used: Vec<u16> = state
+        .accounts
+        .iter()
+        .filter_map(|a| a.local_port)
+        .collect();
+    used.extend(state.magpie_bindings.iter().filter_map(|b| b.local_port));
+    used.extend(state.nodes.iter().filter_map(|n| n.local_socks_port));
+    if let Some(ref slot) = state.magpie_signin_slot {
+        used.push(slot.local_port);
+    }
+    for port in (10801u16..=10999).chain(13801u16..=13999) {
+        if !used.contains(&port) && !is_port_listening(port) {
+            return Ok(port);
+        }
+    }
+    Err("10801-10999 与 13801-13999 本地 SOCKS5 端口均被占用".to_string())
 }
 
 pub fn allocate_ephemeral_port() -> Result<u16, String> {
@@ -252,6 +274,7 @@ fn node_dedup_key(node: &ProxyNode) -> String {
         .outbound_json
         .get("uuid")
         .and_then(|v| v.as_str())
+        .or_else(|| node.outbound_json.get("username").and_then(|v| v.as_str()))
         .unwrap_or("");
     let path = node
         .outbound_json
@@ -362,6 +385,8 @@ fn extract_legacy_nodes_from_config(cfg_path: &Path) -> Result<Vec<ProxyNode>, S
             detour_enabled,
             detour_host: "127.0.0.1".to_string(),
             detour_port,
+            local_socks_enabled: false,
+            local_socks_port: None,
             last_probe: None,
             created_at: Utc::now().to_rfc3339(),
         };

@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from "react";
 import {
   Activity,
+  Copy,
   FileSearch,
   FolderInput,
   Globe,
@@ -9,16 +10,49 @@ import {
   Plus,
   Search,
   Settings2,
+  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
-import type { AppState, ProxyNode } from "../types";
+import type { AppState, EngineStatus, ProxyNode } from "../types";
 import { NetCoffeeReportModal } from "./NetCoffeeReportModal";
 
 interface Props {
   state: AppState;
+  engine: EngineStatus | null;
+  detectedClashPort: number | null;
+  clashDetected: boolean;
   legacyAvailable: boolean;
-  onImportBatch: (rawText: string) => Promise<void>;
+  onImportBatch: (
+    rawText: string,
+    options?: {
+      defaultDetourForProxy?: boolean;
+      detourHost?: string;
+      detourPort?: number;
+      enableLocalSocks?: boolean;
+    }
+  ) => Promise<void>;
+  onAddResidentialNode: (input: {
+    name?: string | null;
+    protocol: "http" | "socks";
+    server: string;
+    serverPort: number;
+    username?: string | null;
+    password?: string | null;
+    useTls?: boolean;
+    detourEnabled: boolean;
+    detourHost: string;
+    detourPort: number;
+    localSocksEnabled: boolean;
+    localSocksPort?: number | null;
+  }) => Promise<void>;
+  onToggleNodeLocalSocks: (
+    nodeId: string,
+    enabled: boolean,
+    customPort?: number | null
+  ) => Promise<void>;
+  onTestNodeLocalSocks: (nodeId: string) => Promise<void>;
+  onCopyText: (text: string, label: string) => void;
   onImportLegacy: () => Promise<void>;
   onProbeNode: (nodeId: string) => Promise<void>;
   onOpenCheckers: (nodeId: string, urls?: string[]) => Promise<void>;
@@ -32,17 +66,198 @@ interface Props {
   onUpdateNode: (input: {
     id: string;
     name: string;
+    protocol?: "http" | "socks";
     detourEnabled: boolean;
     detourHost: string;
     detourPort: number;
+    localSocksEnabled?: boolean;
+    localSocksPort?: number | null;
   }) => Promise<void>;
   onDeleteNode: (nodeId: string) => Promise<void>;
 }
 
+interface ParsedProxySnippet {
+  protocol: "http" | "socks";
+  useTls: boolean;
+  server: string;
+  serverPort: number;
+  username: string;
+  password: string;
+  name?: string;
+}
+
+function splitShellTokens(input: string): string[] {
+  const tokens: string[] = [];
+  let cur = "";
+  let inSingle = false;
+  let inDouble = false;
+  let esc = false;
+  for (const ch of input) {
+    if (esc) {
+      cur += ch;
+      esc = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      else cur += ch;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') inDouble = false;
+      else if (ch === "\\") esc = true;
+      else cur += ch;
+      continue;
+    }
+    if (ch === "\\") esc = true;
+    else if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    else if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function parseProxyUrlSnippet(
+  rawUrl: string,
+  fallbackUser = "",
+  fallbackPass = "",
+  defaultProto: "http" | "socks" = "http"
+): ParsedProxySnippet | null {
+  const cleaned = rawUrl.trim().replace(/^['"]|['"]$/g, "");
+  if (!cleaned) return null;
+  const hasScheme = cleaned.includes("://");
+  const normalized = hasScheme
+    ? cleaned
+    : `${defaultProto === "socks" ? "socks5" : "http"}://${cleaned}`;
+  try {
+    const u = new URL(normalized);
+    const scheme = u.protocol.replace(/:$/, "").toLowerCase();
+    let protocol: "http" | "socks" = "http";
+    let useTls = false;
+    if (scheme === "http") {
+      protocol = "http";
+    } else if (scheme === "https") {
+      protocol = "http";
+      useTls = true;
+    } else if (scheme === "socks" || scheme === "socks5" || scheme === "socks5h") {
+      protocol = "socks";
+    } else {
+      return null;
+    }
+    const server = u.hostname.replace(/^\[|\]$/g, "");
+    const serverPort = Number(u.port);
+    if (!server || !Number.isInteger(serverPort) || serverPort < 1 || serverPort > 65535) {
+      return null;
+    }
+    const username = u.username ? decodeURIComponent(u.username) : fallbackUser;
+    const password = u.password ? decodeURIComponent(u.password) : fallbackPass;
+    const frag = u.hash ? decodeURIComponent(u.hash.slice(1)).trim() : "";
+    return {
+      protocol,
+      useTls,
+      server,
+      serverPort,
+      username,
+      password,
+      name: frag || undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function parseProxySnippet(raw: string): ParsedProxySnippet | null {
+  const joined = raw.replace(/\\\s*\r?\n/g, " ").trim();
+  if (!joined) return null;
+
+  if (/^curl\s+/i.test(joined)) {
+    const tokens = splitShellTokens(joined);
+    let proxyArg = "";
+    let defaultProto: "http" | "socks" = "http";
+    let user = "";
+    let pass = "";
+
+    for (let i = 1; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if ((tok === "--proxy" || tok === "-x") && tokens[i + 1]) {
+        proxyArg = tokens[++i];
+        defaultProto = "http";
+      } else if (tok.startsWith("--proxy=")) {
+        proxyArg = tok.slice("--proxy=".length);
+        defaultProto = "http";
+      } else if (tok.startsWith("-x") && tok.length > 2) {
+        proxyArg = tok.slice(2);
+        defaultProto = "http";
+      } else if ((tok === "--socks5" || tok === "--socks5-hostname") && tokens[i + 1]) {
+        proxyArg = tokens[++i];
+        defaultProto = "socks";
+      } else if (tok.startsWith("--socks5=") || tok.startsWith("--socks5-hostname=")) {
+        proxyArg = tok.slice(tok.indexOf("=") + 1);
+        defaultProto = "socks";
+      } else if ((tok === "-U" || tok === "--proxy-user") && tokens[i + 1]) {
+        const up = tokens[++i];
+        const idx = up.indexOf(":");
+        if (idx >= 0) {
+          user = up.slice(0, idx);
+          pass = up.slice(idx + 1);
+        } else {
+          user = up;
+        }
+      } else if (tok.startsWith("--proxy-user=")) {
+        const up = tok.slice("--proxy-user=".length);
+        const idx = up.indexOf(":");
+        if (idx >= 0) {
+          user = up.slice(0, idx);
+          pass = up.slice(idx + 1);
+        } else {
+          user = up;
+        }
+      }
+    }
+    if (!proxyArg) return null;
+    return parseProxyUrlSnippet(proxyArg, user, pass, defaultProto);
+  }
+
+  if (/^(https?|socks5h?|socks):\/\//i.test(joined) || (joined.includes("@") && !/\s/.test(joined))) {
+    return parseProxyUrlSnippet(joined);
+  }
+
+  const parts = joined.split(":");
+  if (parts.length === 4) {
+    const port = Number(parts[1].trim());
+    if (parts[0].trim() && Number.isInteger(port) && port >= 1 && port <= 65535) {
+      return {
+        protocol: "http",
+        useTls: false,
+        server: parts[0].trim(),
+        serverPort: port,
+        username: parts[2].trim(),
+        password: parts[3].trim(),
+      };
+    }
+  }
+  return null;
+}
+
 export const NodesView: React.FC<Props> = ({
   state,
+  engine,
+  detectedClashPort,
+  clashDetected,
   legacyAvailable,
   onImportBatch,
+  onAddResidentialNode,
+  onToggleNodeLocalSocks,
+  onTestNodeLocalSocks,
+  onCopyText,
   onImportLegacy,
   onProbeNode,
   onOpenCheckers,
@@ -52,11 +267,39 @@ export const NodesView: React.FC<Props> = ({
   onUpdateNode,
   onDeleteNode,
 }) => {
+  const defaultClashPort = detectedClashPort ?? 7897;
+
   const [importOpen, setImportOpen] = useState(state.nodes.length === 0);
+  const [importTab, setImportTab] = useState<"residential" | "batch">("residential");
+
+  // Visual Homeport Residential IP Form
+  const [smartPaste, setSmartPaste] = useState("");
+  const [smartHint, setSmartHint] = useState<string | null>(null);
+  const [resProto, setResProto] = useState<"http" | "socks">("http");
+  const [resUseTls, setResUseTls] = useState(false);
+  const [resServer, setResServer] = useState("");
+  const [resPort, setResPort] = useState("");
+  const [resUser, setResUser] = useState("");
+  const [resPass, setResPass] = useState("");
+  const [resName, setResName] = useState("");
+  const [resNameTouched, setResNameTouched] = useState(false);
+  const [resDetourEnabled, setResDetourEnabled] = useState(true);
+  const [resDetourHost, setResDetourHost] = useState("127.0.0.1");
+  const [resDetourPort, setResDetourPort] = useState(defaultClashPort);
+  const [resSocksEnabled, setResSocksEnabled] = useState(false);
+  const [resSocksPort, setResSocksPort] = useState("");
+  const [savingRes, setSavingRes] = useState(false);
+
+  // Batch Paste Form
   const [rawLinks, setRawLinks] = useState("");
+  const [batchDetour, setBatchDetour] = useState(true);
+  const [batchSocks, setBatchSocks] = useState(false);
   const [importing, setImporting] = useState(false);
+
   const [search, setSearch] = useState("");
   const [probingId, setProbingId] = useState<string | null>(null);
+  const [socksBusyId, setSocksBusyId] = useState<string | null>(null);
+  const [testingSocksId, setTestingSocksId] = useState<string | null>(null);
   const [openingBrowserId, setOpeningBrowserId] = useState<string | null>(null);
   const [reportModal, setReportModal] = useState<{
     nodeId: string;
@@ -65,9 +308,12 @@ export const NodesView: React.FC<Props> = ({
   const [editing, setEditing] = useState<ProxyNode | null>(null);
 
   const [editName, setEditName] = useState("");
+  const [editProto, setEditProto] = useState<"http" | "socks">("socks");
   const [detourEnabled, setDetourEnabled] = useState(false);
   const [detourHost, setDetourHost] = useState("127.0.0.1");
-  const [detourPort, setDetourPort] = useState(7897);
+  const [detourPort, setDetourPort] = useState(defaultClashPort);
+  const [editSocksEnabled, setEditSocksEnabled] = useState(false);
+  const [editSocksPort, setEditSocksPort] = useState("");
 
   // Map nodeId -> bound account labels (both standalone & Magpie)
   const boundMap = useMemo(() => {
@@ -89,25 +335,125 @@ export const NodesView: React.FC<Props> = ({
     return m;
   }, [state.accounts, state.magpieBindings]);
 
+  // Live listening status for dedicated node SOCKS5 ports
+  const socksListeningMap = useMemo(() => {
+    const m = new Map<string, boolean>();
+    for (const p of engine?.activePorts ?? []) {
+      if (p.accountId.startsWith("socks-")) {
+        m.set(p.nodeId, p.listening);
+      }
+    }
+    return m;
+  }, [engine?.activePorts]);
+
   const filteredNodes = useMemo(() => {
     const q = search.trim().toLowerCase();
     if (!q) return state.nodes;
     return state.nodes.filter((n) => {
       const exitIp = n.lastProbe?.exitIp ?? "";
+      const socksStr = n.localSocksPort ? String(n.localSocksPort) : "";
       return (
         n.name.toLowerCase().includes(q) ||
         n.server.toLowerCase().includes(q) ||
-        exitIp.toLowerCase().includes(q)
+        exitIp.toLowerCase().includes(q) ||
+        socksStr.includes(q)
       );
     });
   }, [state.nodes, search]);
+
+  const handleSmartPasteChange = (val: string) => {
+    setSmartPaste(val);
+    const parsed = parseProxySnippet(val);
+    if (parsed) {
+      const isWebshare = /webshare\.io/i.test(val);
+      const preferredProto: "http" | "socks" =
+        isWebshare && parsed.protocol === "http" && !parsed.useTls ? "socks" : parsed.protocol;
+      setResProto(preferredProto);
+      setResUseTls(preferredProto === "http" ? parsed.useTls : false);
+      setResServer(parsed.server);
+      setResPort(String(parsed.serverPort));
+      setResUser(parsed.username);
+      setResPass(parsed.password);
+      if (!resNameTouched) {
+        setResName(
+          parsed.name ||
+            `${preferredProto === "socks" ? "住宅SOCKS5" : "住宅IP"}-${parsed.server}`
+        );
+      }
+      setSmartHint(
+        isWebshare && parsed.protocol === "http"
+          ? `已识别 Webshare 代理 ${parsed.server}:${parsed.serverPort}（已自动优选 SOCKS5 协议，避免 HTTP CONNECT 在 Claude / 检测站握手断开）`
+          : `已自动识别 ${preferredProto === "socks" ? "SOCKS5" : "HTTP"} 代理 ${parsed.server}:${parsed.serverPort}${
+              parsed.username ? `（账号 ${parsed.username}）` : ""
+            }`
+      );
+    } else if (val.trim()) {
+      setSmartHint(null);
+    } else {
+      setSmartHint(null);
+    }
+  };
+
+  const resetResidentialForm = () => {
+    setSmartPaste("");
+    setSmartHint(null);
+    setResProto("http");
+    setResUseTls(false);
+    setResServer("");
+    setResPort("");
+    setResUser("");
+    setResPass("");
+    setResName("");
+    setResNameTouched(false);
+    setResDetourEnabled(true);
+    setResDetourHost("127.0.0.1");
+    setResDetourPort(defaultClashPort);
+    setResSocksEnabled(false);
+    setResSocksPort("");
+  };
+
+  const handleSaveResidential = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const portNum = Number(resPort.trim());
+    if (!resServer.trim() || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return;
+    }
+    const customSocks = resSocksPort.trim() ? Number(resSocksPort.trim()) : null;
+    setSavingRes(true);
+    try {
+      await onAddResidentialNode({
+        name: resName.trim() || null,
+        protocol: resProto,
+        server: resServer.trim(),
+        serverPort: portNum,
+        username: resUser.trim() || null,
+        password: resPass.trim() || null,
+        useTls: resUseTls,
+        detourEnabled: resDetourEnabled,
+        detourHost: resDetourHost.trim() || "127.0.0.1",
+        detourPort: Number(resDetourPort) || defaultClashPort,
+        localSocksEnabled: resSocksEnabled,
+        localSocksPort:
+          resSocksEnabled && customSocks && Number.isInteger(customSocks) ? customSocks : null,
+      });
+      resetResidentialForm();
+      setImportOpen(false);
+    } finally {
+      setSavingRes(false);
+    }
+  };
 
   const handleImport = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!rawLinks.trim()) return;
     setImporting(true);
     try {
-      await onImportBatch(rawLinks);
+      await onImportBatch(rawLinks, {
+        defaultDetourForProxy: batchDetour,
+        detourHost: "127.0.0.1",
+        detourPort: defaultClashPort,
+        enableLocalSocks: batchSocks,
+      });
       setRawLinks("");
       setImportOpen(false);
     } finally {
@@ -121,6 +467,24 @@ export const NodesView: React.FC<Props> = ({
       await onProbeNode(id);
     } finally {
       setProbingId(null);
+    }
+  };
+
+  const handleToggleSocks = async (node: ProxyNode, enabled: boolean) => {
+    setSocksBusyId(node.id);
+    try {
+      await onToggleNodeLocalSocks(node.id, enabled);
+    } finally {
+      setSocksBusyId(null);
+    }
+  };
+
+  const handleTestSocks = async (nodeId: string) => {
+    setTestingSocksId(nodeId);
+    try {
+      await onTestNodeLocalSocks(nodeId);
+    } finally {
+      setTestingSocksId(null);
     }
   };
 
@@ -140,20 +504,29 @@ export const NodesView: React.FC<Props> = ({
   const openEdit = (n: ProxyNode) => {
     setEditing(n);
     setEditName(n.name);
+    setEditProto(n.protocol === "http" ? "http" : "socks");
     setDetourEnabled(n.detourEnabled);
     setDetourHost(n.detourHost || "127.0.0.1");
-    setDetourPort(n.detourPort || 7897);
+    setDetourPort(n.detourPort || defaultClashPort);
+    setEditSocksEnabled(n.localSocksEnabled);
+    setEditSocksPort(n.localSocksPort ? String(n.localSocksPort) : "");
   };
 
   const saveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editing) return;
+    const parsedSocks = editSocksPort.trim() ? Number(editSocksPort.trim()) : null;
     await onUpdateNode({
       id: editing.id,
       name: editName,
+      protocol:
+        editing.protocol === "http" || editing.protocol === "socks" ? editProto : undefined,
       detourEnabled,
       detourHost,
       detourPort,
+      localSocksEnabled: editSocksEnabled,
+      localSocksPort:
+        editSocksEnabled && parsedSocks && Number.isInteger(parsedSocks) ? parsedSocks : null,
     });
     setEditing(null);
   };
@@ -162,16 +535,27 @@ export const NodesView: React.FC<Props> = ({
     <div className="space-y-4">
       {/* Clean Top Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3 flex-wrap">
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-[#86868b] absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder={`筛选 ${state.nodes.length} 个节点（名称 / IP）`}
-              className="pl-8 pr-3 py-1.5 rounded-xl bg-white border border-black/[0.08] text-[12.5px] w-60 focus:outline-none focus:ring-2 focus:ring-[#0071e3]/25"
+              placeholder={`筛选 ${state.nodes.length} 个节点（名称 / IP / 端口）`}
+              className="pl-8 pr-3 py-1.5 rounded-xl bg-white border border-black/[0.08] text-[12.5px] w-64 focus:outline-none focus:ring-2 focus:ring-[#0071e3]/25"
             />
           </div>
+          <span
+            className="inline-flex items-center gap-1.5 text-[12px] text-[#6e6e73] tabular-nums"
+            title="住宅出口 IP 通过本地 Clash 加密握手，不改动你的 Clash 配置"
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                clashDetected ? "bg-emerald-500" : "bg-slate-300"
+              }`}
+            />
+            {clashDetected ? `本地 Clash :${defaultClashPort} 在线` : "未检测到本地 Clash"}
+          </span>
         </div>
 
         <div className="flex items-center gap-2">
@@ -187,22 +571,46 @@ export const NodesView: React.FC<Props> = ({
           )}
           <button
             type="button"
-            onClick={() => setImportOpen((v) => !v)}
+            onClick={() => {
+              setResDetourPort(defaultClashPort);
+              setImportOpen((v) => !v);
+            }}
             className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0071e3] hover:bg-[#0077ed] text-white text-[12.5px] font-medium"
           >
             <Plus className="w-4 h-4" />
-            添加节点
+            添加 IP 节点
           </button>
         </div>
       </div>
 
-      {/* Collapsible Import Drawer */}
+      {/* Collapsible Add Node Drawer: Tab 1 Visual Homeport Residential IP / Tab 2 Batch Paste */}
       {importOpen && (
-        <form onSubmit={handleImport} className="mac-card rounded-2xl p-4 space-y-3">
-          <div className="flex items-center justify-between">
-            <span className="text-[13.5px] font-semibold text-[#1d1d1f]">
-              粘贴 VLESS / VMess 链接（支持多行批量导入）
-            </span>
+        <div className="mac-card rounded-2xl p-4 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex rounded-lg bg-black/[0.05] p-0.5">
+              <button
+                type="button"
+                onClick={() => setImportTab("residential")}
+                className={`btn-press px-3 py-1 rounded-md text-[12.5px] font-medium ${
+                  importTab === "residential"
+                    ? "bg-white text-[#1d1d1f] shadow-xs"
+                    : "text-[#6e6e73] hover:text-[#1d1d1f]"
+                }`}
+              >
+                住宅出口 IP（Clash 跳板）
+              </button>
+              <button
+                type="button"
+                onClick={() => setImportTab("batch")}
+                className={`btn-press px-3 py-1 rounded-md text-[12.5px] font-medium ${
+                  importTab === "batch"
+                    ? "bg-white text-[#1d1d1f] shadow-xs"
+                    : "text-[#6e6e73] hover:text-[#1d1d1f]"
+                }`}
+              >
+                批量粘贴（VLESS / VMess / 代理）
+              </button>
+            </div>
             {state.nodes.length > 0 && (
               <button
                 type="button"
@@ -213,34 +621,240 @@ export const NodesView: React.FC<Props> = ({
               </button>
             )}
           </div>
-          <textarea
-            value={rawLinks}
-            onChange={(e) => setRawLinks(e.target.value)}
-            rows={3}
-            placeholder="vless://... 或 vmess://...（每行一条）"
-            className="w-full rounded-xl border border-black/[0.1] bg-[#fafafa] px-3 py-2 text-[12px] font-mono text-[#1d1d1f] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0071e3]/25 resize-y"
-          />
-          <div className="flex justify-end gap-2">
-            <button
-              type="submit"
-              disabled={importing || !rawLinks.trim()}
-              className="btn-press inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#0071e3] hover:bg-[#0077ed] text-white text-[12.5px] font-medium disabled:opacity-45"
-            >
-              {importing ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Plus className="w-3.5 h-3.5" />
-              )}
-              导入节点池
-            </button>
-          </div>
-        </form>
+
+          {importTab === "residential" ? (
+            <form onSubmit={handleSaveResidential} className="space-y-3.5">
+              {/* Smart Paste Auto-Fill Bar */}
+              <div className="space-y-1.5">
+                <label className="flex items-center gap-1.5 text-[12px] font-medium text-[#424245]">
+                  <Sparkles className="w-3.5 h-3.5 text-[#0071e3]" />
+                  粘贴服务商命令或代理链接，自动识别填表
+                </label>
+                <input
+                  value={smartPaste}
+                  onChange={(e) => handleSmartPasteChange(e.target.value)}
+                  placeholder='例如：curl --proxy "http://user:pass@198.51.100.88:7365/" https://ipv4.webshare.io/ 或 IP:端口:用户名:密码'
+                  className="w-full rounded-xl border border-black/[0.1] bg-[#fafafa] px-3 py-2 text-[12px] font-mono text-[#1d1d1f] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0071e3]/25"
+                />
+                {smartHint && (
+                  <div className="text-[11.5px] text-emerald-700 font-medium">{smartHint}</div>
+                )}
+              </div>
+
+              {/* Clean Visual Fields */}
+              <div className="grid grid-cols-12 gap-2.5">
+                <div className="col-span-3">
+                  <label className="block text-[11.5px] text-[#6e6e73] mb-1">出口协议</label>
+                  <select
+                    value={resProto}
+                    onChange={(e) => setResProto(e.target.value as "http" | "socks")}
+                    className="w-full rounded-xl border border-black/[0.1] bg-white px-2.5 py-1.5 text-[12.5px] text-[#1d1d1f] focus:outline-none focus:ring-2 focus:ring-[#0071e3]/25"
+                  >
+                    <option value="http">HTTP</option>
+                    <option value="socks">SOCKS5</option>
+                  </select>
+                </div>
+                <div className="col-span-6">
+                  <label className="block text-[11.5px] text-[#6e6e73] mb-1">
+                    出口服务器 IP / 域名
+                  </label>
+                  <input
+                    value={resServer}
+                    onChange={(e) => setResServer(e.target.value)}
+                    required
+                    placeholder="198.51.100.88"
+                    className="w-full rounded-xl border border-black/[0.1] bg-white px-3 py-1.5 text-[12.5px] font-mono text-[#1d1d1f] focus:outline-none focus:ring-2 focus:ring-[#0071e3]/25"
+                  />
+                </div>
+                <div className="col-span-3">
+                  <label className="block text-[11.5px] text-[#6e6e73] mb-1">端口</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={resPort}
+                    onChange={(e) => setResPort(e.target.value)}
+                    required
+                    placeholder="7365"
+                    className="w-full rounded-xl border border-black/[0.1] bg-white px-3 py-1.5 text-[12.5px] font-mono text-[#1d1d1f] focus:outline-none focus:ring-2 focus:ring-[#0071e3]/25"
+                  />
+                </div>
+
+                <div className="col-span-4">
+                  <label className="block text-[11.5px] text-[#6e6e73] mb-1">
+                    用户名（可选）
+                  </label>
+                  <input
+                    value={resUser}
+                    onChange={(e) => setResUser(e.target.value)}
+                    placeholder="username"
+                    className="w-full rounded-xl border border-black/[0.1] bg-white px-3 py-1.5 text-[12.5px] font-mono text-[#1d1d1f] focus:outline-none focus:ring-2 focus:ring-[#0071e3]/25"
+                  />
+                </div>
+                <div className="col-span-4">
+                  <label className="block text-[11.5px] text-[#6e6e73] mb-1">密码（可选）</label>
+                  <input
+                    type="password"
+                    value={resPass}
+                    onChange={(e) => setResPass(e.target.value)}
+                    placeholder="password"
+                    className="w-full rounded-xl border border-black/[0.1] bg-white px-3 py-1.5 text-[12.5px] font-mono text-[#1d1d1f] focus:outline-none focus:ring-2 focus:ring-[#0071e3]/25"
+                  />
+                </div>
+                <div className="col-span-4">
+                  <label className="block text-[11.5px] text-[#6e6e73] mb-1">
+                    备注名称（可选）
+                  </label>
+                  <input
+                    value={resName}
+                    onChange={(e) => {
+                      setResNameTouched(true);
+                      setResName(e.target.value);
+                    }}
+                    placeholder="美国住宅-01"
+                    className="w-full rounded-xl border border-black/[0.1] bg-white px-3 py-1.5 text-[12.5px] text-[#1d1d1f] focus:outline-none focus:ring-2 focus:ring-[#0071e3]/25"
+                  />
+                </div>
+              </div>
+
+              {/* Homeport Clash Relay + Local SOCKS5 Gateway Inset Panel */}
+              <div className="rounded-xl bg-[#f7f7f9] border border-black/[0.05] divide-y divide-black/[0.05]">
+                <div className="p-3 flex flex-wrap items-center justify-between gap-3">
+                  <label className="flex items-start gap-2.5 cursor-pointer flex-1 min-w-[220px]">
+                    <input
+                      type="checkbox"
+                      checked={resDetourEnabled}
+                      onChange={(e) => setResDetourEnabled(e.target.checked)}
+                      className="mt-0.5"
+                    />
+                    <div>
+                      <div className="text-[12.5px] font-medium text-[#1d1d1f]">
+                        用本地 Clash 跳板握手出口 IP（Homeport 省钱模式）
+                      </div>
+                      <p className="text-[11.5px] text-[#86868b] mt-0.5">
+                        {clashDetected
+                          ? `已检测到本地 Clash :${defaultClashPort}，由 Clash 加密转发，最终出口仍是该住宅 IP。`
+                          : "由你日常使用的 Clash/机场节点加密连向住宅出口 IP，断线不泄露真实 IP。"}
+                      </p>
+                    </div>
+                  </label>
+                  {resDetourEnabled && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <input
+                        value={resDetourHost}
+                        onChange={(e) => setResDetourHost(e.target.value)}
+                        className="w-24 rounded-lg border border-black/[0.1] bg-white px-2 py-1 text-[12px] font-mono"
+                        title="本地 Clash 地址"
+                      />
+                      <span className="text-[#86868b]">:</span>
+                      <input
+                        type="number"
+                        value={resDetourPort}
+                        onChange={(e) => setResDetourPort(Number(e.target.value))}
+                        className="w-20 rounded-lg border border-black/[0.1] bg-white px-2 py-1 text-[12px] font-mono"
+                        title="本地 Clash 端口"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                <div className="p-3 flex flex-wrap items-center justify-between gap-3">
+                  <label className="flex items-start gap-2.5 cursor-pointer flex-1 min-w-[220px]">
+                    <input
+                      type="checkbox"
+                      checked={resSocksEnabled}
+                      onChange={(e) => setResSocksEnabled(e.target.checked)}
+                      className="mt-0.5"
+                    />
+                    <div>
+                      <div className="text-[12.5px] font-medium text-[#1d1d1f]">
+                        同时开放本地 SOCKS5 端口（可选，供指纹浏览器 / 其他应用）
+                      </div>
+                      <p className="text-[11.5px] text-[#86868b] mt-0.5">
+                        不勾选也可直接绑定给 Claude 账号；需要给 AdsPower 等外部应用使用时勾选（或稍后在节点列表单独开启）。
+                      </p>
+                    </div>
+                  </label>
+                  {resSocksEnabled && (
+                    <input
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      value={resSocksPort}
+                      onChange={(e) => setResSocksPort(e.target.value)}
+                      placeholder="自动 10801+"
+                      className="w-28 rounded-lg border border-black/[0.1] bg-white px-2.5 py-1 text-[12px] font-mono shrink-0"
+                      title="留空自动分配 10801+"
+                    />
+                  )}
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2">
+                <button
+                  type="submit"
+                  disabled={savingRes || !resServer.trim() || !resPort.trim()}
+                  className="btn-press inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#0071e3] hover:bg-[#0077ed] text-white text-[12.5px] font-medium disabled:opacity-45"
+                >
+                  {savingRes ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Plus className="w-3.5 h-3.5" />
+                  )}
+                  保存并启用
+                </button>
+              </div>
+            </form>
+          ) : (
+            <form onSubmit={handleImport} className="space-y-3">
+              <textarea
+                value={rawLinks}
+                onChange={(e) => setRawLinks(e.target.value)}
+                rows={4}
+                placeholder={'支持每行一条混合粘贴：\ncurl --proxy "http://user:pass@198.51.100.88:7365/" https://ipv4.webshare.io/\nsocks5://user:pass@ip:port\n198.51.100.88:7365:user:pass\nvless://... 或 vmess://...'}
+                className="w-full rounded-xl border border-black/[0.1] bg-[#fafafa] px-3 py-2 text-[12px] font-mono text-[#1d1d1f] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0071e3]/25 resize-y"
+              />
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-4 text-[12px] text-[#515154]">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={batchDetour}
+                      onChange={(e) => setBatchDetour(e.target.checked)}
+                    />
+                    住宅代理经 Clash 跳板 (:{defaultClashPort})
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={batchSocks}
+                      onChange={(e) => setBatchSocks(e.target.checked)}
+                    />
+                    同时开放本地 SOCKS5 端口
+                  </label>
+                </div>
+                <button
+                  type="submit"
+                  disabled={importing || !rawLinks.trim()}
+                  className="btn-press inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#0071e3] hover:bg-[#0077ed] text-white text-[12.5px] font-medium disabled:opacity-45"
+                >
+                  {importing ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Plus className="w-3.5 h-3.5" />
+                  )}
+                  批量导入
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
       )}
 
       {/* Calm Inset Grouped Node List */}
       {state.nodes.length === 0 ? (
         <div className="mac-card rounded-2xl p-10 text-center text-[#86868b] text-[13px]">
-          节点池为空，点击右上角「添加节点」粘贴 VLESS / VMess 链接。
+          节点池为空，点击右上角「添加 IP 节点」粘贴住宅代理命令（curl --proxy）或 VLESS / VMess 链接。
         </div>
       ) : filteredNodes.length === 0 ? (
         <div className="mac-card rounded-2xl p-8 text-center text-[#86868b] text-[13px]">
@@ -255,14 +869,16 @@ export const NodesView: React.FC<Props> = ({
             const restricted = Boolean(
               probe?.ipReport?.regionRestricted || probe?.netCoffee?.regionRestricted
             );
+            const socksLive = socksListeningMap.get(node.id) ?? false;
+            const isHomeportProxy = node.protocol === "http" || node.protocol === "socks";
 
             return (
               <div
                 key={node.id}
                 className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 hover:bg-black/[0.015] transition-colors"
               >
-                {/* Left: Identity & Binding */}
-                <div className="min-w-0 flex-1">
+                {/* Left: Identity, Clash Relay & Local SOCKS5 */}
+                <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span
                       className={`w-2 h-2 rounded-full shrink-0 ${
@@ -277,11 +893,12 @@ export const NodesView: React.FC<Props> = ({
                       {node.name}
                     </span>
                     <span className="text-[11.5px] font-mono text-[#86868b] tabular-nums">
-                      {node.protocol.toUpperCase()} · {node.server}:{node.serverPort}
+                      {node.protocol === "socks" ? "SOCKS5" : node.protocol.toUpperCase()} ·{" "}
+                      {node.server}:{node.serverPort}
                     </span>
                     {node.detourEnabled && (
                       <span className="text-[11px] text-violet-700 font-medium">
-                        · 跳板 :{node.detourPort}
+                        · {isHomeportProxy ? "Clash 握手" : "跳板"} :{node.detourPort}
                       </span>
                     )}
                     {boundNames.length > 0 && (
@@ -291,8 +908,41 @@ export const NodesView: React.FC<Props> = ({
                     )}
                   </div>
 
-                  {/* Concise 1-line probe summary */}
-                  <div className="pl-4 mt-0.5 text-[12px] text-[#86868b] flex items-center gap-2 flex-wrap tabular-nums">
+                  {/* Concise 1-line probe summary + Local SOCKS5 endpoint chip */}
+                  <div className="pl-4 text-[12px] text-[#86868b] flex items-center gap-2 flex-wrap tabular-nums">
+                    {node.localSocksEnabled && node.localSocksPort && (
+                      <span className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onCopyText(
+                              `socks5://127.0.0.1:${node.localSocksPort}`,
+                              "本地 SOCKS5 地址（指纹浏览器选 SOCKS5，账密留空）"
+                            )
+                          }
+                          className="btn-press inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-emerald-50 hover:bg-emerald-100/80 text-emerald-800 font-mono text-[11.5px]"
+                          title="点击复制 socks5://127.0.0.1:端口（兼容 SOCKS5 与 HTTP，指纹浏览器账密留空）"
+                        >
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full ${
+                              socksLive ? "bg-emerald-500" : "bg-amber-400"
+                            }`}
+                          />
+                          SOCKS5 127.0.0.1:{node.localSocksPort}
+                          <Copy className="w-3 h-3 opacity-70" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleTestSocks(node.id)}
+                          disabled={testingSocksId !== null}
+                          className="btn-press px-1.5 py-0.5 rounded-md bg-black/[0.04] hover:bg-black/[0.08] text-[11px] font-medium text-[#515154] disabled:opacity-45"
+                          title="直接走该本地 SOCKS5 端口实测实际出口 IP 与延迟"
+                        >
+                          {testingSocksId === node.id ? "实测中..." : "实测"}
+                        </button>
+                      </span>
+                    )}
+
                     {!probe ? (
                       <span>未测速</span>
                     ) : !probe.ok ? (
@@ -334,6 +984,35 @@ export const NodesView: React.FC<Props> = ({
 
                 {/* Right: Quiet Action Cluster */}
                 <div className="flex items-center gap-1 shrink-0">
+                  {node.localSocksEnabled ? (
+                    <button
+                      onClick={() => handleToggleSocks(node, false)}
+                      disabled={socksBusyId !== null}
+                      className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-rose-50 text-emerald-700 hover:text-rose-700 text-[12px] font-medium disabled:opacity-45"
+                      title="关闭并回收该节点的本地 SOCKS5 端口（不影响 Claude 账号绑定）"
+                    >
+                      {socksBusyId === node.id ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Network className="w-3.5 h-3.5" />
+                      )}
+                      关闭 SOCKS5
+                    </button>
+                  ) : (
+                    <button
+                      onClick={() => handleToggleSocks(node, true)}
+                      disabled={socksBusyId !== null}
+                      className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-black/[0.04] hover:bg-black/[0.08] text-[12px] font-medium text-[#424245] disabled:opacity-45"
+                      title="单独为该节点开放本地 SOCKS5 端口，供指纹浏览器或本机应用使用"
+                    >
+                      {socksBusyId === node.id ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Network className="w-3.5 h-3.5 text-emerald-600" />
+                      )}
+                      开放 SOCKS5
+                    </button>
+                  )}
                   <button
                     onClick={() => handleProbe(node.id)}
                     disabled={probingId !== null}
@@ -364,7 +1043,7 @@ export const NodesView: React.FC<Props> = ({
                   <button
                     onClick={() => openEdit(node)}
                     className="btn-press p-1.5 rounded-lg hover:bg-black/[0.05] text-[#86868b] hover:text-[#1d1d1f]"
-                    title="备注与跳板设置"
+                    title="备注、Clash 跳板与 SOCKS5 设置"
                   >
                     <Settings2 className="w-4 h-4" />
                   </button>
@@ -428,6 +1107,22 @@ export const NodesView: React.FC<Props> = ({
                 />
               </div>
 
+              {(editing.protocol === "http" || editing.protocol === "socks") && (
+                <div>
+                  <label className="block text-[12px] font-medium text-[#515154] mb-1">
+                    上游住宅代理协议（Webshare 等服务商推荐 SOCKS5）
+                  </label>
+                  <select
+                    value={editProto}
+                    onChange={(e) => setEditProto(e.target.value as "http" | "socks")}
+                    className="w-full rounded-xl border border-black/[0.12] bg-white px-3 py-2 text-[13px]"
+                  >
+                    <option value="socks">SOCKS5（推荐：兼容 Claude 与 IPv4/IPv6 站点）</option>
+                    <option value="http">HTTP（部分服务商在部分域名可能断连）</option>
+                  </select>
+                </div>
+              )}
+
               <div className="rounded-xl p-3.5 bg-[#f7f7f9] space-y-2.5">
                 <label className="flex items-start gap-2.5 cursor-pointer">
                   <input
@@ -438,10 +1133,14 @@ export const NodesView: React.FC<Props> = ({
                   />
                   <div>
                     <div className="text-[13px] font-medium text-[#1d1d1f]">
-                      启用本地 Clash 跳板兜底
+                      {editing.protocol === "http" || editing.protocol === "socks"
+                        ? "经本地 Clash 跳板握手（Homeport 模式）"
+                        : "启用本地 Clash 跳板兜底"}
                     </div>
                     <p className="text-[11.5px] text-[#6e6e73] mt-0.5">
-                      节点入口被阻断时经 Clash 转发到入口，出口 IP 仍是你的住宅节点。
+                      {editing.protocol === "http" || editing.protocol === "socks"
+                        ? "强制经本地 Clash 加密连向该住宅出口 IP，绝不直连发送明文凭据；出口始终是你的住宅 IP。"
+                        : "节点入口被阻断时经 Clash 转发到入口，出口 IP 仍是你的住宅节点。"}
                     </p>
                   </div>
                 </label>
@@ -465,6 +1164,42 @@ export const NodesView: React.FC<Props> = ({
                         className="w-full rounded-lg border border-black/[0.12] bg-white px-2.5 py-1.5 text-[12.5px] font-mono"
                       />
                     </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded-xl p-3.5 bg-[#f7f7f9] space-y-2.5">
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={editSocksEnabled}
+                    onChange={(e) => setEditSocksEnabled(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <div>
+                    <div className="text-[13px] font-medium text-[#1d1d1f]">
+                      开放本地 SOCKS5 / HTTP 端口
+                    </div>
+                    <p className="text-[11.5px] text-[#6e6e73] mt-0.5">
+                      监听 127.0.0.1 专有端口供 AdsPower 等指纹浏览器或本地软件直接连接。
+                    </p>
+                  </div>
+                </label>
+
+                {editSocksEnabled && (
+                  <div className="pt-1">
+                    <label className="block text-[11px] text-[#6e6e73] mb-1">
+                      本地端口（留空自动分配 10801+）
+                    </label>
+                    <input
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      value={editSocksPort}
+                      onChange={(e) => setEditSocksPort(e.target.value)}
+                      placeholder="自动 10801+"
+                      className="w-full rounded-lg border border-black/[0.12] bg-white px-2.5 py-1.5 text-[12.5px] font-mono"
+                    />
                   </div>
                 )}
               </div>

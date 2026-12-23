@@ -1,4 +1,4 @@
-export type Protocol = "vless" | "vmess";
+export type Protocol = "vless" | "vmess" | "http" | "socks";
 export type BrowserMode = "isolated_chrome" | "copy_url";
 export type AccountKind = "magpie" | "official";
 export type CheckStatus = "ok" | "warning" | "missing";
@@ -156,6 +156,8 @@ export interface ProxyNode {
   detourEnabled: boolean;
   detourHost: string;
   detourPort: number;
+  localSocksEnabled: boolean;
+  localSocksPort: number | null;
   lastProbe: NodeProbeResult | null;
   createdAt: string;
 }
@@ -330,6 +332,7 @@ export interface EngineStatus {
   configPath: string;
   activePorts: PortBinding[];
   failClosedVerified: boolean;
+  configInSync: boolean;
   autostartInstalled: boolean;
   autostartLoaded: boolean;
   autostartDisabledBySystem: boolean;

@@ -6,6 +6,8 @@ use serde_json::Value;
 pub enum Protocol {
     Vless,
     Vmess,
+    Http,
+    Socks,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -250,6 +252,10 @@ pub struct ProxyNode {
     pub detour_host: String,
     #[serde(default = "default_detour_port")]
     pub detour_port: u16,
+    #[serde(default)]
+    pub local_socks_enabled: bool,
+    #[serde(default)]
+    pub local_socks_port: Option<u16>,
     pub last_probe: Option<NodeProbeResult>,
     pub created_at: String,
 }
@@ -494,6 +500,8 @@ pub struct EngineStatus {
     pub config_path: String,
     pub active_ports: Vec<PortBinding>,
     pub fail_closed_verified: bool,
+    #[serde(default = "default_true")]
+    pub config_in_sync: bool,
     pub last_error: Option<String>,
     #[serde(default)]
     pub auto_reassigned_notes: Vec<String>,

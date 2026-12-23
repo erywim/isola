@@ -921,7 +921,7 @@ pub fn get_accounts_runtime_info(state: &AppState) -> Vec<AccountRuntimeInfo> {
 
 fn is_live_claude_pid(pid: u32) -> bool {
     let Ok(o) = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "command="])
+        .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
         .output()
     else {
         return false;
@@ -966,7 +966,7 @@ pub fn get_account_active_pids(acc: &AccountProfile) -> (Vec<u32>, Vec<u32>) {
                         if let Ok(pid) = line.trim().parse::<u32>() {
                             // Only count main browser / profile processes belonging to this exact chrome_dir
                             if let Ok(ps) = Command::new("ps")
-                                .args(["-p", &pid.to_string(), "-o", "command="])
+                                .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
                                 .output()
                             {
                                 let cmd = String::from_utf8_lossy(&ps.stdout);

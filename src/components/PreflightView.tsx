@@ -314,7 +314,7 @@ export const PreflightView: React.FC<Props> = ({
                       value={quickLink}
                       onChange={(e) => setQuickLink(e.target.value)}
                       rows={2}
-                      placeholder="粘贴 vless:// 或 vmess:// 链接..."
+                      placeholder='粘贴 vless://、vmess://、http://、socks5:// 或 curl --proxy "http://user:pass@ip:port/" ...'
                       className="w-full rounded-xl border border-black/[0.1] bg-[#fafafa] px-3 py-2 text-[12px] font-mono focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0071e3]/25"
                     />
                     <div className="flex items-center gap-2">

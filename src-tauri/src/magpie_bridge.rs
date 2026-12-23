@@ -266,7 +266,7 @@ pub fn has_magpie_cached_claude_binary() -> bool {
 
 fn is_live_claude_pid(pid: u32) -> bool {
     let Ok(o) = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "command="])
+        .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
         .output()
     else {
         return false;
@@ -1032,6 +1032,8 @@ mod tests {
             detour_enabled: false,
             detour_host: "127.0.0.1".into(),
             detour_port: 7897,
+            local_socks_enabled: false,
+            local_socks_port: None,
             last_probe: None,
             created_at: Utc::now().to_rfc3339(),
         });

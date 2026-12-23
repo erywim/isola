@@ -24,15 +24,55 @@ export const api = {
   stopEngine: () => invoke<EngineStatus>("stop_engine"),
   getLogs: (maxLines = 200) => invoke<string[]>("get_logs", { maxLines }),
 
-  importNodesBatch: (rawText: string) =>
-    invoke<BatchImportResult>("import_nodes_batch", { rawText }),
+  importNodesBatch: (
+    rawText: string,
+    options?: {
+      defaultDetourForProxy?: boolean;
+      detourHost?: string;
+      detourPort?: number;
+      enableLocalSocks?: boolean;
+    }
+  ) =>
+    invoke<BatchImportResult>("import_nodes_batch", {
+      rawText,
+      options: options ?? null,
+    }),
+  addResidentialNode: (input: {
+    name?: string | null;
+    protocol: "http" | "socks";
+    server: string;
+    serverPort: number;
+    username?: string | null;
+    password?: string | null;
+    useTls?: boolean;
+    detourEnabled: boolean;
+    detourHost: string;
+    detourPort: number;
+    localSocksEnabled: boolean;
+    localSocksPort?: number | null;
+  }) => invoke<AppState>("add_residential_node", { input }),
+  toggleNodeLocalSocks: (
+    nodeId: string,
+    enabled: boolean,
+    customPort?: number | null
+  ) =>
+    invoke<AppState>("toggle_node_local_socks", {
+      nodeId,
+      enabled,
+      customPort: customPort ?? null,
+    }),
+  testNodeLocalSocks: (nodeId: string) =>
+    invoke<ActionFeedback>("test_node_local_socks", { nodeId }),
   importLegacyNodes: () => invoke<LegacyImportResult>("import_legacy_nodes"),
   updateNode: (input: {
     id: string;
     name: string;
+    protocol?: "http" | "socks";
     detourEnabled: boolean;
     detourHost: string;
     detourPort: number;
+    localSocksEnabled?: boolean;
+    localSocksPort?: number | null;
   }) => invoke<AppState>("update_node", { input }),
   deleteNode: (nodeId: string) => invoke<AppState>("delete_node", { nodeId }),
   probeNode: (nodeId: string) => invoke<NodeProbeResult>("probe_node", { nodeId }),
