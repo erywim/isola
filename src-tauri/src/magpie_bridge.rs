@@ -1,0 +1,1068 @@
+use chrono::Utc;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use uuid::Uuid;
+
+use crate::accounts::{
+    run_terminal_script_safely, seed_hardened_chrome_profile,
+};
+use crate::models::{
+    AccountKind, ActionFeedback, AppState, BrowserMode, MagpieAccountBinding, MagpieBridgeStatus,
+    MagpieDiscoveredAccount, MagpieSigninSlot, MagpieSigninSlotStatus, ProxyNode,
+};
+use crate::storage::{
+    allocate_port, atomic_write, ensure_hub_dirs, home_dir, hub_root, is_port_listening,
+    shim_bin_path,
+};
+
+pub const HELD_DEFAULT_KEY: &str = "held-default";
+pub const HELD_DEFAULT_EMAIL: &str = "__held__";
+
+/// Locate installed Magpie CLI executable.
+pub fn magpie_binary_path() -> Option<PathBuf> {
+    let candidates = [
+        PathBuf::from("/Applications/magpie.app/Contents/MacOS/magpie"),
+        home_dir()
+            .join("Applications")
+            .join("magpie.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("magpie"),
+        PathBuf::from("/Applications/Magpie.app/Contents/MacOS/magpie"),
+    ];
+    for c in candidates {
+        if c.is_file() {
+            return Some(c);
+        }
+    }
+    None
+}
+
+pub fn magpie_config_dir() -> PathBuf {
+    home_dir().join(".config").join("magpie")
+}
+
+/// Exact match for `yetone/magpie/internal/provider/claude_dirs.go`:
+/// `sha256(strings.ToLower(strings.TrimSpace(user)))[:16]` (hex).
+pub fn magpie_claude_dir_hash(email: &str) -> String {
+    let normalized = email.trim().to_ascii_lowercase();
+    let mut hasher = Sha256::new();
+    hasher.update(normalized.as_bytes());
+    let digest = hasher.finalize();
+    let hex_full = digest
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    hex_full[..16].to_string()
+}
+
+pub fn mask_email(email: &str) -> String {
+    let trimmed = email.trim();
+    if trimmed == HELD_DEFAULT_EMAIL || trimmed.is_empty() {
+        return "本机 ~/.claude 默认账号".to_string();
+    }
+    if let Some((local, domain)) = trimmed.split_once('@') {
+        let chars: Vec<char> = local.chars().collect();
+        let masked_local = if chars.len() <= 2 {
+            format!("{}*", chars.first().copied().unwrap_or('*'))
+        } else {
+            format!(
+                "{}{}***{}",
+                chars[0],
+                chars[1],
+                chars.last().copied().unwrap_or('*')
+            )
+        };
+        format!("{masked_local}@{domain}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RawMagpieClaudeLogin {
+    pub email: String,
+    pub dir_hash: String,
+    pub plan: Option<String>,
+    pub held: bool,
+    pub lapsed: bool,
+    pub lapsed_reason: Option<String>,
+}
+
+/// Read-only parser for `~/.config/magpie/logins.json`. Never reads or exposes `auth` tokens.
+pub fn read_magpie_claude_logins() -> Vec<RawMagpieClaudeLogin> {
+    let path = magpie_config_dir().join("logins.json");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        if item.get("agent").and_then(|v| v.as_str()) != Some("claude") {
+            continue;
+        }
+        let Some(user) = item
+            .get("user")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let plan = item
+            .get("plan")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let held = item.get("held").and_then(|v| v.as_bool()).unwrap_or(false);
+        let lapsed_reason = item
+            .get("lapsed")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let lapsed = lapsed_reason.is_some();
+        let dir_hash = magpie_claude_dir_hash(&user);
+        out.push(RawMagpieClaudeLogin {
+            email: user,
+            dir_hash,
+            plan,
+            held,
+            lapsed,
+            lapsed_reason,
+        });
+    }
+    out
+}
+
+/// Fallback read-only check for an existing `~/.claude.json` + default Keychain login
+/// so already-logged-in Claude Code accounts are auto-discovered with ZERO re-login even
+/// before Magpie refreshes `logins.json`.
+pub fn read_default_claude_oauth_email() -> Option<String> {
+    let claude_json = home_dir().join(".claude.json");
+    let raw = fs::read_to_string(&claude_json).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let email = v
+        .pointer("/oauthAccount/emailAddress")
+        .and_then(|e| e.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())?;
+    let has_kc = Command::new("security")
+        .args(["find-generic-password", "-s", "Claude Code-credentials"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let has_file = home_dir().join(".claude").join(".credentials.json").is_file();
+    if has_kc || has_file {
+        Some(email)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MagpieClaudeProviderConfig {
+    pub exists: bool,
+    pub enabled: bool,
+    pub isolated: bool,
+    pub proxy: String,
+    pub account_proxies: HashMap<String, String>,
+}
+
+/// Read-only parser for `claude` entry in `~/.config/magpie/providers.json`.
+pub fn read_magpie_claude_provider_config() -> MagpieClaudeProviderConfig {
+    let path = magpie_config_dir().join("providers.json");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return MagpieClaudeProviderConfig::default();
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return MagpieClaudeProviderConfig::default();
+    };
+    let Some(providers) = v.get("providers").and_then(|p| p.as_array()) else {
+        return MagpieClaudeProviderConfig::default();
+    };
+    for p in providers {
+        if p.get("id").and_then(|x| x.as_str()) == Some("claude") {
+            let off = p.get("off").and_then(|x| x.as_bool()).unwrap_or(false);
+            let isolated = p.get("isolated").and_then(|x| x.as_bool()).unwrap_or(false);
+            let proxy = p
+                .get("proxy")
+                .and_then(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let mut account_proxies = HashMap::new();
+            if let Some(map) = p.get("accountProxies").and_then(|x| x.as_object()) {
+                for (k, val) in map {
+                    if let Some(s) = val.as_str() {
+                        account_proxies
+                            .insert(k.trim().to_ascii_lowercase(), s.trim().to_string());
+                    }
+                }
+            }
+            return MagpieClaudeProviderConfig {
+                exists: true,
+                enabled: !off,
+                isolated,
+                proxy,
+                account_proxies,
+            };
+        }
+    }
+    MagpieClaudeProviderConfig::default()
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MagpieSettingsFlags {
+    pub claude_code_no_download: bool,
+    pub sign_in_link_only: bool,
+}
+
+pub fn read_magpie_settings_flags() -> MagpieSettingsFlags {
+    let path = magpie_config_dir().join("settings.json");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return MagpieSettingsFlags::default();
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return MagpieSettingsFlags::default();
+    };
+    MagpieSettingsFlags {
+        claude_code_no_download: v
+            .get("claudeCodeNoDownload")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        sign_in_link_only: v
+            .get("signInLinkOnly")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+    }
+}
+
+pub fn has_magpie_cached_claude_binary() -> bool {
+    let candidates = [
+        home_dir()
+            .join("Library")
+            .join("Caches")
+            .join("magpie")
+            .join("claude-code"),
+        home_dir().join(".cache").join("magpie").join("claude-code"),
+    ];
+    for dir in candidates {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                if e.path().join("claude").is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_live_claude_pid(pid: u32) -> bool {
+    let Ok(o) = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .output()
+    else {
+        return false;
+    };
+    if !o.status.success() {
+        return false;
+    }
+    let cmd = String::from_utf8_lossy(&o.stdout);
+    let trimmed = cmd.trim();
+    !trimmed.is_empty()
+        && (trimmed.contains("claude") || trimmed.contains(".local/share/claude/versions"))
+}
+
+pub fn get_binding_active_claude_pids(binding_id: &str) -> Vec<u32> {
+    let pid_dir = hub_root().join("runtime").join("pids").join(binding_id);
+    let mut pids = Vec::new();
+    if let Ok(entries) = fs::read_dir(&pid_dir) {
+        for e in entries.flatten() {
+            let path = e.path();
+            let raw = fs::read_to_string(&path).unwrap_or_default();
+            if let Ok(pid) = raw.trim().parse::<u32>() {
+                if is_live_claude_pid(pid) {
+                    pids.push(pid);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+pub fn terminate_magpie_binding_processes(binding_id: &str) -> Result<usize, String> {
+    let pids = get_binding_active_claude_pids(binding_id);
+    for pid in &pids {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .output();
+    }
+    if !pids.is_empty() {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        for pid in &pids {
+            if is_live_claude_pid(*pid) {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .output();
+            }
+        }
+    }
+    let pid_dir = hub_root().join("runtime").join("pids").join(binding_id);
+    if let Ok(entries) = fs::read_dir(&pid_dir) {
+        for e in entries.flatten() {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+    Ok(pids.len())
+}
+
+fn redact_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(mut u) = url::Url::parse(trimmed) {
+        let _ = u.set_username("");
+        let _ = u.set_password(None);
+        return u.to_string().trim_end_matches('/').to_string();
+    }
+    trimmed.to_string()
+}
+
+/// Pure read-only status & drift inspector for Magpie unified `/model` bridge mode.
+pub fn inspect_magpie_bridge_status(state: &AppState) -> MagpieBridgeStatus {
+    let magpie_installed = magpie_binary_path().is_some();
+    let magpie_running = is_port_listening(3425);
+    let prov = read_magpie_claude_provider_config();
+    let flags = read_magpie_settings_flags();
+    let magpie_cached_claude_exists = has_magpie_cached_claude_binary();
+    let mut logins = read_magpie_claude_logins();
+    // Auto-discover existing `~/.claude.json` + Keychain login even if Magpie hasn't recorded it in logins.json yet!
+    if !prov.isolated && !logins.iter().any(|l| l.held) {
+        if let Some(default_email) = read_default_claude_oauth_email() {
+            let dir_hash = magpie_claude_dir_hash(&default_email);
+            if !logins.iter().any(|l| l.email == default_email) {
+                logins.insert(
+                    0,
+                    RawMagpieClaudeLogin {
+                        email: default_email,
+                        dir_hash,
+                        plan: None,
+                        held: true,
+                        lapsed: false,
+                        lapsed_reason: None,
+                    },
+                );
+            }
+        }
+    }
+
+    let cli_link = home_dir().join(".local").join("bin").join("claude");
+    let shim_active = fs::read_link(&cli_link)
+        .ok()
+        .map(|t| t == shim_bin_path())
+        .unwrap_or(false);
+    let default_is_magpie = state.default_account_id == "magpie";
+
+    let node_map: HashMap<&str, &ProxyNode> =
+        state.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let binding_by_hash: HashMap<&str, &MagpieAccountBinding> = state
+        .magpie_bindings
+        .iter()
+        .map(|b| (b.dir_hash.as_str(), b))
+        .collect();
+
+    // Build global IP / node usage map across BOTH standalone official accounts AND Magpie bindings
+    let mut node_users: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut ip_users: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for acc in &state.accounts {
+        if acc.kind == AccountKind::Official {
+            if let Some(nid) = &acc.node_id {
+                node_users
+                    .entry(nid.clone())
+                    .or_default()
+                    .push((acc.id.clone(), format!("独立账号 {}", acc.name)));
+                if let Some(ip) = node_map
+                    .get(nid.as_str())
+                    .and_then(|n| n.last_probe.as_ref())
+                    .and_then(|p| p.exit_ip.as_ref())
+                {
+                    ip_users
+                        .entry(ip.clone())
+                        .or_default()
+                        .push((acc.id.clone(), format!("独立账号 {}", acc.name)));
+                }
+            }
+        }
+    }
+    for b in &state.magpie_bindings {
+        if let Some(nid) = &b.node_id {
+            node_users
+                .entry(nid.clone())
+                .or_default()
+                .push((b.id.clone(), format!("Magpie 账号 {}", mask_email(&b.email))));
+            if let Some(ip) = node_map
+                .get(nid.as_str())
+                .and_then(|n| n.last_probe.as_ref())
+                .and_then(|p| p.exit_ip.as_ref())
+            {
+                ip_users
+                    .entry(ip.clone())
+                    .or_default()
+                    .push((b.id.clone(), format!("Magpie 账号 {}", mask_email(&b.email))));
+            }
+        }
+    }
+
+    let mut discovered: Vec<MagpieDiscoveredAccount> = Vec::new();
+    let mut drift_items: Vec<String> = Vec::new();
+    let mut unbound_count = 0usize;
+
+    let accounts_root = magpie_config_dir().join("claude-accounts");
+
+    for login in &logins {
+        let effective_key = if login.held && !prov.isolated {
+            HELD_DEFAULT_KEY.to_string()
+        } else {
+            login.dir_hash.clone()
+        };
+        let config_dir = if login.held && !prov.isolated {
+            home_dir().join(".claude").to_string_lossy().to_string()
+        } else {
+            accounts_root
+                .join(&login.dir_hash)
+                .to_string_lossy()
+                .to_string()
+        };
+
+        // Match binding by exact dir_hash first, fallback to held-default if held & not isolated
+        let binding = binding_by_hash
+            .get(login.dir_hash.as_str())
+            .copied()
+            .or_else(|| {
+                if login.held && !prov.isolated {
+                    binding_by_hash.get(HELD_DEFAULT_KEY).copied()
+                } else {
+                    None
+                }
+            });
+
+        let node_id = binding.and_then(|b| b.node_id.clone());
+        let node = node_id
+            .as_deref()
+            .and_then(|nid| node_map.get(nid).copied());
+        let local_port = binding.and_then(|b| b.local_port);
+        let port_listening = local_port.map(is_port_listening).unwrap_or(false);
+        let active_claude_pids = binding
+            .map(|b| get_binding_active_claude_pids(&b.id))
+            .unwrap_or_default();
+
+        // Check what proxy Magpie itself has configured for this account (used by egress.go)
+        let magpie_effective_proxy = prov
+            .account_proxies
+            .get(&login.email)
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if !prov.proxy.is_empty() {
+                    Some(prov.proxy.clone())
+                } else {
+                    None
+                }
+            });
+
+        let expected_proxy = local_port.map(|p| format!("http://127.0.0.1:{p}"));
+        let magpie_proxy_synced = match (&expected_proxy, &magpie_effective_proxy) {
+            (Some(exp), Some(cur)) => cur.trim_end_matches('/') == exp.as_str(),
+            _ => false,
+        };
+
+        // Compute IP conflicts
+        let mut ip_conflict_with = Vec::new();
+        if let (Some(b), Some(nid)) = (binding, &node_id) {
+            if let Some(list) = node_users.get(nid) {
+                for (uid, uname) in list {
+                    if uid != &b.id && !ip_conflict_with.contains(uname) {
+                        ip_conflict_with.push(uname.clone());
+                    }
+                }
+            }
+            if let Some(ip) = node
+                .and_then(|n| n.last_probe.as_ref())
+                .and_then(|p| p.exit_ip.as_ref())
+            {
+                if let Some(list) = ip_users.get(ip) {
+                    for (uid, uname) in list {
+                        if uid != &b.id && !ip_conflict_with.contains(uname) {
+                            ip_conflict_with.push(format!("{uname} (同出口 IP {ip})"));
+                        }
+                    }
+                }
+            }
+        }
+
+        let email_masked = mask_email(&login.email);
+        let is_bound = node.is_some() && local_port.is_some();
+
+        // Note: if isolated is true and login.held is true, Magpie treats this login as lapsed until re-signed-in
+        let effective_lapsed = login.lapsed || (prov.isolated && login.held);
+        let effective_lapsed_reason = login.lapsed_reason.clone().or_else(|| {
+            if prov.isolated && login.held {
+                Some("已开启独立目录隔离 (apart)，需在上方点「安全新增 Magpie 账号」在隔离目录中重新登录一次".to_string())
+            } else {
+                None
+            }
+        });
+
+        if !is_bound && !effective_lapsed {
+            unbound_count += 1;
+            drift_items.push(format!(
+                "Magpie 账号 {email_masked} 尚未绑定独享 IP 节点（垫片将自动拒绝其启动以防泄露）"
+            ));
+        } else if is_bound && !magpie_proxy_synced && !effective_lapsed {
+            let cur_desc = magpie_effective_proxy
+                .as_deref()
+                .map(redact_proxy_url)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "未设置（将跟系统代理/Clash）".to_string());
+            drift_items.push(format!(
+                "账号 {email_masked} 在 Magpie 中的代理当前为「{cur_desc}」而非 {}（Claude 流量已被垫片强制接管，但建议一键同步防止 Magpie 自身探针漂移）",
+                expected_proxy.as_deref().unwrap_or("")
+            ));
+        }
+
+        discovered.push(MagpieDiscoveredAccount {
+            dir_hash: effective_key,
+            email_masked,
+            config_dir,
+            plan: login.plan.clone(),
+            held: login.held,
+            lapsed: effective_lapsed,
+            lapsed_reason: effective_lapsed_reason,
+            binding_id: binding.map(|b| b.id.clone()),
+            node_id,
+            node_name: node.map(|n| n.name.clone()),
+            exit_ip: node
+                .and_then(|n| n.last_probe.as_ref())
+                .and_then(|p| p.exit_ip.clone()),
+            local_port,
+            port_listening,
+            timezone: binding
+                .and_then(|b| b.timezone.clone())
+                .or_else(|| node.and_then(|n| n.last_probe.as_ref()).and_then(|p| p.timezone.clone())),
+            magpie_proxy_synced,
+            magpie_current_proxy: magpie_effective_proxy.as_deref().map(redact_proxy_url),
+            active_claude_pids,
+            ip_conflict_with,
+        });
+    }
+
+    if magpie_installed {
+        if !flags.claude_code_no_download {
+            drift_items.push(
+                "Magpie 未关闭自动下载私有 Claude Code（claudeCodeNoDownload=false）：若 ~/.local/bin/claude 暂时缺失可能绕过垫片".to_string(),
+            );
+        }
+        if magpie_cached_claude_exists {
+            drift_items.push(
+                "检测到 Magpie 缓存目录中存在其自行下载的私有 claude 二进制，建议一键清理避免绕过垫片".to_string(),
+            );
+        }
+        if !flags.sign_in_link_only {
+            drift_items.push(
+                "Magpie 未开启仅显示登录链接（signInLinkOnly=false）：在 Magpie 界面点登录时可能会拉起你的日常浏览器".to_string(),
+            );
+        }
+        if prov.exists && !prov.enabled {
+            drift_items.push(
+                "Magpie 的 Claude Code 供应商当前为关闭状态，导致终端与 Orca 的 /model 列表不显示官方 Claude 模型".to_string(),
+            );
+        }
+    }
+
+    // Active temporary sign-in slot status
+    let now_unix = Utc::now().timestamp();
+    let active_signin_slot = state.magpie_signin_slot.as_ref().and_then(|slot| {
+        let remaining = slot.expires_at_unix - now_unix;
+        if remaining <= 0 {
+            return None;
+        }
+        let node_name = node_map
+            .get(slot.node_id.as_str())
+            .map(|n| n.name.clone())
+            .unwrap_or_else(|| slot.node_id.clone());
+        Some(MagpieSigninSlotStatus {
+            node_id: slot.node_id.clone(),
+            node_name,
+            local_port: slot.local_port,
+            port_listening: is_port_listening(slot.local_port),
+            browser_mode: slot.browser_mode.clone(),
+            timezone: slot.timezone.clone(),
+            remaining_secs: remaining,
+        })
+    });
+
+    let drift_count = drift_items.len();
+
+    MagpieBridgeStatus {
+        magpie_installed,
+        magpie_running,
+        claude_provider_enabled: prov.exists && prov.enabled,
+        claude_isolated: prov.isolated,
+        claude_code_no_download: flags.claude_code_no_download,
+        magpie_cached_claude_exists,
+        sign_in_link_only: flags.sign_in_link_only,
+        shim_active,
+        default_is_magpie,
+        auto_guard_enabled: state.magpie_auto_guard,
+        active_signin_slot,
+        accounts: discovered,
+        drift_items,
+        unbound_count,
+        drift_count,
+        checked_at: Utc::now().to_rfc3339(),
+    }
+}
+
+fn run_magpie_cli(args: &[&str]) -> Result<String, String> {
+    let bin = magpie_binary_path().ok_or_else(|| "未检测到 Magpie 安装（/Applications/magpie.app）".to_string())?;
+    let out = Command::new(&bin)
+        .args(args)
+        .output()
+        .map_err(|e| format!("执行 magpie {} 失败: {e}", args.join(" ")))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Err(format!(
+            "magpie {} 执行失败: {}{}",
+            args.join(" "),
+            err,
+            stdout
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Atomically sync ONLY `claude` provider's `proxy` & `accountProxies` (and optionally `isolated: true`)
+/// in `~/.config/magpie/providers.json`.
+/// Preserves every other provider (OpenAI, DeepSeek, etc.) and every other field intact!
+pub fn sync_magpie_providers_proxies_at(
+    providers_path: &Path,
+    state: &AppState,
+    enforce_isolated: bool,
+) -> Result<usize, String> {
+    if !providers_path.is_file() {
+        return Err(format!(
+            "未找到 Magpie 供应商配置文件 {}",
+            providers_path.display()
+        ));
+    }
+
+    let raw = fs::read_to_string(providers_path)
+        .map_err(|e| format!("读取 Magpie providers.json 失败: {e}"))?;
+    let mut doc: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("解析 Magpie providers.json 失败: {e}"))?;
+
+    // One-time safety backup before first modification
+    let bak_path = providers_path.with_extension("json.cph-bak");
+    if !bak_path.exists() {
+        let _ = atomic_write(&bak_path, raw.as_bytes(), 0o600);
+    }
+
+    let node_ids: std::collections::HashSet<&str> =
+        state.nodes.iter().map(|n| n.id.as_str()).collect();
+
+    let mut account_proxies = Map::new();
+    let mut first_valid_proxy: Option<String> = None;
+
+    for b in &state.magpie_bindings {
+        let Some(nid) = b.node_id.as_deref() else {
+            continue;
+        };
+        if !node_ids.contains(nid) {
+            continue;
+        }
+        let Some(port) = b.local_port else {
+            continue;
+        };
+        let proxy_url = format!("http://127.0.0.1:{port}");
+        if first_valid_proxy.is_none() {
+            first_valid_proxy = Some(proxy_url.clone());
+        }
+        if b.email != HELD_DEFAULT_EMAIL && !b.email.trim().is_empty() {
+            account_proxies.insert(b.email.trim().to_ascii_lowercase(), json!(proxy_url));
+        }
+    }
+
+    let providers = doc
+        .get_mut("providers")
+        .and_then(|v| v.as_array_mut())
+        .ok_or_else(|| "Magpie providers.json 缺少 providers 数组".to_string())?;
+
+    let mut claude_entry = providers
+        .iter_mut()
+        .find(|p| p.get("id").and_then(|x| x.as_str()) == Some("claude"));
+
+    if claude_entry.is_none() {
+        providers.push(json!({ "id": "claude", "name": "" }));
+        claude_entry = providers.last_mut();
+    }
+
+    let synced_count = account_proxies.len();
+    if let Some(Value::Object(map)) = claude_entry {
+        if enforce_isolated {
+            map.insert("isolated".to_string(), json!(true));
+        }
+        // Set subscription default proxy to first bound sing-box port (or dead fail-closed port 9 if none bound!)
+        // so Magpie's egress.go /cdn-cgi/trace NEVER falls back to Clash (7897) or direct!
+        let default_proxy = first_valid_proxy.unwrap_or_else(|| "http://127.0.0.1:9".to_string());
+        map.insert("proxy".to_string(), json!(default_proxy));
+        if account_proxies.is_empty() {
+            map.remove("accountProxies");
+        } else {
+            map.insert("accountProxies".to_string(), Value::Object(account_proxies));
+        }
+    }
+
+    let bytes = serde_json::to_vec_pretty(&doc)
+        .map_err(|e| format!("序列化 Magpie providers.json 失败: {e}"))?;
+    atomic_write(providers_path, &bytes, 0o600)?;
+
+    Ok(synced_count)
+}
+
+pub fn sync_magpie_providers_proxies(state: &AppState) -> Result<ActionFeedback, String> {
+    let path = magpie_config_dir().join("providers.json");
+    let count = sync_magpie_providers_proxies_at(&path, state, false)?;
+    Ok(ActionFeedback {
+        ok: true,
+        message: format!("已将 {count} 个 Magpie 账号代理端口同步至 Magpie 配置"),
+        detail: Some(
+            "同时垫片层仍按目录强制覆写出口端口，即使 Magpie 后续改回配置也不会发生泄露。".into(),
+        ),
+    })
+}
+
+/// Explicit 1-click user action to harden Magpie & enable unified `/model` coexistence safely.
+pub fn harden_magpie_for_bridge(state: &AppState) -> Result<ActionFeedback, String> {
+    if magpie_binary_path().is_none() {
+        return Err("本机未检测到 /Applications/magpie.app".to_string());
+    }
+    let mut actions = Vec::new();
+
+    // 1. Disable Magpie auto-downloading private Claude Code binary (prevents shim bypass!)
+    run_magpie_cli(&["claude-code", "auto", "off"])?;
+    actions.push("关闭 Magpie 自动下载私有 claude");
+
+    // 2. Remove any already-cached private Claude Code binary in Magpie cache
+    if has_magpie_cached_claude_binary() {
+        let _ = run_magpie_cli(&["claude-code", "remove"]);
+        actions.push("清理 Magpie 缓存的私有 claude");
+    }
+
+    // 3. Force signInLinkOnly=on so Magpie GUI/CLI never auto-opens daily browser
+    run_magpie_cli(&["settings", "set", "signInLinkOnly", "on"])?;
+    actions.push("禁止 Magpie 自动拉起日常浏览器登录");
+
+    // 4. Re-enable Claude provider so `/model` shows BOTH official Claude & third-party providers!
+    //    NOTE: Deliberately do NOT force `apart claude on` so any already-logged-in `~/.claude` (held)
+    //    account is automatically discovered and reused with ZERO re-login risk!
+    let prov = read_magpie_claude_provider_config();
+    if prov.exists && !prov.enabled {
+        let _ = run_magpie_cli(&["provider", "on", "claude"]);
+        actions.push("开启 /model 统一展示官方 Claude 与第三方模型");
+    }
+
+    // 5. Sync bound sing-box ports into Magpie providers.json (preserving existing `isolated` flag!)
+    let providers_path = magpie_config_dir().join("providers.json");
+    if providers_path.is_file() {
+        sync_magpie_providers_proxies_at(&providers_path, state, false)?;
+        actions.push("同步独享端口到 Magpie");
+    }
+
+    Ok(ActionFeedback {
+        ok: true,
+        message: "已完成 Magpie 统一 /model 防泄露加固（保留现有已登录账号，免重登）！".to_string(),
+        detail: Some(actions.join(" · ")),
+    })
+}
+
+/// Auto-reconcile drifted Magpie settings ONLY when user opted into `state.magpie_auto_guard == true`.
+/// Deliberately never flips `isolated` (`apart`) so existing held accounts never get forced to re-login.
+pub fn reconcile_magpie_drift_if_enabled(state: &AppState) -> Vec<String> {
+    if !state.magpie_auto_guard || magpie_binary_path().is_none() {
+        return Vec::new();
+    }
+    let status = inspect_magpie_bridge_status(state);
+    let mut repaired = Vec::new();
+
+    if !status.claude_code_no_download {
+        if run_magpie_cli(&["claude-code", "auto", "off"]).is_ok() {
+            repaired.push("重新锁定 Magpie 禁止下载私有 claude".to_string());
+        }
+    }
+    if status.magpie_cached_claude_exists {
+        if run_magpie_cli(&["claude-code", "remove"]).is_ok() {
+            repaired.push("清理 Magpie 新缓存的私有 claude".to_string());
+        }
+    }
+    if !status.sign_in_link_only {
+        if run_magpie_cli(&["settings", "set", "signInLinkOnly", "on"]).is_ok() {
+            repaired.push("重新锁定 signInLinkOnly=on".to_string());
+        }
+    }
+
+    let any_proxy_unsynced = status
+        .accounts
+        .iter()
+        .any(|a| a.node_id.is_some() && !a.lapsed && !a.magpie_proxy_synced);
+    if any_proxy_unsynced {
+        let providers_path = magpie_config_dir().join("providers.json");
+        if providers_path.is_file()
+            && sync_magpie_providers_proxies_at(&providers_path, state, false).is_ok()
+        {
+            repaired.push("覆写修复 Magpie 账号代理配置漂移".to_string());
+        }
+    }
+
+    repaired
+}
+
+/// If a safe sign-in slot is active and a brand-new unbound isolated account appeared in Magpie's
+/// `logins.json`, automatically bind it to the slot's IP node & port and clear the temporary slot!
+pub fn try_auto_bind_completed_signin(state: &mut AppState) -> Option<String> {
+    let slot = state.magpie_signin_slot.clone()?;
+    let now = Utc::now().timestamp();
+    if slot.expires_at_unix <= now {
+        state.magpie_signin_slot = None;
+        return None;
+    }
+
+    let logins = read_magpie_claude_logins();
+
+    // Find a newly signed-in isolated account (not held, not lapsed) that has no node binding yet
+    let newly_ready = logins.into_iter().find(|l| {
+        if l.held || l.lapsed {
+            return false;
+        }
+        match state.magpie_bindings.iter().find(|b| b.dir_hash == l.dir_hash) {
+            None => true,
+            Some(existing) => existing.node_id.is_none(),
+        }
+    })?;
+
+    let email_masked = mask_email(&newly_ready.email);
+    if let Some(existing) = state
+        .magpie_bindings
+        .iter_mut()
+        .find(|b| b.dir_hash == newly_ready.dir_hash)
+    {
+        existing.email = newly_ready.email.clone();
+        existing.label = email_masked.clone();
+        existing.node_id = Some(slot.node_id.clone());
+        existing.local_port = Some(slot.local_port);
+        existing.timezone = Some(slot.timezone.clone());
+    } else {
+        state.magpie_bindings.push(MagpieAccountBinding {
+            id: format!("mb-{}", Uuid::new_v4()),
+            email: newly_ready.email.clone(),
+            dir_hash: newly_ready.dir_hash.clone(),
+            label: email_masked.clone(),
+            node_id: Some(slot.node_id.clone()),
+            local_port: Some(slot.local_port),
+            timezone: Some(slot.timezone.clone()),
+            created_at: Utc::now().to_rfc3339(),
+        });
+    }
+    state.magpie_signin_slot = None;
+    Some(email_masked)
+}
+
+/// Prepare a 10-minute authorized sign-in slot and launch `magpie accounts add claude`
+/// inside macOS `sandbox-exec` (denying `/usr/bin/open` so Magpie can NEVER open the daily browser!).
+pub fn prepare_and_launch_magpie_signin(
+    state: &mut AppState,
+    node_id: &str,
+    browser_mode: BrowserMode,
+    timezone: Option<String>,
+) -> Result<MagpieSigninSlot, String> {
+    if magpie_binary_path().is_none() {
+        return Err("未检测到 Magpie 安装（/Applications/magpie.app）".to_string());
+    }
+
+    let node = state
+        .nodes
+        .iter()
+        .find(|n| n.id == node_id)
+        .cloned()
+        .ok_or_else(|| "未找到目标代理节点".to_string())?;
+
+    // Safety check: refuse restricted country nodes (CN/HK/etc.)
+    if let Some(ref probe) = node.last_probe {
+        if let Some(ref cc) = probe.country {
+            if let Some(name) = crate::singbox::restricted_region_name(cc) {
+                return Err(format!(
+                    "安全拦截：节点「{}」出口位于受限地区（{name}），禁止用于登录 Claude 账号！",
+                    node.name
+                ));
+            }
+        }
+    }
+
+    ensure_hub_dirs()?;
+
+    // Ensure signInLinkOnly=on & claudeCodeNoDownload=on BEFORE starting login.
+    // Deliberately keep `isolated` as-is so an already-logged-in `~/.claude` (held) account stays active!
+    // Magpie automatically stores every additional account in `~/.config/magpie/claude-accounts/<16hex>`.
+    let _ = run_magpie_cli(&["claude-code", "auto", "off"]);
+    let _ = run_magpie_cli(&["settings", "set", "signInLinkOnly", "on"]);
+
+    let port = allocate_port(state)?;
+    let tz = timezone
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| node.last_probe.as_ref().and_then(|p| p.timezone.clone()))
+        .unwrap_or_else(|| "America/Los_Angeles".to_string());
+
+    let chrome_dir = hub_root()
+        .join("runtime")
+        .join("magpie-signin-chrome")
+        .join(Uuid::new_v4().simple().to_string());
+    fs::create_dir_all(&chrome_dir)
+        .map_err(|e| format!("创建登录隔离浏览器目录失败: {e}"))?;
+    let _ = fs::set_permissions(&chrome_dir, fs::Permissions::from_mode(0o700));
+    seed_hardened_chrome_profile(&chrome_dir)?;
+
+    let slot = MagpieSigninSlot {
+        node_id: node.id.clone(),
+        local_port: port,
+        browser_mode,
+        timezone: tz,
+        chrome_profile_dir: chrome_dir.to_string_lossy().to_string(),
+        expires_at_unix: Utc::now().timestamp() + 600,
+    };
+
+    state.magpie_signin_slot = Some(slot.clone());
+
+    Ok(slot)
+}
+
+/// Spawn Terminal running sandboxed `magpie accounts add claude` (after sing-box & shim scripts are synced!).
+pub fn spawn_magpie_signin_terminal(slot: &MagpieSigninSlot, node_name: &str) -> Result<(), String> {
+    let magpie_bin = magpie_binary_path()
+        .ok_or_else(|| "未检测到 Magpie 安装（/Applications/magpie.app）".to_string())?;
+    let magpie_q = format!(
+        "'{}'",
+        magpie_bin.to_string_lossy().replace('\'', "'\\''")
+    );
+    let node_q = format!("'{}'", node_name.replace('\'', "'\\''"));
+
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+export PATH="$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+printf '============================================================\n'
+printf '  Claude Proxy Hub · Magpie 安全登录通道（10 分钟有效）\n'
+printf '  绑定节点：%s  |  专属端口：127.0.0.1:%s\n' {node_q} {port}
+printf '  安全防护：sandbox-exec 禁用日常浏览器 · 隔离 Chrome 强制走专属 IP\n'
+printf '============================================================\n\n'
+printf '正在启动 magpie accounts add claude...\n'
+printf '提示：若下方提示 "Sign in anyway? [y/N]"，输入 y 并回车；随后隔离浏览器将自动经专属 IP 弹出。\n\n'
+/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny process-exec (literal "/usr/bin/open"))' \
+  {magpie_q} accounts add claude
+"#,
+        port = slot.local_port,
+    );
+
+    let script_path = hub_root().join("runtime").join("magpie-safe-signin.sh");
+    atomic_write(&script_path, script.as_bytes(), 0o700)?;
+    let cmd = format!("'{}'", script_path.to_string_lossy().replace('\'', "'\\''"));
+    run_terminal_script_safely(&cmd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{Protocol, ProxyNode};
+
+    #[test]
+    fn test_magpie_dir_hash_matches_go_sha256_prefix() {
+        // Matches sha256("test@example.com")[:16]
+        let h1 = magpie_claude_dir_hash("  Test@Example.COM ");
+        let h2 = magpie_claude_dir_hash("test@example.com");
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 16);
+        assert_eq!(h1, "973dfe463ec85785");
+    }
+
+    #[test]
+    fn test_sync_magpie_providers_preserves_other_providers_and_sets_claude_proxies() {
+        let tmp = std::env::temp_dir().join(format!("magpie-prov-{}.json", Uuid::new_v4()));
+        let orig = json!({
+            "providers": [
+                { "id": "custom-provider", "name": "CustomProvider", "key": "sk-keep-me" },
+                { "id": "claude", "name": "", "isolated": true, "models": ["claude-sonnet-5-5"] }
+            ],
+            "groups": []
+        });
+        fs::write(&tmp, serde_json::to_vec_pretty(&orig).unwrap()).unwrap();
+
+        let mut st = crate::storage::default_state();
+        st.nodes.push(ProxyNode {
+            id: "node-1".into(),
+            name: "Node-01".into(),
+            protocol: Protocol::Vmess,
+            server: "198.51.100.11".into(),
+            server_port: 443,
+            raw_link: String::new(),
+            outbound_json: json!({ "type": "vmess", "server": "198.51.100.11", "server_port": 443 }),
+            detour_enabled: false,
+            detour_host: "127.0.0.1".into(),
+            detour_port: 7897,
+            last_probe: None,
+            created_at: Utc::now().to_rfc3339(),
+        });
+        st.magpie_bindings.push(MagpieAccountBinding {
+            id: "mb-1".into(),
+            email: "alice@example.com".into(),
+            dir_hash: magpie_claude_dir_hash("alice@example.com"),
+            label: "al***e@example.com".into(),
+            node_id: Some("node-1".into()),
+            local_port: Some(2081),
+            timezone: Some("America/Los_Angeles".into()),
+            created_at: Utc::now().to_rfc3339(),
+        });
+
+        let synced = sync_magpie_providers_proxies_at(&tmp, &st, true).unwrap();
+        assert_eq!(synced, 1);
+
+        let updated: Value = serde_json::from_str(&fs::read_to_string(&tmp).unwrap()).unwrap();
+        let provs = updated["providers"].as_array().unwrap();
+        assert_eq!(provs.len(), 2);
+        assert_eq!(provs[0]["id"], "custom-provider");
+        assert_eq!(provs[0]["key"], "sk-keep-me");
+        assert_eq!(provs[1]["id"], "claude");
+        assert_eq!(provs[1]["isolated"], true);
+        assert_eq!(provs[1]["proxy"], "http://127.0.0.1:2081");
+        assert_eq!(
+            provs[1]["accountProxies"]["alice@example.com"],
+            "http://127.0.0.1:2081"
+        );
+
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(tmp.with_extension("json.cph-bak"));
+    }
+}

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Claude Proxy Hub 需要控制「终端 (Terminal)」以在独立隔离代理环境中启动 Claude Code 或安全安装命令行工具。</string>
+</dict>
+</plist>

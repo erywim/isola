@@ -1,0 +1,30 @@
+[package]
+name = "claude-proxy-hub"
+version = "0.1.0"
+description = "macOS Multi-Account Claude Code Proxy & Isolation Manager"
+authors = ["Claude Proxy Hub"]
+edition = "2021"
+
+[lib]
+name = "claude_proxy_hub_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-proxy", "unstable"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+base64 = "0.22"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+flate2 = "1"
+tar = "0.4"
+dirs = "6"
+thiserror = "2"
+percent-encoding = "2"

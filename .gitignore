@@ -1,0 +1,21 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Bundled large binary (73MB; excluded from Git history)
+src-tauri/resources/sing-box
+
+# macOS & editor files
+.DS_Store
+*.swp
+*.swo
+.vscode/*
+!.vscode/extensions.json
+
+# Logs & local environment secrets
+*.log
+.env
+.env.*
+!.env.example

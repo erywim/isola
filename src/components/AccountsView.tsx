@@ -1,0 +1,1635 @@
+import React, { useMemo, useState } from "react";
+import {
+  AlertTriangle,
+  Copy,
+  FileSearch,
+  Globe,
+  KeyRound,
+  Loader2,
+  Play,
+  Plus,
+  Power,
+  RefreshCw,
+  Settings2,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
+  SlidersHorizontal,
+  Square,
+  Terminal,
+  Trash2,
+  UserPlus,
+  X,
+} from "lucide-react";
+import type {
+  AccountProfile,
+  AccountRuntimeInfo,
+  AppState,
+  BrowserMode,
+  EngineStatus,
+  MagpieBridgeStatus,
+  MagpieDiscoveredAccount,
+  MultiAccountAuditReport,
+  PendingLoginUrl,
+} from "../types";
+import { NetCoffeeInlineBadges, NetCoffeeReportModal } from "./NetCoffeeReportModal";
+
+interface Props {
+  state: AppState;
+  runtime: AccountRuntimeInfo[];
+  engine: EngineStatus | null;
+  magpieDetected: boolean;
+  magpieBridge: MagpieBridgeStatus | null;
+  legacyAvailable: boolean;
+  onImportLegacy: () => Promise<void>;
+  pendingLogin: PendingLoginUrl | null;
+  onHardenMagpieBridge: () => Promise<void>;
+  onSyncMagpieProxies: () => Promise<void>;
+  onSetMagpieAutoGuard: (enabled: boolean) => Promise<void>;
+  onBindMagpieAccount: (input: {
+    dirHash: string;
+    nodeId: string | null;
+    timezone: string | null;
+    terminateRunningOnNodeChange?: boolean;
+  }) => Promise<void>;
+  onStartMagpieSafeSignin: (
+    nodeId: string,
+    browserMode: BrowserMode,
+    timezone: string | null
+  ) => Promise<void>;
+  onCancelMagpieSignin: () => Promise<void>;
+  onTerminateMagpieBindingSessions: (bindingId: string) => Promise<void>;
+  onDismissPendingLogin: () => Promise<void>;
+  onStartOrReload: () => Promise<void>;
+  onStopEngine: () => Promise<void>;
+  onToggleAutostart: (enabled: boolean) => Promise<void>;
+  onOpenLoginItems: () => Promise<void>;
+  onCreateAccount: (input: {
+    name: string;
+    alias: string;
+    nodeId: string | null;
+    browserMode: BrowserMode;
+    timezone: string | null;
+    shareSkills: boolean;
+    shareClaudeMd: boolean;
+    shareAgents: boolean;
+  }) => Promise<void>;
+  onUpdateAccount: (input: {
+    id: string;
+    name: string;
+    nodeId: string | null;
+    browserMode: BrowserMode;
+    timezone: string | null;
+    shareSkills: boolean;
+    shareClaudeMd: boolean;
+    shareAgents: boolean;
+    terminateRunningOnNodeChange?: boolean;
+  }) => Promise<void>;
+  onTerminateSessions: (id: string) => Promise<void>;
+  onDeleteAccount: (id: string) => Promise<void>;
+  onSetDefault: (id: string) => Promise<void>;
+  onLaunchTerminal: (id: string, forLogin: boolean) => Promise<void>;
+  onLaunchBrowser: (id: string) => Promise<void>;
+  onAuditIsolation: () => Promise<MultiAccountAuditReport>;
+  onProbeNode: (nodeId: string) => Promise<void>;
+  onOpenCheckers: (nodeId: string, urls?: string[]) => Promise<void>;
+  onAddCheckerSite: (
+    name: string,
+    url: string,
+    requiresHumanVerification: boolean
+  ) => Promise<void>;
+  onToggleCheckerSite: (siteId: string, enabled: boolean) => Promise<void>;
+  onDeleteCheckerSite: (siteId: string) => Promise<void>;
+  onCopyText: (text: string, label: string) => void;
+  onGoToNodes: () => void;
+}
+
+export const AccountsView: React.FC<Props> = ({
+  state,
+  runtime,
+  engine,
+  magpieDetected,
+  magpieBridge,
+  legacyAvailable,
+  onImportLegacy,
+  pendingLogin,
+  onHardenMagpieBridge,
+  onSyncMagpieProxies,
+  onSetMagpieAutoGuard,
+  onBindMagpieAccount,
+  onStartMagpieSafeSignin,
+  onCancelMagpieSignin,
+  onTerminateMagpieBindingSessions,
+  onDismissPendingLogin,
+  onStartOrReload,
+  onStopEngine,
+  onToggleAutostart,
+  onOpenLoginItems,
+  onCreateAccount,
+  onUpdateAccount,
+  onTerminateSessions,
+  onDeleteAccount,
+  onSetDefault,
+  onLaunchTerminal,
+  onLaunchBrowser,
+  onAuditIsolation,
+  onProbeNode,
+  onOpenCheckers,
+  onAddCheckerSite,
+  onToggleCheckerSite,
+  onDeleteCheckerSite,
+  onCopyText,
+  onGoToNodes,
+}) => {
+  const [engineBusy, setEngineBusy] = useState(false);
+  const [autostartBusy, setAutostartBusy] = useState(false);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editing, setEditing] = useState<AccountProfile | null>(null);
+
+  const [name, setName] = useState("");
+  const [alias, setAlias] = useState("");
+  const [nodeId, setNodeId] = useState<string>("");
+  const [browserMode, setBrowserMode] = useState<BrowserMode>("isolated_chrome");
+  const [timezone, setTimezone] = useState("");
+  const [shareSkills, setShareSkills] = useState(false);
+  const [shareClaudeMd, setShareClaudeMd] = useState(false);
+  const [shareAgents, setShareAgents] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+
+  const [auditing, setAuditing] = useState(false);
+  const [auditReport, setAuditReport] = useState<MultiAccountAuditReport | null>(null);
+  const [reportNodeId, setReportNodeId] = useState<string | null>(null);
+  const [probingNodeId, setProbingNodeId] = useState<string | null>(null);
+  const [openingNetCoffeeId, setOpeningNetCoffeeId] = useState<string | null>(null);
+  const [pendingSwapGuard, setPendingSwapGuard] = useState<{
+    kind: "official" | "magpie";
+    accountName: string;
+    claudeCount: number;
+    chromeCount: number;
+    targetNodeName: string;
+    payload?: {
+      id: string;
+      name: string;
+      nodeId: string | null;
+      browserMode: BrowserMode;
+      timezone: string | null;
+      shareSkills: boolean;
+      shareClaudeMd: boolean;
+      shareAgents: boolean;
+    };
+    magpiePayload?: {
+      dirHash: string;
+      nodeId: string | null;
+      timezone: string | null;
+    };
+  } | null>(null);
+  const [swapBusy, setSwapBusy] = useState(false);
+
+  // Magpie unified /model bridge state
+  const [magpieBusy, setMagpieBusy] = useState<string | null>(null);
+  const [magpieAdvancedOpen, setMagpieAdvancedOpen] = useState(false);
+  const [magpieSigninOpen, setMagpieSigninOpen] = useState(false);
+  const [signinNodeId, setSigninNodeId] = useState("");
+  const [signinBrowserMode, setSigninBrowserMode] = useState<BrowserMode>("isolated_chrome");
+  const [signinTimezone, setSigninTimezone] = useState("");
+  const [signinSubmitting, setSigninSubmitting] = useState(false);
+
+  const runtimeMap = useMemo(() => {
+    const m = new Map<string, AccountRuntimeInfo>();
+    for (const r of runtime) m.set(r.accountId, r);
+    return m;
+  }, [runtime]);
+
+  const nodeMap = useMemo(() => {
+    return new Map(state.nodes.map((n) => [n.id, n]));
+  }, [state.nodes]);
+
+  const nodeUsageMap = useMemo(() => {
+    const m = new Map<string, string[]>();
+    for (const acc of state.accounts) {
+      if (acc.kind === "official" && acc.nodeId) {
+        const list = m.get(acc.nodeId) ?? [];
+        list.push(acc.name);
+        m.set(acc.nodeId, list);
+      }
+    }
+    for (const mb of magpieBridge?.accounts ?? []) {
+      if (mb.nodeId) {
+        const list = m.get(mb.nodeId) ?? [];
+        list.push(`Magpie ${mb.emailMasked}`);
+        m.set(mb.nodeId, list);
+      }
+    }
+    return m;
+  }, [state.accounts, magpieBridge?.accounts]);
+
+  const openCreateModal = () => {
+    setEditing(null);
+    const nextIdx = state.accounts.filter((a) => a.kind === "official").length + 1;
+    const freeNode = state.nodes.find((n) => !nodeUsageMap.has(n.id));
+    setName(`Claude 账号 ${nextIdx}`);
+    setAlias(`acc${nextIdx}`);
+    setNodeId(freeNode?.id ?? "");
+    setBrowserMode("isolated_chrome");
+    setTimezone(freeNode?.lastProbe?.timezone ?? "");
+    setShareSkills(false);
+    setShareClaudeMd(false);
+    setShareAgents(false);
+    setModalOpen(true);
+  };
+
+  const openEditModal = (acc: AccountProfile) => {
+    setEditing(acc);
+    setName(acc.name);
+    setAlias(acc.alias);
+    setNodeId(acc.nodeId ?? "");
+    setBrowserMode(acc.browserMode);
+    setTimezone(acc.timezone ?? "");
+    setShareSkills(acc.shareSkills);
+    setShareClaudeMd(acc.shareClaudeMd);
+    setShareAgents(acc.shareAgents);
+    setModalOpen(true);
+  };
+
+  const handleSaveModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSubmitting(true);
+    try {
+      if (editing) {
+        const nextNodeId = nodeId || null;
+        const payload = {
+          id: editing.id,
+          name,
+          nodeId: nextNodeId,
+          browserMode,
+          timezone: timezone.trim() || null,
+          shareSkills,
+          shareClaudeMd,
+          shareAgents,
+        };
+        const rt = runtimeMap.get(editing.id);
+        const claudeCount = rt?.activeClaudePids.length ?? 0;
+        const chromeCount = rt?.activeChromePids.length ?? 0;
+        if (editing.nodeId !== nextNodeId && (claudeCount > 0 || chromeCount > 0)) {
+          setModalOpen(false);
+          setPendingSwapGuard({
+            kind: "official",
+            accountName: editing.name,
+            claudeCount,
+            chromeCount,
+            targetNodeName: nextNodeId ? nodeMap.get(nextNodeId)?.name ?? nextNodeId : "解绑节点",
+            payload,
+          });
+          return;
+        }
+        await onUpdateAccount(payload);
+      } else {
+        await onCreateAccount({
+          name,
+          alias,
+          nodeId: nodeId || null,
+          browserMode,
+          timezone: timezone.trim() || null,
+          shareSkills,
+          shareClaudeMd,
+          shareAgents,
+        });
+      }
+      setModalOpen(false);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleEngineToggle = async (action: "start" | "stop") => {
+    setEngineBusy(true);
+    try {
+      if (action === "start") await onStartOrReload();
+      else await onStopEngine();
+    } finally {
+      setEngineBusy(false);
+    }
+  };
+
+  const handleRunAudit = async () => {
+    setAuditing(true);
+    try {
+      const report = await onAuditIsolation();
+      setAuditReport(report);
+    } finally {
+      setAuditing(false);
+    }
+  };
+
+  const handleQuickNodeSwap = async (acc: AccountProfile, newNodeId: string) => {
+    const nextId = newNodeId || null;
+    if (acc.nodeId === nextId) return;
+    const targetNode = nextId ? nodeMap.get(nextId) : undefined;
+    const payload = {
+      id: acc.id,
+      name: acc.name,
+      nodeId: nextId,
+      browserMode: acc.browserMode,
+      timezone: targetNode?.lastProbe?.timezone ?? null,
+      shareSkills: acc.shareSkills,
+      shareClaudeMd: acc.shareClaudeMd,
+      shareAgents: acc.shareAgents,
+    };
+
+    const rt = runtimeMap.get(acc.id);
+    const claudeCount = rt?.activeClaudePids.length ?? 0;
+    const chromeCount = rt?.activeChromePids.length ?? 0;
+
+    if (claudeCount > 0 || chromeCount > 0) {
+      setPendingSwapGuard({
+        kind: "official",
+        accountName: acc.name,
+        claudeCount,
+        chromeCount,
+        targetNodeName: targetNode?.name ?? "解绑节点",
+        payload,
+      });
+      return;
+    }
+
+    await onUpdateAccount(payload);
+  };
+
+  const handleMagpieNodeSwap = async (acc: MagpieDiscoveredAccount, newNodeId: string) => {
+    const nextId = newNodeId || null;
+    if (acc.nodeId === nextId) return;
+    const targetNode = nextId ? nodeMap.get(nextId) : undefined;
+    const magpiePayload = {
+      dirHash: acc.dirHash,
+      nodeId: nextId,
+      timezone: targetNode?.lastProbe?.timezone ?? null,
+    };
+    if (acc.activeClaudePids.length > 0) {
+      setPendingSwapGuard({
+        kind: "magpie",
+        accountName: `Magpie ${acc.emailMasked}`,
+        claudeCount: acc.activeClaudePids.length,
+        chromeCount: 0,
+        targetNodeName: targetNode?.name ?? "解绑节点",
+        magpiePayload,
+      });
+      return;
+    }
+    setMagpieBusy(`bind-${acc.dirHash}`);
+    try {
+      await onBindMagpieAccount(magpiePayload);
+    } finally {
+      setMagpieBusy(null);
+    }
+  };
+
+  const openMagpieSigninModal = () => {
+    const freeNode = state.nodes.find((n) => !nodeUsageMap.has(n.id)) ?? state.nodes[0];
+    setSigninNodeId(freeNode?.id ?? "");
+    setSigninBrowserMode("isolated_chrome");
+    setSigninTimezone(freeNode?.lastProbe?.timezone ?? "");
+    setMagpieSigninOpen(true);
+  };
+
+  const handleSubmitMagpieSignin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!signinNodeId) return;
+    setSigninSubmitting(true);
+    try {
+      await onStartMagpieSafeSignin(
+        signinNodeId,
+        signinBrowserMode,
+        signinTimezone.trim() || null
+      );
+      setMagpieSigninOpen(false);
+    } finally {
+      setSigninSubmitting(false);
+    }
+  };
+
+  const handleConfirmTerminateAndSwap = async () => {
+    if (!pendingSwapGuard) return;
+    setSwapBusy(true);
+    try {
+      if (pendingSwapGuard.kind === "magpie" && pendingSwapGuard.magpiePayload) {
+        await onBindMagpieAccount({
+          ...pendingSwapGuard.magpiePayload,
+          terminateRunningOnNodeChange: true,
+        });
+      } else if (pendingSwapGuard.payload) {
+        await onUpdateAccount({
+          ...pendingSwapGuard.payload,
+          terminateRunningOnNodeChange: true,
+        });
+      }
+      setPendingSwapGuard(null);
+    } finally {
+      setSwapBusy(false);
+    }
+  };
+
+  const magpieAccount = state.accounts.find((a) => a.kind === "magpie");
+  const officialAccounts = state.accounts.filter((a) => a.kind === "official");
+  const hasAnyBoundNode =
+    officialAccounts.some((a) => a.nodeId) ||
+    (state.magpieBindings?.some((b) => b.nodeId) ?? false) ||
+    (magpieBridge?.accounts.some((a) => a.nodeId) ?? false);
+  const reportNode = reportNodeId ? nodeMap.get(reportNodeId) ?? null : null;
+
+  const showMagpieSection = Boolean(
+    magpieBridge?.magpieInstalled ||
+      (magpieAccount && (magpieDetected || state.defaultAccountId === magpieAccount.id))
+  );
+
+  const magpieHealthy = Boolean(
+    magpieBridge &&
+      magpieBridge.shimActive &&
+      magpieBridge.claudeProviderEnabled &&
+      magpieBridge.driftCount === 0
+  );
+
+  const listeningCount = engine?.activePorts.filter((p) => p.listening).length ?? 0;
+
+  const handleModalReprobe = async (nid: string) => {
+    setProbingNodeId(nid);
+    try {
+      await onProbeNode(nid);
+    } finally {
+      setProbingNodeId(null);
+    }
+  };
+
+  const handleModalOpenBrowser = async (nid: string, urls?: string[]) => {
+    setOpeningNetCoffeeId(nid);
+    try {
+      await onOpenCheckers(nid, urls);
+    } finally {
+      setOpeningNetCoffeeId(null);
+    }
+  };
+
+  const defaultCandidates = state.accounts.filter(
+    (acc) => acc.kind !== "magpie" || magpieDetected || state.defaultAccountId === acc.id
+  );
+
+  return (
+    <div className="space-y-6">
+      {/* Captured AdsPower OAuth URL Banner */}
+      {pendingLogin && (
+        <div className="rounded-2xl px-4 py-3 bg-indigo-50/90 border border-indigo-200/80 flex items-center justify-between gap-4">
+          <div className="min-w-0">
+            <div className="text-[13px] font-medium text-indigo-950">
+              已捕获「{pendingLogin.accountName}」授权链接
+            </div>
+            <div className="text-[11.5px] text-indigo-800/75 truncate selectable mt-0.5 font-mono">
+              {pendingLogin.url}
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              onClick={() => onCopyText(pendingLogin.url, "OAuth 登录链接")}
+              className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[12px] font-medium"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              复制链接
+            </button>
+            <button
+              onClick={onDismissPendingLogin}
+              className="btn-press p-1.5 rounded-lg hover:bg-indigo-200/50 text-indigo-700"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Calm Engine Control Bar */}
+      <div className="mac-card rounded-2xl px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <span
+            className={`w-2 h-2 rounded-full shrink-0 ${
+              engine?.running
+                ? "bg-emerald-500 shadow-[0_0_0_3px_rgba(16,185,129,0.16)]"
+                : "bg-slate-300"
+            }`}
+          />
+          <div className="flex items-baseline gap-2.5 flex-wrap">
+            <span className="text-[14px] font-semibold text-[#1d1d1f]">
+              {engine?.running ? "代理引擎运行中" : "代理引擎未启动"}
+            </span>
+            <span className="text-[12px] text-[#86868b] tabular-nums">
+              {engine?.running
+                ? `${listeningCount} 个端口监听${engine.failClosedVerified ? " · 严格断网" : ""}${
+                    engine.autostartInstalled &&
+                    engine.autostartLoaded &&
+                    !engine.autostartDisabledBySystem
+                      ? " · 开机常驻"
+                      : " · 退出界面不断网"
+                  }`
+                : hasAnyBoundNode
+                ? "点击启动即可生效"
+                : "请先绑定节点"}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 flex-wrap">
+          {engine?.autostartDisabledBySystem ? (
+            <button
+              onClick={async () => {
+                setAutostartBusy(true);
+                try {
+                  await onOpenLoginItems();
+                } finally {
+                  setAutostartBusy(false);
+                }
+              }}
+              disabled={autostartBusy}
+              className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[12.5px] font-medium disabled:opacity-50"
+              title="macOS 后台自启权限被关闭，点击打开「登录项与扩展」重新允许"
+            >
+              {autostartBusy ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Power className="w-3.5 h-3.5" />
+              )}
+              允许后台自启
+            </button>
+          ) : engine?.autostartInstalled && engine?.autostartLoaded ? (
+            <button
+              onClick={async () => {
+                setAutostartBusy(true);
+                try {
+                  await onToggleAutostart(false);
+                } finally {
+                  setAutostartBusy(false);
+                }
+              }}
+              disabled={autostartBusy}
+              className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100/80 text-emerald-700 text-[12.5px] font-medium disabled:opacity-50"
+              title="已由 macOS LaunchAgent 托管：开机自动启动 sing-box，关闭或退出本软件不中断 Claude；点击可取消开机自启"
+            >
+              {autostartBusy ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Power className="w-3.5 h-3.5" />
+              )}
+              开机自启已开
+            </button>
+          ) : (
+            <button
+              onClick={async () => {
+                setAutostartBusy(true);
+                try {
+                  await onToggleAutostart(true);
+                } finally {
+                  setAutostartBusy(false);
+                }
+              }}
+              disabled={autostartBusy || !hasAnyBoundNode}
+              className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-black/[0.04] hover:bg-black/[0.08] text-[12.5px] font-medium text-[#424245] disabled:opacity-40"
+              title="注册 macOS 开机自启（LaunchAgent）：开机自动拉起 sing-box，无需打开本软件"
+            >
+              {autostartBusy ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Power className="w-3.5 h-3.5 text-[#6e6e73]" />
+              )}
+              开启开机自启
+            </button>
+          )}
+          {engine?.running ? (
+            <>
+              <button
+                onClick={() => handleEngineToggle("start")}
+                disabled={engineBusy}
+                className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-black/[0.04] hover:bg-black/[0.08] text-[12.5px] font-medium text-[#1d1d1f]"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${engineBusy ? "animate-spin" : ""}`} />
+                重载
+              </button>
+              <button
+                onClick={() => handleEngineToggle("stop")}
+                disabled={engineBusy}
+                className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg hover:bg-rose-50 text-[#6e6e73] hover:text-rose-600 text-[12.5px] font-medium"
+              >
+                <Square className="w-3.5 h-3.5" />
+                停止
+              </button>
+            </>
+          ) : (
+            <button
+              onClick={() => handleEngineToggle("start")}
+              disabled={engineBusy || !hasAnyBoundNode}
+              className="btn-press inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[12.5px] font-medium disabled:opacity-40"
+            >
+              {engineBusy ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Play className="w-3.5 h-3.5" />
+              )}
+              启动引擎
+            </button>
+          )}
+
+          {officialAccounts.length > 0 && (
+            <button
+              onClick={handleRunAudit}
+              disabled={auditing}
+              className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-black/[0.04] hover:bg-black/[0.08] text-[12.5px] font-medium text-[#424245] disabled:opacity-45"
+              title="并发实测各独立账号的出口 IP 与遥测拦截"
+            >
+              {auditing ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <ShieldCheck className="w-3.5 h-3.5 text-[#0071e3]" />
+              )}
+              隔离核验
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Multi-Account Audit Result (only shown when triggered) */}
+      {auditReport && (
+        <div className="mac-card rounded-2xl p-4 space-y-3">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="text-[13.5px] font-semibold text-[#1d1d1f]">
+                多账号并发隔离实测
+              </div>
+              <p className="text-[12px] text-[#6e6e73] mt-0.5">{auditReport.summary}</p>
+            </div>
+            <button
+              onClick={() => setAuditReport(null)}
+              className="p-1 rounded-lg hover:bg-black/[0.05] text-[#86868b]"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          {auditReport.items.length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-[12px] text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-black/[0.06] text-[#86868b]">
+                    <th className="py-1.5 pr-3 font-medium">账号</th>
+                    <th className="py-1.5 pr-3 font-medium">端口</th>
+                    <th className="py-1.5 pr-3 font-medium">实测出口 IP</th>
+                    <th className="py-1.5 pr-3 font-medium">风控评估</th>
+                    <th className="py-1.5 font-medium">状态</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-black/[0.05] tabular-nums">
+                  {auditReport.items.map((item) => (
+                    <tr key={item.accountId}>
+                      <td className="py-2 pr-3 font-medium text-[#1d1d1f]">
+                        {item.accountName}
+                      </td>
+                      <td className="py-2 pr-3 font-mono text-[#6e6e73]">:{item.localPort}</td>
+                      <td className="py-2 pr-3 font-mono">
+                        {item.exitIp ? (
+                          <span className="text-emerald-700">{item.exitIp}</span>
+                        ) : (
+                          <span className="text-rose-600">{item.error ?? "不可达"}</span>
+                        )}
+                      </td>
+                      <td className="py-2 pr-3">
+                        {item.ipReport || item.netCoffee ? (
+                          <NetCoffeeInlineBadges
+                            report={item.ipReport}
+                            nc={item.netCoffee}
+                            compact
+                          />
+                        ) : (
+                          <span className="text-[#86868b]">—</span>
+                        )}
+                      </td>
+                      <td className="py-2">
+                        {item.apiOk && item.telemetryBlocked ? (
+                          <span className="text-emerald-700 font-medium">正常</span>
+                        ) : (
+                          <span className="text-rose-600">异常</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ==================== SECTION 1: Magpie Unified `/model` ==================== */}
+      {showMagpieSection && (
+        <section className="space-y-2.5">
+          {/* Clean Section Header */}
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+            <div className="flex items-center gap-2.5">
+              <h2 className="text-[13px] font-semibold text-[#1d1d1f]">
+                Magpie 统一 /model
+              </h2>
+              {magpieBridge?.magpieInstalled && (
+                <span
+                  className={`inline-flex items-center gap-1.5 text-[12px] ${
+                    magpieHealthy ? "text-emerald-700" : "text-amber-700"
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      magpieHealthy ? "bg-emerald-500" : "bg-amber-500"
+                    }`}
+                  />
+                  {magpieHealthy
+                    ? "垫片已接管"
+                    : !magpieBridge.shimActive
+                    ? "需先在环境引导挂载垫片"
+                    : `${magpieBridge.driftCount} 项待修复`}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {magpieBridge?.magpieInstalled && !magpieHealthy && (
+                <button
+                  onClick={async () => {
+                    setMagpieBusy("harden");
+                    try {
+                      await onHardenMagpieBridge();
+                    } finally {
+                      setMagpieBusy(null);
+                    }
+                  }}
+                  disabled={magpieBusy !== null}
+                  className="btn-press inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[12px] font-medium disabled:opacity-50"
+                >
+                  {magpieBusy === "harden" ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Shield className="w-3.5 h-3.5" />
+                  )}
+                  一键修复
+                </button>
+              )}
+              {magpieBridge?.magpieInstalled && (
+                <button
+                  onClick={openMagpieSigninModal}
+                  disabled={state.nodes.length === 0 || magpieBusy !== null}
+                  className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0071e3] hover:bg-[#0077ed] text-white text-[12px] font-medium disabled:opacity-40"
+                >
+                  <UserPlus className="w-3.5 h-3.5" />
+                  新增账号
+                </button>
+              )}
+              {magpieAccount && (
+                <button
+                  onClick={() => onLaunchTerminal(magpieAccount.id, false)}
+                  className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-black/[0.04] hover:bg-black/[0.08] text-[12px] font-medium text-[#424245]"
+                >
+                  <Terminal className="w-3.5 h-3.5" />
+                  终端
+                </button>
+              )}
+              {magpieBridge?.magpieInstalled && (
+                <button
+                  onClick={() => setMagpieAdvancedOpen((v) => !v)}
+                  className={`btn-press p-1.5 rounded-lg ${
+                    magpieAdvancedOpen
+                      ? "bg-black/[0.08] text-[#1d1d1f]"
+                      : "hover:bg-black/[0.05] text-[#86868b]"
+                  }`}
+                  title="防漂移守护与高级设置"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Active Sign-in Slot Banner */}
+          {magpieBridge?.activeSigninSlot && (
+            <div className="rounded-xl px-4 py-3 bg-indigo-50/90 border border-indigo-200/80 flex items-center justify-between gap-3">
+              <div className="text-[12.5px] text-indigo-950 flex items-center gap-2 flex-wrap">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600 shrink-0" />
+                <span>
+                  安全登录通道开放中（节点 <strong>{magpieBridge.activeSigninSlot.nodeName}</strong> · 端口 :{magpieBridge.activeSigninSlot.localPort} · 剩 {Math.max(1, Math.ceil(magpieBridge.activeSigninSlot.remainingSecs / 60))} 分钟）
+                </span>
+              </div>
+              <button
+                onClick={async () => {
+                  setMagpieBusy("cancel-signin");
+                  try {
+                    await onCancelMagpieSignin();
+                  } finally {
+                    setMagpieBusy(null);
+                  }
+                }}
+                className="btn-press px-2.5 py-1 rounded-lg bg-indigo-100 hover:bg-indigo-200 text-indigo-900 text-[12px] font-medium shrink-0"
+              >
+                关闭
+              </button>
+            </div>
+          )}
+
+          {/* Compact Drift Callout (only if drift exists) */}
+          {magpieBridge && magpieBridge.driftItems.length > 0 && (
+            <div className="rounded-xl px-4 py-3 bg-amber-50/80 border border-amber-200/70 space-y-1 text-[12px] text-amber-900">
+              {magpieBridge.driftItems.map((item, idx) => (
+                <div key={idx} className="flex items-start gap-2">
+                  <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0 text-amber-600" />
+                  <span>{item}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Collapsible Advanced Magpie Controls */}
+          {magpieAdvancedOpen && magpieBridge?.magpieInstalled && (
+            <div className="mac-card rounded-2xl px-4 py-3.5 space-y-3 bg-[#fbfbfd]">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 text-[12.5px]">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setMagpieBusy("guard");
+                      try {
+                        await onSetMagpieAutoGuard(!magpieBridge.autoGuardEnabled);
+                      } finally {
+                        setMagpieBusy(null);
+                      }
+                    }}
+                    disabled={magpieBusy !== null}
+                    className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full transition-colors ${
+                      magpieBridge.autoGuardEnabled ? "bg-emerald-500" : "bg-slate-300"
+                    }`}
+                  >
+                    <span
+                      className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform mt-0.5 ${
+                        magpieBridge.autoGuardEnabled ? "translate-x-4.5" : "translate-x-0.5"
+                      }`}
+                    />
+                  </button>
+                  <div>
+                    <span className="font-medium text-[#1d1d1f]">防漂移自动覆盖守护</span>
+                    <span className="text-[#86868b] ml-1.5 text-[12px]">
+                      Magpie 改回代理或设置时自动恢复
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => onCopyText("claude-magpie", "命令")}
+                    className="btn-press inline-flex items-center gap-1 font-mono text-[11.5px] px-2.5 py-1 rounded-lg bg-black/[0.04] hover:bg-black/[0.08] text-[#424245]"
+                  >
+                    claude-magpie <Copy className="w-3 h-3 opacity-60" />
+                  </button>
+                  <button
+                    onClick={async () => {
+                      setMagpieBusy("sync");
+                      try {
+                        await onSyncMagpieProxies();
+                      } finally {
+                        setMagpieBusy(null);
+                      }
+                    }}
+                    disabled={magpieBusy !== null}
+                    className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-black/[0.04] hover:bg-black/[0.08] text-[12px] font-medium text-[#424245]"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${magpieBusy === "sync" ? "animate-spin" : ""}`} />
+                    同步端口
+                  </button>
+                  <button
+                    onClick={async () => {
+                      setMagpieBusy("harden");
+                      try {
+                        await onHardenMagpieBridge();
+                      } finally {
+                        setMagpieBusy(null);
+                      }
+                    }}
+                    disabled={magpieBusy !== null}
+                    className="btn-press px-2.5 py-1 rounded-lg bg-black/[0.04] hover:bg-black/[0.08] text-[12px] font-medium text-[#424245]"
+                  >
+                    重新加固
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11.5px] text-[#6e6e73] pt-1 border-t border-black/[0.05]">
+                <span>垫片接管：{magpieBridge.shimActive ? "✓" : "未挂载"}</span>
+                <span>/model 含 Claude：{magpieBridge.claudeProviderEnabled ? "✓" : "已关闭"}</span>
+                <span>禁下载私有 claude：{magpieBridge.claudeCodeNoDownload && !magpieBridge.magpieCachedClaudeExists ? "✓" : "未锁定"}</span>
+                <span>禁拉起日常浏览器：{magpieBridge.signInLinkOnly ? "✓" : "未锁定"}</span>
+                <span>账号模式：{magpieBridge.claudeIsolated ? "独立目录 apart" : "老号免重登"}</span>
+              </div>
+            </div>
+          )}
+
+          {/* Inset Grouped Magpie Accounts List */}
+          <div className="mac-card rounded-2xl overflow-hidden divide-y divide-black/[0.06]">
+            {state.nodes.length === 0 && (
+              <div className="px-4 py-3 bg-[#f8fbff] flex items-center justify-between gap-3 text-[12.5px] text-[#1d1d1f]">
+                <span className="text-[#515154]">
+                  {legacyAvailable
+                    ? "检测到 ~/claude-proxy 已有旧节点，可一键导入后直接绑定（免重登）"
+                    : "请先去节点池导入独立 IP 节点"}
+                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  {legacyAvailable && (
+                    <button
+                      onClick={async () => {
+                        setMagpieBusy("import-legacy");
+                        try {
+                          await onImportLegacy();
+                        } finally {
+                          setMagpieBusy(null);
+                        }
+                      }}
+                      disabled={magpieBusy !== null}
+                      className="btn-press px-3 py-1 rounded-lg bg-[#0071e3] text-white text-[12px] font-medium"
+                    >
+                      {magpieBusy === "import-legacy" ? "导入中..." : "导入已有节点"}
+                    </button>
+                  )}
+                  <button
+                    onClick={onGoToNodes}
+                    className="btn-press px-2.5 py-1 rounded-lg bg-black/[0.05] text-[#1d1d1f] text-[12px] font-medium"
+                  >
+                    节点池
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {!magpieBridge?.accounts.length ? (
+              <div className="px-4 py-6 text-center text-[13px] text-[#86868b]">
+                未发现已登录的 Claude 账号，点击右上角「新增账号」即可经独立 IP 安全登录。
+              </div>
+            ) : (
+              magpieBridge.accounts.map((mb) => {
+                const node = mb.nodeId ? nodeMap.get(mb.nodeId) : undefined;
+                const hasConflict = mb.ipConflictWith.length > 0;
+                const selfLabel = `Magpie ${mb.emailMasked}`;
+                return (
+                  <div key={mb.dirHash} className="px-4 py-3.5 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              mb.lapsed
+                                ? "bg-slate-300"
+                                : mb.nodeId && mb.portListening
+                                ? "bg-emerald-500"
+                                : mb.nodeId
+                                ? "bg-amber-400"
+                                : "bg-rose-500"
+                            }`}
+                          />
+                          <span className="text-[14px] font-semibold text-[#1d1d1f] truncate">
+                            {mb.emailMasked}
+                          </span>
+                          {mb.plan && (
+                            <span className="text-[11px] font-medium text-[#86868b] uppercase">
+                              {mb.plan}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[12px] text-[#86868b] pl-4 mt-0.5 flex items-center gap-1.5 flex-wrap tabular-nums">
+                          {mb.lapsed ? (
+                            <span className="text-amber-700">需重新登录</span>
+                          ) : mb.nodeId && mb.localPort ? (
+                            <>
+                              <span className="font-mono text-[#515154]">:{mb.localPort}</span>
+                              {mb.exitIp && (
+                                <>
+                                  <span>·</span>
+                                  <span className="font-mono text-emerald-700">{mb.exitIp}</span>
+                                </>
+                              )}
+                              {mb.held && (
+                                <>
+                                  <span>·</span>
+                                  <span>免重登</span>
+                                </>
+                              )}
+                              {!mb.magpieProxySynced && (
+                                <>
+                                  <span>·</span>
+                                  <span className="text-amber-700">待同步到 Magpie</span>
+                                </>
+                              )}
+                            </>
+                          ) : (
+                            <span className="text-rose-600">未绑定 IP（垫片已拦截）</span>
+                          )}
+                          {mb.activeClaudePids.length > 0 && (
+                            <>
+                              <span>·</span>
+                              <span className="text-sky-700">
+                                运行中 {mb.activeClaudePids.length} 进程
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      {!mb.lapsed && (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <select
+                            value={mb.nodeId ?? ""}
+                            disabled={magpieBusy === `bind-${mb.dirHash}`}
+                            onChange={(e) => handleMagpieNodeSwap(mb, e.target.value)}
+                            className="w-52 rounded-lg bg-[#f5f5f7] hover:bg-black/[0.06] border border-black/[0.08] px-2.5 py-1.5 text-[12.5px] text-[#1d1d1f] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0071e3]/25"
+                          >
+                            <option value="">未绑定 IP（拒启）</option>
+                            {state.nodes.map((n) => {
+                              const usedBy = (nodeUsageMap.get(n.id) ?? []).filter(
+                                (u) => u !== selfLabel
+                              );
+                              const ipLabel = n.lastProbe?.exitIp ? ` · ${n.lastProbe.exitIp}` : "";
+                              const warn = usedBy.length > 0 ? " ⚠️共用" : "";
+                              return (
+                                <option key={n.id} value={n.id}>
+                                  {n.name}
+                                  {ipLabel}
+                                  {warn}
+                                </option>
+                              );
+                            })}
+                          </select>
+                          {node && (
+                            <button
+                              type="button"
+                              onClick={() => setReportNodeId(node.id)}
+                              className="btn-press p-1.5 rounded-lg hover:bg-black/[0.05] text-[#6e6e73] hover:text-[#0071e3]"
+                              title="查看该节点 IP 风险报告"
+                            >
+                              <FileSearch className="w-4 h-4" />
+                            </button>
+                          )}
+                          {mb.activeClaudePids.length > 0 && mb.bindingId && (
+                            <button
+                              onClick={() => onTerminateMagpieBindingSessions(mb.bindingId!)}
+                              className="btn-press px-2 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 text-[11.5px] font-medium"
+                              title="关闭该账号运行中的后台 Claude 进程"
+                            >
+                              关会话
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {mb.lapsedReason && (
+                      <div className="pl-4 text-[12px] text-amber-800">{mb.lapsedReason}</div>
+                    )}
+                    {hasConflict && (
+                      <div className="pl-4 text-[12px] text-rose-600 flex items-center gap-1.5">
+                        <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                        <span>与 {mb.ipConflictWith.join("、")} 共用同一 IP，建议更换独立节点</span>
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* ==================== SECTION 2: Standalone Official Accounts ==================== */}
+      <section className="space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+          <div className="flex items-center gap-3">
+            <h2 className="text-[13px] font-semibold text-[#1d1d1f]">
+              独立命令行账号
+            </h2>
+            {defaultCandidates.length > 1 && (
+              <label className="inline-flex items-center gap-1.5 text-[12px] text-[#86868b]">
+                <span>默认 claude：</span>
+                <select
+                  value={state.defaultAccountId}
+                  onChange={(e) => void onSetDefault(e.target.value)}
+                  className="rounded-md bg-black/[0.04] hover:bg-black/[0.07] px-2 py-0.5 text-[12px] font-medium text-[#1d1d1f] focus:outline-none"
+                >
+                  {defaultCandidates.map((acc) => (
+                    <option key={acc.id} value={acc.id}>
+                      {acc.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+          </div>
+
+          <button
+            onClick={openCreateModal}
+            className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-black/[0.05] hover:bg-black/[0.09] text-[12px] font-medium text-[#1d1d1f]"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            新建独立账号
+          </button>
+        </div>
+
+        {officialAccounts.length === 0 ? (
+          <div className="mac-card rounded-2xl px-4 py-6 text-center text-[12.5px] text-[#86868b]">
+            {showMagpieSection
+              ? "如需不经 Magpie、直接用独立命令行别名（如 claude-acc1）隔离登录，可点右上角新建。"
+              : "还没有独立官方账号，点击右上角「新建独立账号」并绑定 IP 节点即可使用。"}
+          </div>
+        ) : (
+          <div className="mac-card rounded-2xl overflow-hidden divide-y divide-black/[0.06]">
+            {officialAccounts.map((acc) => {
+              const rt = runtimeMap.get(acc.id);
+              const node = acc.nodeId ? nodeMap.get(acc.nodeId) : undefined;
+              const hasConflict = (rt?.ipConflictWith.length ?? 0) > 0;
+              const activeCount =
+                (rt?.activeClaudePids.length ?? 0) + (rt?.activeChromePids.length ?? 0);
+
+              return (
+                <div key={acc.id} className="px-4 py-3.5 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            rt?.portListening
+                              ? "bg-emerald-500"
+                              : acc.nodeId
+                              ? "bg-slate-300"
+                              : "bg-rose-400"
+                          }`}
+                        />
+                        <span className="text-[14px] font-semibold text-[#1d1d1f] truncate">
+                          {acc.name}
+                        </span>
+                        <button
+                          onClick={() => onCopyText(`claude-${acc.alias}`, "CLI 命令")}
+                          className="btn-press inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-black/[0.04] hover:bg-black/[0.08] font-mono text-[11px] text-[#515154]"
+                          title="点击复制命令"
+                        >
+                          claude-{acc.alias}
+                          <Copy className="w-2.5 h-2.5 opacity-60" />
+                        </button>
+                      </div>
+                      <div className="text-[12px] text-[#86868b] pl-4 mt-0.5 flex items-center gap-1.5 flex-wrap tabular-nums">
+                        <span className={rt?.loggedIn ? "text-emerald-700" : ""}>
+                          {rt?.loggedIn
+                            ? rt.emailMasked
+                              ? `已登录 ${rt.emailMasked}`
+                              : "已登录"
+                            : "未登录"}
+                        </span>
+                        <span>·</span>
+                        <span className="font-mono">:{acc.localPort}</span>
+                        {node?.lastProbe?.exitIp && (
+                          <>
+                            <span>·</span>
+                            <span className="font-mono text-[#515154]">
+                              {node.lastProbe.exitIp}
+                            </span>
+                          </>
+                        )}
+                        {activeCount > 0 && (
+                          <>
+                            <span>·</span>
+                            <span className="text-sky-700">运行中 {activeCount}</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                      <select
+                        value={acc.nodeId ?? ""}
+                        onChange={(e) => handleQuickNodeSwap(acc, e.target.value)}
+                        className="w-48 rounded-lg bg-[#f5f5f7] hover:bg-black/[0.06] border border-black/[0.08] px-2.5 py-1.5 text-[12.5px] text-[#1d1d1f] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0071e3]/25"
+                      >
+                        <option value="">未绑定 IP</option>
+                        {state.nodes.map((n) => {
+                          const usedBy = (nodeUsageMap.get(n.id) ?? []).filter(
+                            (u) => u !== acc.name
+                          );
+                          const ipLabel = n.lastProbe?.exitIp ? ` · ${n.lastProbe.exitIp}` : "";
+                          return (
+                            <option key={n.id} value={n.id}>
+                              {n.name}
+                              {ipLabel}
+                              {usedBy.length > 0 ? " ⚠️共用" : ""}
+                            </option>
+                          );
+                        })}
+                      </select>
+
+                      <button
+                        onClick={() => onLaunchTerminal(acc.id, true)}
+                        disabled={!acc.nodeId}
+                        className="btn-press p-1.5 rounded-lg hover:bg-[#0071e3]/10 text-[#0071e3] disabled:opacity-35"
+                        title="/login 登录"
+                      >
+                        <KeyRound className="w-4 h-4" />
+                      </button>
+                      <button
+                        onClick={() => onLaunchTerminal(acc.id, false)}
+                        disabled={!acc.nodeId}
+                        className="btn-press p-1.5 rounded-lg hover:bg-black/[0.05] text-[#515154] disabled:opacity-35"
+                        title="打开终端"
+                      >
+                        <Terminal className="w-4 h-4" />
+                      </button>
+                      <button
+                        onClick={() => onLaunchBrowser(acc.id)}
+                        disabled={!acc.nodeId}
+                        className="btn-press p-1.5 rounded-lg hover:bg-black/[0.05] text-[#515154] disabled:opacity-35"
+                        title="隔离网页版"
+                      >
+                        <Globe className="w-4 h-4" />
+                      </button>
+                      {node && (
+                        <button
+                          onClick={() => setReportNodeId(node.id)}
+                          className="btn-press p-1.5 rounded-lg hover:bg-black/[0.05] text-[#6e6e73] hover:text-[#0071e3]"
+                          title="查看 IP 风险报告"
+                        >
+                          <FileSearch className="w-4 h-4" />
+                        </button>
+                      )}
+                      {activeCount > 0 && (
+                        <button
+                          onClick={() => onTerminateSessions(acc.id)}
+                          className="btn-press px-2 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 text-[11.5px] font-medium"
+                          title="关闭旧会话与隔离 Chrome"
+                        >
+                          关会话
+                        </button>
+                      )}
+                      <button
+                        onClick={() => openEditModal(acc)}
+                        className="btn-press p-1.5 rounded-lg hover:bg-black/[0.05] text-[#86868b] hover:text-[#1d1d1f]"
+                        title="账号设置"
+                      >
+                        <Settings2 className="w-4 h-4" />
+                      </button>
+                      <button
+                        onClick={() => onDeleteAccount(acc.id)}
+                        className="btn-press p-1.5 rounded-lg hover:bg-rose-50 text-[#86868b] hover:text-rose-600"
+                        title="删除账号"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {hasConflict && (
+                    <div className="pl-4 text-[12px] text-rose-600 flex items-center gap-1.5">
+                      <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                      <span>与 {rt?.ipConflictWith.join("、")} 共用同一 IP，建议切换节点</span>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Embedded Multi-Source Risk Report Modal */}
+      {reportNode && (
+        <NetCoffeeReportModal
+          node={reportNode}
+          checkerSites={state.checkerSites ?? []}
+          probing={probingNodeId === reportNode.id}
+          openingBrowser={openingNetCoffeeId === reportNode.id}
+          onClose={() => setReportNodeId(null)}
+          onReprobe={handleModalReprobe}
+          onOpenCheckers={handleModalOpenBrowser}
+          onAddCheckerSite={onAddCheckerSite}
+          onToggleCheckerSite={onToggleCheckerSite}
+          onDeleteCheckerSite={onDeleteCheckerSite}
+        />
+      )}
+
+      {/* Safe IP-Swap Guardrail Modal */}
+      {pendingSwapGuard && (
+        <div className="fixed inset-0 z-50 bg-black/25 backdrop-blur-[2px] flex items-center justify-center p-4">
+          <div className="mac-card modal-enter w-full max-w-md rounded-2xl p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-xl bg-amber-50 text-amber-600 shrink-0">
+                <ShieldAlert className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-[15px] font-semibold text-[#1d1d1f]">
+                  切换 IP 前需先关闭旧会话
+                </h3>
+                <p className="text-[12.5px] text-[#515154] mt-1 leading-relaxed">
+                  「{pendingSwapGuard.accountName}」当前仍有 {pendingSwapGuard.claudeCount} 个运行中的 Claude 会话
+                  {pendingSwapGuard.chromeCount > 0
+                    ? `与 ${pendingSwapGuard.chromeCount} 个隔离 Chrome`
+                    : ""}
+                  。中途切 IP 易触发风控，确认关闭旧会话并切换至「{pendingSwapGuard.targetNodeName}」？
+                </p>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingSwapGuard(null)}
+                disabled={swapBusy}
+                className="btn-press px-3.5 py-2 rounded-xl bg-black/[0.05] hover:bg-black/[0.08] text-[12.5px] font-medium text-[#1d1d1f]"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmTerminateAndSwap}
+                disabled={swapBusy}
+                className="btn-press inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-[12.5px] font-medium disabled:opacity-50"
+              >
+                {swapBusy ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    正在切换...
+                  </>
+                ) : (
+                  "关闭旧会话并切换"
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Safe Magpie Sign-In Modal */}
+      {magpieSigninOpen && (
+        <div className="fixed inset-0 z-50 bg-black/25 backdrop-blur-[2px] flex items-center justify-center p-4">
+          <div className="mac-card modal-enter w-full max-w-md rounded-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-[15.5px] font-semibold text-[#1d1d1f]">
+                新增 Magpie 官方 Claude 账号
+              </h3>
+              <button
+                onClick={() => setMagpieSigninOpen(false)}
+                className="p-1 rounded-lg hover:bg-black/[0.05] text-[#86868b]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-[12.5px] text-[#6e6e73]">
+              先选独享 IP 节点再登录；OAuth 授权将在隔离浏览器中经该 IP 完成，不会影响现有已登录老号。
+            </p>
+
+            <form onSubmit={handleSubmitMagpieSignin} className="space-y-3.5">
+              <div>
+                <label className="block text-[12px] font-medium text-[#515154] mb-1">
+                  绑定独享 IP 节点
+                </label>
+                <select
+                  value={signinNodeId}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setSigninNodeId(next);
+                    const picked = nodeMap.get(next);
+                    if (picked?.lastProbe?.timezone) {
+                      setSigninTimezone(picked.lastProbe.timezone);
+                    }
+                  }}
+                  required
+                  className="w-full rounded-xl border border-black/[0.12] px-3 py-2 text-[13px] bg-white focus:outline-none focus:ring-2 focus:ring-[#0071e3]/25"
+                >
+                  <option value="">-- 选择独立 IP 节点 --</option>
+                  {state.nodes.map((n) => {
+                    const usedBy = nodeUsageMap.get(n.id) ?? [];
+                    const ipLabel = n.lastProbe?.exitIp ? ` · ${n.lastProbe.exitIp}` : "";
+                    return (
+                      <option key={n.id} value={n.id}>
+                        {n.name}
+                        {ipLabel}
+                        {usedBy.length > 0 ? ` ⚠️已被 ${usedBy.join(",")} 使用` : ""}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[12px] font-medium text-[#515154] mb-1">
+                    登录浏览器
+                  </label>
+                  <select
+                    value={signinBrowserMode}
+                    onChange={(e) => setSigninBrowserMode(e.target.value as BrowserMode)}
+                    className="w-full rounded-xl border border-black/[0.12] px-3 py-2 text-[13px] bg-white"
+                  >
+                    <option value="isolated_chrome">隔离 Chrome</option>
+                    <option value="copy_url">复制给指纹浏览器</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[12px] font-medium text-[#515154] mb-1">
+                    时区（可选）
+                  </label>
+                  <input
+                    value={signinTimezone}
+                    onChange={(e) => setSigninTimezone(e.target.value)}
+                    placeholder="自动跟随 IP"
+                    className="w-full rounded-xl border border-black/[0.12] px-3 py-2 text-[13px]"
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setMagpieSigninOpen(false)}
+                  className="btn-press px-4 py-2 rounded-xl bg-black/[0.05] hover:bg-black/[0.08] text-[13px] font-medium text-[#1d1d1f]"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={signinSubmitting || !signinNodeId}
+                  className="btn-press inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-[13px] font-medium disabled:opacity-50"
+                >
+                  {signinSubmitting ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      准备中...
+                    </>
+                  ) : (
+                    "启动安全登录"
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Create / Edit Standalone Account Modal */}
+      {modalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/25 backdrop-blur-[2px] flex items-center justify-center p-4">
+          <div className="mac-card modal-enter w-full max-w-lg rounded-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-[15.5px] font-semibold text-[#1d1d1f]">
+                {editing ? `编辑 · ${editing.name}` : "新建独立官方账号"}
+              </h3>
+              <button
+                onClick={() => setModalOpen(false)}
+                className="p-1 rounded-lg hover:bg-black/[0.05] text-[#86868b]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveModal} className="space-y-3.5">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[12px] font-medium text-[#515154] mb-1">
+                    显示名称
+                  </label>
+                  <input
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="如：美西主号 A"
+                    required
+                    className="w-full rounded-xl border border-black/[0.12] px-3 py-2 text-[13px] focus:outline-none focus:ring-2 focus:ring-[#0071e3]/25"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[12px] font-medium text-[#515154] mb-1">
+                    命令别名
+                  </label>
+                  <div className="flex items-center rounded-xl border border-black/[0.12] bg-[#fafafa] overflow-hidden">
+                    <span className="pl-3 pr-1 text-[12.5px] font-mono text-[#86868b]">
+                      claude-
+                    </span>
+                    <input
+                      value={alias}
+                      onChange={(e) => setAlias(e.target.value)}
+                      disabled={!!editing}
+                      placeholder="us1"
+                      required
+                      className="w-full bg-white disabled:bg-transparent py-2 pr-3 text-[13px] font-mono focus:outline-none"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[12px] font-medium text-[#515154] mb-1">
+                  绑定独立 IP 节点
+                </label>
+                <select
+                  value={nodeId}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setNodeId(next);
+                    const picked = nodeMap.get(next);
+                    if (picked?.lastProbe?.timezone && !timezone) {
+                      setTimezone(picked.lastProbe.timezone);
+                    }
+                  }}
+                  className="w-full rounded-xl border border-black/[0.12] px-3 py-2 text-[13px] bg-white focus:outline-none focus:ring-2 focus:ring-[#0071e3]/25"
+                >
+                  <option value="">-- 暂不绑定 --</option>
+                  {state.nodes.map((n) => {
+                    const usedBy = (nodeUsageMap.get(n.id) ?? []).filter(
+                      (u) => u !== editing?.name
+                    );
+                    return (
+                      <option key={n.id} value={n.id}>
+                        {n.name} ({n.protocol.toUpperCase()})
+                        {usedBy.length > 0 ? ` ⚠️ 已被 ${usedBy.join(",")} 使用` : ""}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[12px] font-medium text-[#515154] mb-1">
+                    登录浏览器
+                  </label>
+                  <select
+                    value={browserMode}
+                    onChange={(e) => setBrowserMode(e.target.value as BrowserMode)}
+                    className="w-full rounded-xl border border-black/[0.12] px-3 py-2 text-[13px] bg-white"
+                  >
+                    <option value="isolated_chrome">独立隔离 Chrome</option>
+                    <option value="copy_url">复制链接（指纹浏览器）</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[12px] font-medium text-[#515154] mb-1">
+                    时区（可选）
+                  </label>
+                  <input
+                    value={timezone}
+                    onChange={(e) => setTimezone(e.target.value)}
+                    placeholder="自动跟随 IP"
+                    className="w-full rounded-xl border border-black/[0.12] px-3 py-2 text-[13px]"
+                  />
+                </div>
+              </div>
+
+              <div className="rounded-xl p-3 bg-[#f7f7f9] space-y-2">
+                <div className="text-[12px] text-[#6e6e73]">
+                  共享全局配置（默认关闭以防跨账号指纹关联）
+                </div>
+                <div className="flex items-center gap-5 text-[12.5px] text-[#1d1d1f]">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={shareSkills}
+                      onChange={(e) => setShareSkills(e.target.checked)}
+                    />
+                    skills
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={shareClaudeMd}
+                      onChange={(e) => setShareClaudeMd(e.target.checked)}
+                    />
+                    CLAUDE.md
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={shareAgents}
+                      onChange={(e) => setShareAgents(e.target.checked)}
+                    />
+                    agents
+                  </label>
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setModalOpen(false)}
+                  className="btn-press px-4 py-2 rounded-xl bg-black/[0.05] hover:bg-black/[0.08] text-[13px] font-medium text-[#1d1d1f]"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="btn-press px-4 py-2 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-[13px] font-medium disabled:opacity-50"
+                >
+                  {submitting ? "保存中..." : editing ? "保存" : "创建"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
