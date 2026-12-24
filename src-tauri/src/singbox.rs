@@ -2,13 +2,14 @@ use chrono::Utc;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
 use std::net::IpAddr;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use uuid::Uuid;
 
 use crate::ip_checkers::{
@@ -21,10 +22,11 @@ use crate::models::{
 use crate::guard_spec::KNOWN_LOCAL_PROXY_PORTS;
 use crate::parser::{is_anthropic_host, is_private_or_local_host, resolves_to_private};
 use crate::storage::{
-    allocate_ephemeral_port, atomic_write, ensure_hub_dirs, hub_root, is_port_listening,
-    is_reserved_local_port, singbox_bin_path, singbox_config_path, singbox_log_path,
-    singbox_pid_path, singbox_sandbox_profile_path,
+    allocate_ephemeral_port, atomic_write, atomic_write_fast, ensure_hub_dirs, hub_root,
+    is_port_listening, is_reserved_local_port, singbox_bin_path, singbox_config_path,
+    singbox_log_path, singbox_pid_path, singbox_sandbox_profile_path,
 };
+use crate::sys_fast::{self, file_stamp, FileStamp};
 
 pub const SANDBOX_EXEC_BIN: &str = "/usr/bin/sandbox-exec";
 
@@ -226,6 +228,57 @@ impl SingboxManager {
     }
 }
 
+/// Async, zero-subprocess HTTP-204 heartbeat through a live local `sing-box` mixed inbound
+/// (`127.0.0.1:{port}`). Retries once against a second neutral 204 endpoint to eliminate
+/// single-packet jitter while allowing concurrent sweeps across all active nodes.
+pub async fn run_lightweight_heartbeat_via_port_async(port: u16) -> Result<u64, String> {
+    let proxy_url = format!("http://127.0.0.1:{port}");
+    let proxy = reqwest::Proxy::all(&proxy_url).map_err(|e| format!("初始化心跳代理失败: {e}"))?;
+    let client = reqwest::Client::builder()
+        .proxy(proxy)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|e| format!("初始化心跳客户端失败: {e}"))?;
+
+    let run_once = |url: &str| {
+        let c = client.clone();
+        let u = url.to_string();
+        async move {
+            let started = Instant::now();
+            match c.get(&u).send().await {
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    if code == 204 || code == 200 {
+                        Ok(started.elapsed().as_millis() as u64)
+                    } else {
+                        Err(format!("HTTP {code}"))
+                    }
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        }
+    };
+
+    match run_once("https://www.gstatic.com/generate_204").await {
+        Ok(ms) => Ok(ms),
+        Err(first_err) => {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            match run_once("https://cp.cloudflare.com/generate_204").await {
+                Ok(ms) => Ok(ms),
+                Err(second_err) => Err(if second_err == first_err {
+                    first_err
+                } else {
+                    format!("{first_err}；重试：{second_err}")
+                }),
+            }
+        }
+    }
+}
+
 /// Lightweight, zero-body (HTTP 204), non-Anthropic end-to-end heartbeat through a live local
 /// `sing-box` port (`127.0.0.1:{port}`). Retries once against a second neutral 204 endpoint to
 /// eliminate single-packet jitter while catching real drops (dead Clash node, expired residential
@@ -371,31 +424,36 @@ pub fn parse_recent_outbound_errors(
 }
 
 pub fn find_bundled_singbox_resource() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(macos_dir) = exe.parent() {
-            // macOS .app bundle: Contents/MacOS/<exe> -> Contents/Resources/resources/sing-box
-            let bundle_res = macos_dir
-                .join("..")
-                .join("Resources")
+    static CACHED: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(macos_dir) = exe.parent() {
+                    // macOS .app bundle: Contents/MacOS/<exe> -> Contents/Resources/resources/sing-box
+                    let bundle_res = macos_dir
+                        .join("..")
+                        .join("Resources")
+                        .join("resources")
+                        .join("sing-box");
+                    if bundle_res.is_file() {
+                        return Some(bundle_res);
+                    }
+                    let bundle_direct = macos_dir.join("..").join("Resources").join("sing-box");
+                    if bundle_direct.is_file() {
+                        return Some(bundle_direct);
+                    }
+                }
+            }
+            // Dev mode fallback: Cargo manifest dir / resources/sing-box
+            let dev_res = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("resources")
                 .join("sing-box");
-            if bundle_res.is_file() {
-                return Some(bundle_res);
+            if dev_res.is_file() {
+                return Some(dev_res);
             }
-            let bundle_direct = macos_dir.join("..").join("Resources").join("sing-box");
-            if bundle_direct.is_file() {
-                return Some(bundle_direct);
-            }
-        }
-    }
-    // Dev mode fallback: Cargo manifest dir / resources/sing-box
-    let dev_res = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("resources")
-        .join("sing-box");
-    if dev_res.is_file() {
-        return Some(dev_res);
-    }
-    None
+            None
+        })
+        .clone()
 }
 
 /// Locate sing-box binary, auto-provisioning from the bundled `.app` resource into
@@ -430,34 +488,34 @@ pub fn find_singbox_binary() -> Option<PathBuf> {
     None
 }
 
-/// Detect whether `port` is currently bound by an EXTERNAL process (e.g. user's Docker container)
-/// rather than our own managed sing-box.
-pub fn is_port_held_by_external_process(port: u16) -> bool {
-    if !is_port_listening(port) {
-        return false;
-    }
-    let out = Command::new("/usr/sbin/lsof")
-        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fp"])
-        .output();
-    let Ok(o) = out else {
-        // Fallback: if our sing-box is not running at all, any listener is external
-        return find_running_hub_singbox_pid().is_none();
-    };
-    let mut found_any_pid = false;
-    for line in String::from_utf8_lossy(&o.stdout).lines() {
-        if let Some(pid_str) = line.strip_prefix('p') {
-            if let Ok(pid) = pid_str.trim().parse::<u32>() {
-                found_any_pid = true;
-                if !is_managed_singbox_pid(pid) {
-                    return true;
-                }
+fn is_port_held_by_external_with_owners(
+    port: u16,
+    owners: Option<&HashMap<u16, HashSet<u32>>>,
+    managed_cache: &mut HashMap<u32, bool>,
+) -> bool {
+    if let Some(map) = owners {
+        if let Some(pids) = map.get(&port) {
+            if !pids.is_empty() {
+                return pids.iter().any(|pid| {
+                    !*managed_cache
+                        .entry(*pid)
+                        .or_insert_with(|| is_managed_singbox_pid(*pid))
+                });
             }
         }
     }
-    if !found_any_pid {
-        return find_running_hub_singbox_pid().is_none();
+    if !is_port_listening(port) {
+        return false;
     }
-    false
+    find_running_hub_singbox_pid().is_none()
+}
+
+/// Detect whether `port` is currently bound by an EXTERNAL process (e.g. user's Docker container)
+/// rather than our own managed sing-box.
+pub fn is_port_held_by_external_process(port: u16) -> bool {
+    let owners = listening_port_owners(false);
+    let mut managed_cache = HashMap::new();
+    is_port_held_by_external_with_owners(port, owners.as_deref(), &mut managed_cache)
 }
 
 /// Automatically reassign any official account / Magpie binding / sign-in slot / node SOCKS port that
@@ -469,21 +527,29 @@ pub fn auto_resolve_port_conflicts(state: &mut AppState) -> Result<Vec<String>, 
     let detour_ports: HashSet<u16> = state.nodes.iter().map(|n| n.detour_port).collect();
     let is_reserved =
         |p: u16| p == 0 || KNOWN_LOCAL_PROXY_PORTS.contains(&p) || detour_ports.contains(&p);
+    let owners = listening_port_owners(true);
+    let mut managed_cache: HashMap<u32, bool> = HashMap::new();
     // Ports already confirmed for an earlier binding in config order (accounts -> Magpie -> slot -> SOCKS).
     let mut claimed: HashSet<u16> = HashSet::new();
     let pick = |used: &HashSet<u16>, ranges: &mut dyn Iterator<Item = u16>| -> Option<u16> {
         for p in ranges {
-            if !used.contains(&p) && !is_reserved(p) && !is_port_listening(p) {
+            let owned_busy = owners
+                .as_deref()
+                .and_then(|m| m.get(&p))
+                .is_some_and(|s| !s.is_empty());
+            if !used.contains(&p) && !is_reserved(p) && !owned_busy && !is_port_listening(p) {
                 return Some(p);
             }
         }
         None
     };
-    let needs_new = |claimed: &HashSet<u16>, cur: Option<u16>| -> bool {
+    let mut needs_new = |claimed: &HashSet<u16>, cur: Option<u16>| -> bool {
         match cur {
             None => true,
             Some(p) => {
-                claimed.contains(&p) || is_reserved(p) || is_port_held_by_external_process(p)
+                claimed.contains(&p)
+                    || is_reserved(p)
+                    || is_port_held_by_external_with_owners(p, owners.as_deref(), &mut managed_cache)
             }
         }
     };
@@ -634,22 +700,35 @@ pub fn auto_resolve_port_conflicts(state: &mut AppState) -> Result<Vec<String>, 
 }
 
 pub fn get_singbox_version(bin: &Path) -> Option<String> {
+    static VER_CACHE: OnceLock<Mutex<HashMap<PathBuf, (FileStamp, Option<String>)>>> =
+        OnceLock::new();
+    let stamp = file_stamp(bin);
+    let lock = VER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(st) = stamp {
+        if let Ok(g) = lock.lock() {
+            if let Some((cached_st, ver)) = g.get(bin) {
+                if *cached_st == st {
+                    return ver.clone();
+                }
+            }
+        }
+    }
     let out = Command::new(bin).arg("version").output().ok()?;
     if !out.status.success() {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    text.lines().next().map(|l| l.trim().to_string())
+    let ver = text.lines().next().map(|l| l.trim().to_string());
+    if let Some(st) = stamp {
+        if let Ok(mut g) = lock.lock() {
+            g.insert(bin.to_path_buf(), (st, ver.clone()));
+        }
+    }
+    ver
 }
 
-fn current_uid() -> String {
-    Command::new("id")
-        .arg("-u")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "501".to_string())
+fn current_uid() -> &'static str {
+    sys_fast::current_uid_str()
 }
 
 pub fn launch_agent_plist_path() -> PathBuf {
@@ -660,25 +739,15 @@ pub fn launch_agent_plist_path() -> PathBuf {
 }
 
 pub fn is_launch_agent_loaded() -> bool {
-    let domain = format!("gui/{}/{LAUNCH_AGENT_LABEL}", current_uid());
-    Command::new("launchctl")
-        .args(["print", &domain])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    sys_fast::launchctl_service_info(LAUNCH_AGENT_LABEL, false).0
 }
 
 /// Inspect macOS `launchctl print-disabled gui/<uid>` to detect whether the user or macOS BTM
 /// (`System Settings -> General -> Login Items & Extensions`) disabled our LaunchAgent.
 pub fn is_launch_agent_disabled_by_system() -> bool {
-    let domain = format!("gui/{}", current_uid());
-    let Ok(out) = Command::new("launchctl")
-        .args(["print-disabled", &domain])
-        .output()
-    else {
+    let Some(text) = sys_fast::launchctl_print_disabled_output(false) else {
         return false;
     };
-    let text = String::from_utf8_lossy(&out.stdout);
     let needle = format!("\"{LAUNCH_AGENT_LABEL}\"");
     for line in text.lines() {
         if line.contains(&needle) && line.contains("disabled") {
@@ -1499,10 +1568,31 @@ pub fn build_launch_agent_plist_xml(bin: &Path, cfg_path: &Path, sb_path: &Path)
 /// Whether the installed LaunchAgent plist already runs `sing-box` through `sandbox-exec` with
 /// the expected profile and config paths.
 pub fn is_launch_agent_plist_sandboxed(bin: &Path, cfg_path: &Path, sb_path: &Path) -> bool {
-    let Ok(raw) = fs::read_to_string(launch_agent_plist_path()) else {
+    type PlistKey = (PathBuf, sys_fast::FileStamp, PathBuf, PathBuf, PathBuf);
+    static CACHE: OnceLock<Mutex<Option<(PlistKey, bool)>>> = OnceLock::new();
+    let plist_path = launch_agent_plist_path();
+    let Some(stamp) = sys_fast::file_stamp(&plist_path) else {
         return false;
     };
-    raw.contains(&format!("<string>{}</string>", xml_escape_plist(SANDBOX_EXEC_BIN)))
+    let key = (
+        plist_path.clone(),
+        stamp,
+        bin.to_path_buf(),
+        cfg_path.to_path_buf(),
+        sb_path.to_path_buf(),
+    );
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ref cached_key, val)) = *guard {
+            if *cached_key == key {
+                return val;
+            }
+        }
+    }
+    let Ok(raw) = fs::read_to_string(&plist_path) else {
+        return false;
+    };
+    let val = raw.contains(&format!("<string>{}</string>", xml_escape_plist(SANDBOX_EXEC_BIN)))
         && raw.contains(&format!(
             "<string>{}</string>",
             xml_escape_plist(&sb_path.to_string_lossy())
@@ -1514,7 +1604,53 @@ pub fn is_launch_agent_plist_sandboxed(bin: &Path, cfg_path: &Path, sb_path: &Pa
         && raw.contains(&format!(
             "<string>{}</string>",
             xml_escape_plist(&cfg_path.to_string_lossy())
-        ))
+        ));
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((key, val));
+    }
+    val
+}
+
+fn read_cached_disk_config(cfg_path: &Path) -> Option<(std::sync::Arc<Value>, bool)> {
+    static CACHE: OnceLock<Mutex<Option<(PathBuf, sys_fast::FileStamp, std::sync::Arc<Value>, bool)>>> =
+        OnceLock::new();
+    let stamp = sys_fast::file_stamp(cfg_path)?;
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ref p, s, ref val, fc)) = *guard {
+            if p == cfg_path && s == stamp {
+                return Some((std::sync::Arc::clone(val), fc));
+            }
+        }
+    }
+    let raw = fs::read_to_string(cfg_path).ok()?;
+    let parsed = serde_json::from_str::<Value>(&raw).ok()?;
+    let fc = verify_fail_closed(&parsed) || verify_standby_fail_closed(&parsed);
+    let arc = std::sync::Arc::new(parsed);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((cfg_path.to_path_buf(), stamp, std::sync::Arc::clone(&arc), fc));
+    }
+    Some((arc, fc))
+}
+
+fn read_cached_sandbox_text(sb_path: &Path) -> Option<std::sync::Arc<String>> {
+    static CACHE: OnceLock<Mutex<Option<(PathBuf, sys_fast::FileStamp, std::sync::Arc<String>)>>> =
+        OnceLock::new();
+    let stamp = sys_fast::file_stamp(sb_path)?;
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ref p, s, ref text)) = *guard {
+            if p == sb_path && s == stamp {
+                return Some(std::sync::Arc::clone(text));
+            }
+        }
+    }
+    let raw = fs::read_to_string(sb_path).ok()?;
+    let arc = std::sync::Arc::new(raw);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((sb_path.to_path_buf(), stamp, std::sync::Arc::clone(&arc)));
+    }
+    Some(arc)
 }
 
 /// Inspect L4 `sing-box` kernel sandbox status for Preflight & Diagnostics.
@@ -1526,11 +1662,6 @@ pub fn inspect_singbox_sandbox_status(state: &AppState) -> (bool, bool, String) 
     let pid = find_running_hub_singbox_pid();
     let launch_agent_loaded = is_launch_agent_loaded();
     let has_plist = launch_agent_plist_path().is_file();
-    let has_usable_binding = build_multi_account_config_parts(state, Some(&log_path))
-        .ok()
-        .and_then(|(cfg, _)| cfg)
-        .is_some();
-    let can_reload_now = pid.is_some() || launch_agent_loaded || has_plist || has_usable_binding;
 
     let Ok((expected_cfg, is_standby)) = build_multi_account_or_standby_config(state, Some(&log_path)) else {
         return (
@@ -1539,10 +1670,12 @@ pub fn inspect_singbox_sandbox_status(state: &AppState) -> (bool, bool, String) 
             "尚未生成 sing-box 沙箱规则（绑定节点并启动代理引擎后将自动启用 L4 内核网络沙箱）。".into(),
         );
     };
+    let has_usable_binding = !is_standby;
+    let can_reload_now = pid.is_some() || launch_agent_loaded || has_plist || has_usable_binding;
     let spec = extract_singbox_sandbox_spec(&expected_cfg);
     let expected_sb = build_singbox_sandbox_profile(&expected_cfg);
-    let disk_sb_ok = fs::read_to_string(&sb_path)
-        .map(|s| s == expected_sb)
+    let disk_sb_ok = read_cached_sandbox_text(&sb_path)
+        .map(|s| s.as_str() == expected_sb.as_str())
         .unwrap_or(false);
     let plist_ok = !launch_agent_loaded
         || find_singbox_binary()
@@ -1631,17 +1764,18 @@ pub fn write_checked_live_config_and_sandbox(bin: &Path, cfg: &Value) -> Result<
         let _ = fs::remove_file(&staged_sb);
         return Err(err);
     }
-    let cfg_res = atomic_write(&singbox_config_path(), &bytes, 0o600);
+    // Staged files are already fsync'd & 0o600; rename directly into place (halves disk fsyncs).
+    let live_cfg = singbox_config_path();
     let sb_path = singbox_sandbox_profile_path();
-    let sb_res = if cfg_res.is_ok() {
-        atomic_write(&sb_path, sb_text.as_bytes(), 0o600)
-    } else {
-        Ok(())
-    };
-    let _ = fs::remove_file(&staged_cfg);
-    let _ = fs::remove_file(&staged_sb);
-    cfg_res?;
-    sb_res?;
+    if let Err(e) = fs::rename(&staged_cfg, &live_cfg) {
+        let _ = fs::remove_file(&staged_cfg);
+        let _ = fs::remove_file(&staged_sb);
+        return Err(format!("原子替换配置失败: {e}"));
+    }
+    if let Err(e) = fs::rename(&staged_sb, &sb_path) {
+        let _ = fs::remove_file(&staged_sb);
+        return Err(format!("原子替换沙箱规则失败: {e}"));
+    }
     Ok(sb_path)
 }
 
@@ -1990,61 +2124,53 @@ fn ensure_secure_log_file(log_path: &Path) {
     }
 }
 
+fn is_managed_singbox_cmd(cmd: &str, expected_cfg: &str) -> bool {
+    cmd.contains("sing-box") && cmd.contains(" run ") && cmd.contains(expected_cfg)
+}
+
 fn is_managed_singbox_pid(pid: u32) -> bool {
     let expected_cfg = singbox_config_path().to_string_lossy().to_string();
-    let out = Command::new("ps")
-        .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
-        .output();
-    match out {
-        Ok(o) if o.status.success() => {
-            let cmd = String::from_utf8_lossy(&o.stdout);
-            cmd.contains("sing-box") && cmd.contains(" run ") && cmd.contains(&expected_cfg)
-        }
-        _ => false,
-    }
+    sys_fast::pid_command_line(pid)
+        .is_some_and(|cmd| is_managed_singbox_cmd(&cmd, &expected_cfg))
 }
 
 /// Every running managed hub sing-box (LaunchAgent job, detached fallback, in-app child).
-fn find_all_hub_singbox_pids() -> Vec<u32> {
-    let cfg_str = singbox_config_path().to_string_lossy().to_string();
-    let Ok(out) = Command::new("pgrep").args(["-f", &cfg_str]).output() else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
+fn find_all_hub_singbox_pids_opt(force_fresh: bool) -> Vec<u32> {
+    let expected_cfg = singbox_config_path().to_string_lossy().to_string();
+    if force_fresh {
+        sys_fast::process_snapshot_fresh()
+            .into_iter()
+            .filter(|(_, cmd)| is_managed_singbox_cmd(cmd, &expected_cfg))
+            .map(|(pid, _)| pid)
+            .collect()
+    } else {
+        let snap = sys_fast::process_snapshot();
+        snap.iter()
+            .filter(|(_, cmd)| is_managed_singbox_cmd(cmd, &expected_cfg))
+            .map(|(pid, _)| *pid)
+            .collect()
     }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.trim().parse::<u32>().ok())
-        .filter(|pid| is_managed_singbox_pid(*pid))
-        .collect()
+}
+
+fn find_all_hub_singbox_pids() -> Vec<u32> {
+    find_all_hub_singbox_pids_opt(false)
 }
 
 fn find_running_hub_singbox_pid() -> Option<u32> {
     find_all_hub_singbox_pids().into_iter().next()
 }
 
-/// PID of the LaunchAgent's own running job (`pid = N` in `launchctl print`), if any.
-fn launch_agent_job_pid() -> Option<u32> {
-    let service = format!("gui/{}/{LAUNCH_AGENT_LABEL}", current_uid());
-    let out = Command::new("launchctl")
-        .args(["print", &service])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| {
-        l.trim()
-            .strip_prefix("pid = ")
-            .and_then(|v| v.trim().parse::<u32>().ok())
-    })
+fn find_running_hub_singbox_pid_fresh() -> Option<u32> {
+    find_all_hub_singbox_pids_opt(true).into_iter().next()
 }
 
-/// One `lsof` snapshot of every listening TCP socket: port -> owning pids (any local address).
-/// `None` when lsof cannot be executed.
-fn listening_port_owners() -> Option<HashMap<u16, HashSet<u32>>> {
-    // Bounded: a hung lsof must not stall the watchdog forever (None => callers fail closed).
+/// Fast native listening TCP port -> owning PIDs map (macOS libproc, <1µs cached / ~6-8ms fresh).
+/// Falls back to `/usr/sbin/lsof` only if native libproc is unavailable.
+fn listening_port_owners(force_fresh: bool) -> Option<Arc<HashMap<u16, HashSet<u32>>>> {
+    if let Some(map) = sys_fast::listening_tcp_port_owners(force_fresh) {
+        return Some(map);
+    }
+    // Portable lsof fallback
     let mut child = Command::new("/usr/sbin/lsof")
         .args(["-nP", "-b", "-w", "-iTCP", "-sTCP:LISTEN", "-Fpn"])
         .stdin(Stdio::null())
@@ -2059,10 +2185,14 @@ fn listening_port_owners() -> Option<HashMap<u16, HashSet<u32>>> {
         buf
     });
     let deadline = Instant::now() + Duration::from_secs(4);
+    let mut poll_ms = 10u64;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(30)),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(poll_ms));
+                poll_ms = (poll_ms * 2).min(40);
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -2071,14 +2201,10 @@ fn listening_port_owners() -> Option<HashMap<u16, HashSet<u32>>> {
         }
     }
     let out_bytes = reader.join().ok()?;
-    let out = std::process::Output {
-        status: child.wait().ok()?,
-        stdout: out_bytes,
-        stderr: Vec::new(),
-    };
+    let _ = child.wait();
     let mut map: HashMap<u16, HashSet<u32>> = HashMap::new();
     let mut cur: Option<u32> = None;
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
+    for line in String::from_utf8_lossy(&out_bytes).lines() {
         if let Some(p) = line.strip_prefix('p') {
             cur = p.trim().parse::<u32>().ok();
         } else if let Some(name) = line.strip_prefix('n') {
@@ -2091,21 +2217,20 @@ fn listening_port_owners() -> Option<HashMap<u16, HashSet<u32>>> {
             }
         }
     }
-    Some(map)
+    Some(Arc::new(map))
 }
 
-/// Subset of `ports` that are listening but NOT exclusively held by the managed hub sing-box:
-/// any foreign pid on the port (127.0.0.1, ::1 or wildcard), or a listener whose owner is not
-/// visible to us (other user / root), or lsof unavailable while the port is listening.
-fn foreign_held_ports(ports: &[u16]) -> Vec<u16> {
+fn foreign_held_ports_with_owners(
+    ports: &[u16],
+    owners: Option<&HashMap<u16, HashSet<u32>>>,
+) -> Vec<u16> {
     if ports.is_empty() {
         return Vec::new();
     }
-    let owners = listening_port_owners();
     let mut managed_cache: HashMap<u32, bool> = HashMap::new();
     let mut foreign = Vec::new();
     for &port in ports {
-        let pids = owners.as_ref().and_then(|m| m.get(&port));
+        let pids = owners.and_then(|m| m.get(&port));
         let is_foreign = match pids {
             Some(set) if !set.is_empty() => set.iter().any(|pid| {
                 !*managed_cache
@@ -2121,19 +2246,58 @@ fn foreign_held_ports(ports: &[u16]) -> Vec<u16> {
     foreign
 }
 
+/// Subset of `ports` that are listening but NOT exclusively held by the managed hub sing-box:
+/// any foreign pid on the port (127.0.0.1, ::1 or wildcard), or a listener whose owner is not
+/// visible to us (other user / root), or lsof unavailable while the port is listening.
+fn foreign_held_ports(ports: &[u16]) -> Vec<u16> {
+    if ports.is_empty() {
+        return Vec::new();
+    }
+    let owners = listening_port_owners(false);
+    foreign_held_ports_with_owners(ports, owners.as_deref())
+}
+
+fn foreign_held_ports_fresh(ports: &[u16]) -> Vec<u16> {
+    if ports.is_empty() {
+        return Vec::new();
+    }
+    let owners = listening_port_owners(true);
+    foreign_held_ports_with_owners(ports, owners.as_deref())
+}
+
 /// `true` only if 127.0.0.1:`port` is listening AND every process listening on that port (any
 /// local address) is the hub's own managed sing-box (no foreign or invisible listener).
 pub fn hub_owns_port(port: u16) -> bool {
-    is_port_listening(port) && foreign_held_ports(&[port]).is_empty()
+    let owners = listening_port_owners(false);
+    let has_in_owners = owners
+        .as_deref()
+        .and_then(|m| m.get(&port))
+        .is_some_and(|s| !s.is_empty());
+    if !has_in_owners && !is_port_listening(port) {
+        return false;
+    }
+    foreign_held_ports_with_owners(&[port], owners.as_deref()).is_empty()
 }
 
 /// `true` only if 127.0.0.1:`port` is listening AND `pid` is the only process listening on it
 /// (any local address). For the temporary inspector sing-box, which `hub_owns_port` rejects.
 pub fn port_held_only_by_pid(port: u16, pid: u32) -> bool {
-    is_port_listening(port)
-        && listening_port_owners()
-            .and_then(|m| m.get(&port).cloned())
-            .is_some_and(|set| !set.is_empty() && set.iter().all(|p| *p == pid))
+    // Instant real-time check (~30µs): if `pid` doesn't hold `port`, fail immediately.
+    if !sys_fast::pid_listens_on_tcp_port(pid, port) {
+        return false;
+    }
+    // Confirm loopback reachability and that NO other PID shares the port.
+    if std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(50),
+    )
+    .is_err()
+    {
+        return false;
+    }
+    listening_port_owners(true)
+        .and_then(|m| m.get(&port).cloned())
+        .is_some_and(|set| !set.is_empty() && set.iter().all(|p| *p == pid))
 }
 
 /// End the sessions configured to use any of `ports` (official accounts' Claude + isolated Chrome,
@@ -2158,10 +2322,10 @@ pub fn kill_sessions_on_foreign_ports(state: &AppState) -> Vec<u16> {
     ports.dedup();
     let mut foreign = foreign_held_ports(&ports);
     if !foreign.is_empty() {
-        // Confirm with a second snapshot: a sing-box restart between lsof and ps (or a one-off
-        // lsof/ps failure) looks foreign exactly once and must not kill every legitimate session.
+        // Confirm with a second fresh snapshot: a sing-box restart between lsof and ps (or a one-off
+        // scan race) looks foreign exactly once and must not kill every legitimate session.
         std::thread::sleep(Duration::from_millis(1500));
-        let again = foreign_held_ports(&foreign);
+        let again = foreign_held_ports_fresh(&foreign);
         foreign.retain(|p| again.contains(p));
     }
     if !foreign.is_empty() {
@@ -2206,35 +2370,22 @@ fn terminate_pid_gracefully(pid: u32) {
     if !is_managed_singbox_pid(pid) {
         return;
     }
-    let _ = Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
-        .output();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        if !is_managed_singbox_pid(pid) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(80));
+    let _ = sys_fast::send_signal(pid, sys_fast::SIGTERM);
+    let survivors = sys_fast::wait_pids_exit(&[pid], Duration::from_secs(2));
+    if !survivors.is_empty() && is_managed_singbox_pid(pid) {
+        let _ = sys_fast::send_signal(pid, sys_fast::SIGKILL);
     }
-    let _ = Command::new("kill")
-        .args(["-KILL", &pid.to_string()])
-        .output();
+    sys_fast::invalidate_process_cache();
+    sys_fast::invalidate_port_cache();
 }
 
 fn is_managed_inspector_pid(pid: u32, cfg_path: &Path) -> bool {
     let expected = cfg_path.to_string_lossy().to_string();
-    Command::new("ps")
-        .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
-        .output()
-        .map(|o| {
-            o.status.success() && {
-                let cmd = String::from_utf8_lossy(&o.stdout);
-                cmd.contains("sing-box") && cmd.contains(&expected)
-            }
-        })
-        .unwrap_or(false)
+    sys_fast::pid_command_line(pid)
+        .is_some_and(|cmd| cmd.contains("sing-box") && cmd.contains(&expected))
 }
 
+#[allow(dead_code)]
 fn parse_ps_etime_secs(raw: &str) -> Option<u64> {
     let s = raw.trim();
     if s.is_empty() {
@@ -2264,6 +2415,13 @@ fn is_pid_older_than_config(pid: u32, cfg_path: &Path) -> bool {
     let Ok(mtime) = meta.modified() else {
         return false;
     };
+    if let Some(pid_start) = sys_fast::pid_start_epoch_secs(pid) {
+        let cfg_mtime = mtime
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        return cfg_mtime > pid_start.saturating_add(5);
+    }
     let Ok(cfg_age) = mtime.elapsed() else {
         return false;
     };
@@ -2282,30 +2440,41 @@ fn is_pid_older_than_config(pid: u32, cfg_path: &Path) -> bool {
     proc_secs > cfg_age.as_secs().saturating_add(5)
 }
 
-fn is_live_config_in_sync_with_pid(state: &AppState, running_pid: Option<u32>) -> bool {
+fn is_live_config_in_sync_preloaded(
+    state: &AppState,
+    running_pid: Option<u32>,
+    disk_val: Option<&Value>,
+    launch_agent_loaded: Option<bool>,
+) -> bool {
     let cfg_path = singbox_config_path();
-    let Ok(raw) = fs::read_to_string(&cfg_path) else {
-        return false;
-    };
-    let Ok(disk_val) = serde_json::from_str::<Value>(&raw) else {
-        return false;
+    let owned_arc;
+    let disk_val = match disk_val {
+        Some(v) => v,
+        None => {
+            let Some((arc, _)) = read_cached_disk_config(&cfg_path) else {
+                return false;
+            };
+            owned_arc = arc;
+            owned_arc.as_ref()
+        }
     };
     let log_path = singbox_log_path();
     let Ok((expected_val, _)) = build_multi_account_or_standby_config(state, Some(&log_path)) else {
         return false;
     };
-    if disk_val != expected_val {
+    if *disk_val != expected_val {
         return false;
     }
     let sb_path = singbox_sandbox_profile_path();
     let expected_sb = build_singbox_sandbox_profile(&expected_val);
-    let Ok(disk_sb) = fs::read_to_string(&sb_path) else {
+    let Some(disk_sb) = read_cached_sandbox_text(&sb_path) else {
         return false;
     };
-    if disk_sb != expected_sb {
+    if disk_sb.as_str() != expected_sb.as_str() {
         return false;
     }
-    if is_launch_agent_loaded() {
+    let la_loaded = launch_agent_loaded.unwrap_or_else(is_launch_agent_loaded);
+    if la_loaded {
         if let Some(bin) = find_singbox_binary() {
             if !is_launch_agent_plist_sandboxed(&bin, &cfg_path, &sb_path) {
                 return false;
@@ -2320,6 +2489,10 @@ fn is_live_config_in_sync_with_pid(state: &AppState, running_pid: Option<u32>) -
     true
 }
 
+fn is_live_config_in_sync_with_pid(state: &AppState, running_pid: Option<u32>) -> bool {
+    is_live_config_in_sync_preloaded(state, running_pid, None, None)
+}
+
 /// Compare the live `sing-box/config.json` on disk (and the running `sing-box` PID's age) against
 /// what `state` expects, so the app can immediately detect & auto-heal any config drift (e.g. UI
 /// shows SOCKS5 while sing-box is still running an older HTTP config!).
@@ -2329,31 +2502,70 @@ pub fn is_live_config_in_sync(state: &AppState) -> bool {
 
 pub fn terminate_inspector_process(pid: u32, cfg_path: &Path) {
     if is_managed_inspector_pid(pid, cfg_path) {
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .output();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if !is_managed_inspector_pid(pid, cfg_path) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(80));
+        let _ = sys_fast::send_signal(pid, sys_fast::SIGTERM);
+        let survivors = sys_fast::wait_pids_exit(&[pid], Duration::from_secs(2));
+        if !survivors.is_empty() && is_managed_inspector_pid(pid, cfg_path) {
+            let _ = sys_fast::send_signal(pid, sys_fast::SIGKILL);
         }
-        if is_managed_inspector_pid(pid, cfg_path) {
-            let _ = Command::new("kill")
-                .args(["-KILL", &pid.to_string()])
-                .output();
-        }
+        sys_fast::invalidate_process_cache();
+        sys_fast::invalidate_port_cache();
     }
     let _ = fs::remove_file(cfg_path);
 }
 
 impl SingboxManager {
-    pub fn cleanup_inspector_proxies(&self) {
-        if let Ok(mut list) = self.inspector_procs.lock() {
-            for (pid, cfg_path) in list.drain(..) {
-                terminate_inspector_process(pid, &cfg_path);
+    /// Lightweight running-state check (~0.02-0.5ms) without building full `EngineStatus`.
+    pub fn is_running_fast(&self) -> bool {
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(c) = guard.as_mut() {
+                match c.try_wait() {
+                    Ok(None) => return true,
+                    Ok(Some(_)) | Err(_) => {
+                        *guard = None;
+                    }
+                }
             }
+        }
+        if let Ok(raw) = fs::read_to_string(singbox_pid_path()) {
+            if let Ok(p) = raw.trim().parse::<u32>() {
+                if is_managed_singbox_pid(p) {
+                    return true;
+                }
+            }
+        }
+        find_running_hub_singbox_pid().is_some()
+    }
+
+    pub fn cleanup_inspector_proxies(&self) {
+        let items: Vec<(u32, PathBuf)> = self
+            .inspector_procs
+            .lock()
+            .map(|mut list| list.drain(..).collect())
+            .unwrap_or_default();
+        if items.is_empty() {
+            return;
+        }
+        // Send SIGTERM to all inspector PIDs in parallel, then wait once.
+        let mut active: Vec<(u32, PathBuf)> = Vec::new();
+        for (pid, cfg_path) in items {
+            if is_managed_inspector_pid(pid, &cfg_path) {
+                let _ = sys_fast::send_signal(pid, sys_fast::SIGTERM);
+                active.push((pid, cfg_path));
+            } else {
+                let _ = fs::remove_file(&cfg_path);
+            }
+        }
+        if !active.is_empty() {
+            let pids: Vec<u32> = active.iter().map(|(p, _)| *p).collect();
+            let survivors = sys_fast::wait_pids_exit(&pids, Duration::from_secs(2));
+            for (pid, cfg_path) in active {
+                if survivors.contains(&pid) && is_managed_inspector_pid(pid, &cfg_path) {
+                    let _ = sys_fast::send_signal(pid, sys_fast::SIGKILL);
+                }
+                let _ = fs::remove_file(&cfg_path);
+            }
+            sys_fast::invalidate_process_cache();
+            sys_fast::invalidate_port_cache();
         }
     }
 
@@ -2377,7 +2589,7 @@ impl SingboxManager {
             .join("runtime")
             .join(format!("inspect-{}.json", Uuid::new_v4()));
         let bytes = serde_json::to_vec_pretty(&cfg).map_err(|e| e.to_string())?;
-        atomic_write(&tmp_cfg, &bytes, 0o600)?;
+        atomic_write_fast(&tmp_cfg, &bytes, 0o600)?;
 
         if let Err(err) = check_config_with_singbox(&bin, &tmp_cfg) {
             let _ = fs::remove_file(&tmp_cfg);
@@ -2400,23 +2612,37 @@ impl SingboxManager {
         let pid = child.id();
 
         let deadline = Instant::now() + Duration::from_secs(3);
+        let mut delay_ms = 15u64;
         while Instant::now() < deadline {
             if let Ok(Some(st)) = child.try_wait() {
                 let _ = fs::remove_file(&tmp_cfg);
                 return Err(format!("临时检测 sing-box 异常退出 ({st})"));
             }
-            if is_port_listening(port) {
+            if std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                Duration::from_millis(50),
+            )
+            .is_ok()
+            {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(80));
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            delay_ms = (delay_ms * 2).min(60);
         }
 
-        if !is_port_listening(port) {
+        if std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            Duration::from_millis(50),
+        )
+        .is_err()
+        {
             let _ = child.kill();
             let _ = child.wait();
             let _ = fs::remove_file(&tmp_cfg);
             return Err("临时检测 sing-box 未能正常监听端口".to_string());
         }
+        sys_fast::invalidate_port_cache();
+        sys_fast::invalidate_process_cache();
 
         // Reap child asynchronously once it is later terminated so it never lingers as a zombie
         std::thread::spawn(move || {
@@ -2434,22 +2660,24 @@ impl SingboxManager {
         let mut guard = self.child.lock().map_err(|e| e.to_string())?;
         if let Some(mut child) = guard.take() {
             let pid = child.id();
-            let _ = Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .output();
+            let _ = sys_fast::send_signal(pid, sys_fast::SIGTERM);
             let deadline = Instant::now() + Duration::from_secs(2);
             let mut exited = false;
+            let mut delay_ms = 10u64;
             while Instant::now() < deadline {
                 if let Ok(Some(_)) = child.try_wait() {
                     exited = true;
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(80));
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                delay_ms = (delay_ms * 2).min(50);
             }
             if !exited {
                 let _ = child.kill();
                 let _ = child.wait();
             }
+            sys_fast::invalidate_process_cache();
+            sys_fast::invalidate_port_cache();
         }
         let pid_file = singbox_pid_path();
         if let Ok(raw) = fs::read_to_string(&pid_file) {
@@ -2485,15 +2713,17 @@ impl SingboxManager {
     fn stop_all_unlocked(&self) -> Result<(), String> {
         self.cleanup_inspector_proxies();
         self.stop_in_app_unlocked()?;
-        if is_launch_agent_loaded() {
+        if sys_fast::launchctl_service_info(LAUNCH_AGENT_LABEL, true).0 {
             let domain = format!("gui/{}/{LAUNCH_AGENT_LABEL}", current_uid());
             let _ = Command::new("launchctl")
                 .args(["bootout", &domain])
                 .output();
+            sys_fast::invalidate_launchctl_cache();
         }
-        if let Some(pid) = find_running_hub_singbox_pid() {
+        if let Some(pid) = find_running_hub_singbox_pid_fresh() {
             terminate_pid_gracefully(pid);
         }
+        sys_fast::invalidate_all_runtime_caches();
         Ok(())
     }
 
@@ -2572,12 +2802,13 @@ impl SingboxManager {
         let mut prev_pid: Option<u32> = None;
         let mut awaited_new_pid = false;
 
-        if is_launch_agent_loaded() {
+        let (la_loaded, la_pid) = sys_fast::launchctl_service_info(LAUNCH_AGENT_LABEL, true);
+        if la_loaded {
             self.stop_in_app_unlocked()?;
             // A leftover detached / pid-file sing-box that is not launchd's own job would survive
             // `kickstart -k` and keep serving the old mapping: terminate it first.
-            let job_pid = launch_agent_job_pid();
-            for pid in find_all_hub_singbox_pids() {
+            let job_pid = la_pid;
+            for pid in find_all_hub_singbox_pids_opt(true) {
                 if Some(pid) != job_pid {
                     terminate_pid_gracefully(pid);
                 }
@@ -2593,8 +2824,10 @@ impl SingboxManager {
                     terminate_pid_gracefully(pid);
                 }
                 let unload_deadline = Instant::now() + Duration::from_millis(1500);
-                while Instant::now() < unload_deadline && is_launch_agent_loaded() {
-                    std::thread::sleep(Duration::from_millis(80));
+                while Instant::now() < unload_deadline
+                    && sys_fast::launchctl_service_info(LAUNCH_AGENT_LABEL, true).0
+                {
+                    std::thread::sleep(Duration::from_millis(40));
                 }
                 let plist_xml = build_launch_agent_plist_xml(&bin, &live_cfg_path, &sb_path);
                 atomic_write(&plist_path, plist_xml.as_bytes(), 0o644)?;
@@ -2606,6 +2839,7 @@ impl SingboxManager {
                     .arg(&plist_path)
                     .output()
                     .map_err(|e| format!("升级 LaunchAgent 沙箱失败: {e}"))?;
+                sys_fast::invalidate_launchctl_cache();
                 if !out.status.success() {
                     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                     let btm_blocked = is_launch_agent_disabled_by_system()
@@ -2627,6 +2861,7 @@ impl SingboxManager {
                     .args(["kickstart", "-k", &service])
                     .output()
                     .map_err(|e| format!("重启 LaunchAgent sing-box 失败: {e}"))?;
+                sys_fast::invalidate_launchctl_cache();
                 if !out.status.success() {
                     let err = format!(
                         "launchctl kickstart 失败: {}",
@@ -2641,7 +2876,7 @@ impl SingboxManager {
             awaited_new_pid = true;
         } else if plist_path.is_file() && !is_launch_agent_disabled_by_system() {
             self.stop_in_app_unlocked()?;
-            if let Some(pid) = find_running_hub_singbox_pid() {
+            if let Some(pid) = find_running_hub_singbox_pid_fresh() {
                 terminate_pid_gracefully(pid);
             }
             if !is_launch_agent_plist_sandboxed(&bin, &live_cfg_path, &sb_path) {
@@ -2658,6 +2893,7 @@ impl SingboxManager {
                 .arg(&plist_path)
                 .output()
                 .map_err(|e| format!("bootstrap LaunchAgent 失败: {e}"))?;
+            sys_fast::invalidate_launchctl_cache();
             if !out.status.success() {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 let btm_blocked = is_launch_agent_disabled_by_system()
@@ -2694,16 +2930,32 @@ impl SingboxManager {
         expected_ports.sort_unstable();
         expected_ports.dedup();
 
+        let tcp_ready = |p: u16| -> bool {
+            std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], p)),
+                Duration::from_millis(50),
+            )
+            .is_ok()
+        };
+
         let deadline = Instant::now() + Duration::from_millis(4000);
         let mut pid_ready = !awaited_new_pid;
+        let mut all_ports_ready = false;
+        let mut wait_ms = 20u64;
         while Instant::now() < deadline {
             pid_ready = !awaited_new_pid
-                || find_running_hub_singbox_pid().is_some_and(|p| Some(p) != prev_pid);
-            if pid_ready && expected_ports.iter().all(|p| is_port_listening(*p)) {
+                || find_running_hub_singbox_pid_fresh().is_some_and(|p| Some(p) != prev_pid);
+            if pid_ready && expected_ports.iter().all(|p| tcp_ready(*p)) {
+                all_ports_ready = true;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::sleep(Duration::from_millis(wait_ms));
+            wait_ms = (wait_ms * 2).min(100);
         }
+        sys_fast::invalidate_process_cache();
+        sys_fast::invalidate_port_cache();
+        sys_fast::invalidate_launchctl_cache();
+
         if !pid_ready {
             // The old process may still be serving the previous mapping: fail closed.
             let _ = self.stop_all_unlocked();
@@ -2729,27 +2981,29 @@ impl SingboxManager {
             }
         }
 
-        let missing_ports: Vec<String> = expected_ports
-            .iter()
-            .filter(|p| !is_port_listening(**p))
-            .map(|p| p.to_string())
-            .collect();
-        if !missing_ports.is_empty() {
-            let tail = read_log_tail(10);
-            let msg = format!(
-                "sing-box 未能在端口 [{}] 正常监听：{}",
-                missing_ports.join(", "),
-                tail.last().cloned().unwrap_or_default()
-            );
-            *self.last_error.lock().unwrap() = Some(msg.clone());
-            return Err(msg);
+        if !all_ports_ready {
+            let missing_ports: Vec<String> = expected_ports
+                .iter()
+                .filter(|p| !tcp_ready(**p))
+                .map(|p| p.to_string())
+                .collect();
+            if !missing_ports.is_empty() {
+                let tail = read_log_tail(10);
+                let msg = format!(
+                    "sing-box 未能在端口 [{}] 正常监听：{}",
+                    missing_ports.join(", "),
+                    tail.last().cloned().unwrap_or_default()
+                );
+                *self.last_error.lock().unwrap() = Some(msg.clone());
+                return Err(msg);
+            }
         }
 
         // Every expected inbound must be held by OUR managed sing-box. A foreign listener (Docker,
         // another proxy, a squatter) on an account port would receive Claude traffic and egress it
         // with an unknown IP: end the sessions using those ports FIRST (once our engine stops, a
         // co-bound wildcard listener receives their connections), then stop the engine.
-        let foreign = foreign_held_ports(&expected_ports);
+        let foreign = foreign_held_ports_fresh(&expected_ports);
         if !foreign.is_empty() {
             terminate_sessions_on_ports(state, &foreign);
             let _ = self.stop_all_unlocked();
@@ -2840,6 +3094,16 @@ impl SingboxManager {
             }
         }
 
+        let owners = listening_port_owners(false);
+        let port_up = |port: u16| -> bool {
+            if let Some(ref map) = owners {
+                if map.get(&port).is_some_and(|s| !s.is_empty()) {
+                    return true;
+                }
+            }
+            is_port_listening(port)
+        };
+
         let node_map: HashMap<&str, &ProxyNode> =
             state.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
         let mut active_ports: Vec<PortBinding> = state
@@ -2856,7 +3120,7 @@ impl SingboxManager {
                     node_id: node.id.clone(),
                     node_name: node.name.clone(),
                     port,
-                    listening: is_port_listening(port),
+                    listening: port_up(port),
                     health: "checking".to_string(),
                     health_detail: None,
                     recent_error_count: 0,
@@ -2875,7 +3139,7 @@ impl SingboxManager {
                         node_id: node.id.clone(),
                         node_name: node.name.clone(),
                         port,
-                        listening: is_port_listening(port),
+                        listening: port_up(port),
                         health: "checking".to_string(),
                         health_detail: None,
                         recent_error_count: 0,
@@ -2895,7 +3159,7 @@ impl SingboxManager {
                         node_id: node.id.clone(),
                         node_name: node.name.clone(),
                         port: slot.local_port,
-                        listening: is_port_listening(slot.local_port),
+                        listening: port_up(slot.local_port),
                         health: "checking".to_string(),
                         health_detail: None,
                         recent_error_count: 0,
@@ -2926,7 +3190,7 @@ impl SingboxManager {
                         node_id: node.id.clone(),
                         node_name: node.name.clone(),
                         port: gw_port,
-                        listening: is_port_listening(gw_port),
+                        listening: port_up(gw_port),
                         health: "checking".to_string(),
                         health_detail: None,
                         recent_error_count: 0,
@@ -2946,7 +3210,7 @@ impl SingboxManager {
                         node_id: node.id.clone(),
                         node_name: node.name.clone(),
                         port,
-                        listening: is_port_listening(port),
+                        listening: port_up(port),
                         health: "checking".to_string(),
                         health_detail: None,
                         recent_error_count: 0,
@@ -2966,7 +3230,7 @@ impl SingboxManager {
                         node_id: node.id.clone(),
                         node_name: node.name.clone(),
                         port,
-                        listening: is_port_listening(port),
+                        listening: port_up(port),
                         health: "checking".to_string(),
                         health_detail: None,
                         recent_error_count: 0,
@@ -2978,13 +3242,19 @@ impl SingboxManager {
             }
         }
 
+        let autostart_installed = launch_agent_plist_path().is_file();
+        let autostart_loaded = is_launch_agent_loaded();
+        let autostart_disabled_by_system = is_launch_agent_disabled_by_system();
+
         let cfg_path = singbox_config_path();
-        let mut fail_closed_verified = fs::read_to_string(&cfg_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .map(|v| verify_fail_closed(&v) || verify_standby_fail_closed(&v))
-            .unwrap_or(false);
-        let config_in_sync = is_live_config_in_sync_with_pid(state, pid);
+        let cached_disk = read_cached_disk_config(&cfg_path);
+        let mut fail_closed_verified = cached_disk.as_ref().map(|(_, fc)| *fc).unwrap_or(false);
+        let config_in_sync = is_live_config_in_sync_preloaded(
+            state,
+            pid,
+            cached_disk.as_ref().map(|(v, _)| v.as_ref()),
+            Some(autostart_loaded),
+        );
 
         let mut last_error = self.last_error.lock().ok().and_then(|g| g.clone());
 
@@ -2993,7 +3263,7 @@ impl SingboxManager {
         let mut expected: Vec<u16> = active_ports.iter().map(|b| b.port).collect();
         expected.sort_unstable();
         expected.dedup();
-        let foreign = foreign_held_ports(&expected);
+        let foreign = foreign_held_ports_with_owners(&expected, owners.as_deref());
         if !foreign.is_empty() {
             for b in &mut active_ports {
                 if foreign.contains(&b.port) {
@@ -3010,9 +3280,6 @@ impl SingboxManager {
                     .join(", ")
             ));
         }
-        let autostart_installed = launch_agent_plist_path().is_file();
-        let autostart_loaded = is_launch_agent_loaded();
-        let autostart_disabled_by_system = is_launch_agent_disabled_by_system();
         let app_mgmt = crate::installer::inspect_app_management_status();
 
         // Live end-to-end health evaluation for EVERY active port (never show false green when
@@ -3069,7 +3336,7 @@ impl SingboxManager {
                 if node.detour_enabled {
                     let jump_up = *detour_port_alive_cache
                         .entry(node.detour_port)
-                        .or_insert_with(|| is_port_listening(node.detour_port));
+                        .or_insert_with(|| port_up(node.detour_port));
                     if !jump_up {
                         b.health = "unhealthy".to_string();
                         b.health_detail = Some(format!(
@@ -3146,16 +3413,70 @@ impl SingboxManager {
 }
 
 pub fn read_log_tail(max_lines: usize) -> Vec<String> {
+    if max_lines == 0 {
+        return Vec::new();
+    }
     let path = singbox_log_path();
-    let Ok(content) = fs::read_to_string(path) else {
+    let Some(stamp) = file_stamp(&path) else {
         return Vec::new();
     };
-    let lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
-    if lines.len() <= max_lines {
-        lines
-    } else {
-        lines[lines.len() - max_lines..].to_vec()
+    static LOG_TAIL_CACHE: OnceLock<Mutex<Option<(PathBuf, FileStamp, usize, Vec<String>)>>> =
+        OnceLock::new();
+    let lock = LOG_TAIL_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = lock.lock() {
+        if let Some((ref cp, cst, cached_n, ref lines)) = *g {
+            if *cp == path && cst == stamp && cached_n >= max_lines {
+                return if lines.len() <= max_lines {
+                    lines.clone()
+                } else {
+                    lines[lines.len() - max_lines..].to_vec()
+                };
+            }
+        }
     }
+
+    let Ok(mut file) = fs::File::open(&path) else {
+        return Vec::new();
+    };
+    let file_len = stamp.len;
+    if file_len == 0 {
+        return Vec::new();
+    }
+    // Seek backward from EOF in exponentially growing chunks until we have `max_lines + 1` newlines.
+    let mut chunk_size: u64 = (max_lines as u64).saturating_mul(512).max(32 * 1024);
+    let mut buf = Vec::new();
+    loop {
+        let start = file_len.saturating_sub(chunk_size);
+        let to_read = (file_len - start) as usize;
+        buf.clear();
+        buf.reserve(to_read);
+        if file.seek(SeekFrom::Start(start)).is_err() || file.read_to_end(&mut buf).is_err() {
+            return Vec::new();
+        }
+        let nl_count = buf.iter().filter(|&&b| b == b'\n').count();
+        if start == 0 || nl_count > max_lines {
+            break;
+        }
+        chunk_size = chunk_size.saturating_mul(4);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    // If we started mid-file, drop the potentially truncated partial first line.
+    let slice = if (buf.len() as u64) < file_len {
+        match text.find('\n') {
+            Some(pos) => &text[pos + 1..],
+            None => text.as_ref(),
+        }
+    } else {
+        text.as_ref()
+    };
+    let all_tail: Vec<&str> = slice.lines().collect();
+    let start_idx = all_tail.len().saturating_sub(max_lines);
+    let result: Vec<String> = all_tail[start_idx..].iter().map(|l| (*l).to_string()).collect();
+
+    if let Ok(mut g) = lock.lock() {
+        *g = Some((path, stamp, max_lines, result.clone()));
+    }
+    result
 }
 
 const NETCOFFEE_BASE: &str = "https://ip.net.coffee";
@@ -3496,7 +3817,7 @@ pub async fn probe_http_proxy(port: u16, check_anthropic_api: bool) -> NodeProbe
             .map_err(|e| format!("初始化代理客户端失败: {e}"))
     };
 
-    let telemetry_client = match make_client(4, 6) {
+    let client = match make_client(10, 20) {
         Ok(c) => c,
         Err(err) => {
             return NodeProbeResult {
@@ -3519,13 +3840,19 @@ pub async fn probe_http_proxy(port: u16, check_anthropic_api: bool) -> NodeProbe
         }
     };
 
-    // 1. Telemetry rejection canaries FIRST (both Sentry and hyphenated Datadog intake)
-    let sentry_blocked = telemetry_client.get("https://sentry.io").send().await.is_err();
-    let dd_blocked = telemetry_client
-        .get("https://browser-intake-us5-datadoghq.com")
-        .send()
-        .await
-        .is_err();
+    // 1. Telemetry rejection canaries FIRST (concurrently, both Sentry and hyphenated Datadog intake)
+    let (sentry_res, dd_res) = tokio::join!(
+        client
+            .get("https://sentry.io")
+            .timeout(Duration::from_secs(6))
+            .send(),
+        client
+            .get("https://browser-intake-us5-datadoghq.com")
+            .timeout(Duration::from_secs(6))
+            .send(),
+    );
+    let sentry_blocked = sentry_res.is_err();
+    let dd_blocked = dd_res.is_err();
     let telemetry_blocked = sentry_blocked && dd_blocked;
     if !telemetry_blocked {
         return NodeProbeResult {
@@ -3549,29 +3876,6 @@ pub async fn probe_http_proxy(port: u16, check_anthropic_api: bool) -> NodeProbe
             checked_at,
         };
     }
-
-    let client = match make_client(10, 20) {
-        Ok(c) => c,
-        Err(err) => {
-            return NodeProbeResult {
-                ok: false,
-                exit_ip: None,
-                country: None,
-                region: None,
-                city: None,
-                org: None,
-                timezone: None,
-                api_ok: false,
-                api_status: None,
-                api_latency_ms: None,
-                telemetry_blocked: true,
-                net_coffee: None,
-                ip_report: None,
-                error: Some(err),
-                checked_at,
-            }
-        }
-    };
 
     // 2. Exit IP
     let exit_ip = match client.get("https://api.ipify.org").send().await {
@@ -4073,7 +4377,7 @@ pub async fn probe_node_ephemeral(node: &ProxyNode) -> Result<NodeProbeResult, S
         .join("runtime")
         .join(format!("probe-{}.json", Uuid::new_v4()));
     let bytes = serde_json::to_vec_pretty(&cfg).map_err(|e| e.to_string())?;
-    atomic_write(&tmp_cfg, &bytes, 0o600)?;
+    atomic_write_fast(&tmp_cfg, &bytes, 0o600)?;
 
     let mut guard = EphemeralProbeGuard {
         child: None,
@@ -4095,6 +4399,8 @@ pub async fn probe_node_ephemeral(node: &ProxyNode) -> Result<NodeProbeResult, S
     guard.child = Some(child);
 
     let deadline = Instant::now() + Duration::from_secs(3);
+    let mut delay_ms = 15u64;
+    let mut ready = false;
     while Instant::now() < deadline {
         if let Some(c) = guard.child.as_mut() {
             if let Ok(Some(st)) = c.try_wait() {
@@ -4117,10 +4423,12 @@ pub async fn probe_node_ephemeral(node: &ProxyNode) -> Result<NodeProbeResult, S
                 });
             }
         }
-        if is_port_listening(port) {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            ready = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        delay_ms = (delay_ms * 2).min(60);
     }
 
     // Confirm our child is still alive (guards against ephemeral-port TOCTOU)
@@ -4131,7 +4439,7 @@ pub async fn probe_node_ephemeral(node: &ProxyNode) -> Result<NodeProbeResult, S
         .map(|s| s.is_none())
         .unwrap_or(false);
 
-    let result = if child_alive && is_port_listening(port) {
+    let result = if child_alive && ready {
         probe_http_proxy(port, true).await
     } else {
         NodeProbeResult {
@@ -4168,7 +4476,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let me = std::process::id();
-        if listening_port_owners().is_some_and(|m| m.contains_key(&port)) {
+        if listening_port_owners(true).is_some_and(|m| m.contains_key(&port)) {
             assert!(port_held_only_by_pid(port, me));
             assert!(!port_held_only_by_pid(port, me + 1));
         }

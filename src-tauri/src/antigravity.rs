@@ -6,12 +6,13 @@ use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::accounts::seed_hardened_chrome_profile;
 use crate::installer::{
-    clash_verge_dir, detect_clash_local, parse_clash_mode, parse_clash_runtime_rules,
-    rewrite_const_main, verge_script_files, CLASH_GUARD_BEGIN, CLASH_GUARD_END,
+    clash_verge_dir, detect_clash_local, parse_clash_mode, rewrite_const_main, verge_script_files,
+    CLASH_GUARD_BEGIN, CLASH_GUARD_END,
 };
 use crate::magpie_bridge::{magpie_claude_dir_hash, magpie_config_dir, mask_email};
 use crate::models::{
@@ -23,6 +24,7 @@ use crate::singbox::{hub_owns_port, restricted_region_name};
 use crate::storage::{
     allocate_service_port, atomic_write, ensure_hub_dirs, home_dir, hub_root, is_port_listening,
 };
+use crate::sys_fast::{self, file_stamp, FileStamp};
 use uuid::Uuid;
 
 pub const CLASH_AG_BEGIN: &str = "// >>> claude-proxy-hub antigravity";
@@ -319,7 +321,11 @@ fn parse_yaml_top_scalar(yaml: &str, key: &str) -> Option<String> {
     None
 }
 
-fn parse_clash_tun_enabled(dir: &Path, runtime_yaml: Option<&str>) -> Option<bool> {
+fn parse_clash_tun_enabled_with_cfg(
+    dir: &Path,
+    config_yaml_override: Option<&str>,
+    runtime_yaml: Option<&str>,
+) -> Option<bool> {
     // Clash Verge UI persists TUN preference in verge.yaml (`enable_tun_mode: true|false`)
     // and config.yaml (`tun:\n  enable: true|false`).
     if let Ok(verge) = fs::read_to_string(dir.join("verge.yaml")) {
@@ -355,7 +361,11 @@ fn parse_clash_tun_enabled(dir: &Path, runtime_yaml: Option<&str>) -> Option<boo
         }
         None
     };
-    if let Ok(cfg) = fs::read_to_string(dir.join("config.yaml")) {
+    if let Some(cfg) = config_yaml_override {
+        if let Some(v) = parse_tun_block(cfg) {
+            return Some(v);
+        }
+    } else if let Ok(cfg) = fs::read_to_string(dir.join("config.yaml")) {
         if let Some(v) = parse_tun_block(&cfg) {
             return Some(v);
         }
@@ -370,22 +380,20 @@ pub fn runtime_yaml_has_antigravity(
     gateway_port: Option<u16>,
     expected_rules: &[String],
 ) -> bool {
-    let has_proxy_name = yaml.contains(AG_PROXY_NAME);
-    if !has_proxy_name {
+    if !yaml.contains(AG_PROXY_NAME) {
         return false;
     }
     if let Some(port) = gateway_port {
         // Verify the port number appears near `Antigravity-Hub` (within 6 lines of proxy definition)
-        let lines: Vec<&str> = yaml.lines().collect();
-        let mut port_matched = false;
         let port_needle = format!("port: {port}");
         let port_needle_alt = format!("port:{port}");
+        let lines: Vec<&str> = yaml.lines().collect();
+        let mut port_matched = false;
         for (i, line) in lines.iter().enumerate() {
             if line.contains(AG_PROXY_NAME) {
                 let start = i.saturating_sub(2);
                 let end = (i + 6).min(lines.len());
-                let window = &lines[start..end];
-                if window.iter().any(|l| {
+                if lines[start..end].iter().any(|l| {
                     let t = l.trim();
                     t == port_needle
                         || t == port_needle_alt
@@ -401,35 +409,59 @@ pub fn runtime_yaml_has_antigravity(
             return false;
         }
     }
+    let grp1 = format!("- name: {AG_GROUP_NAME}");
+    let grp2 = format!("name: {AG_GROUP_NAME}");
+    let grp3 = format!("- name: '{AG_GROUP_NAME}'");
+    let grp4 = format!("- name: \"{AG_GROUP_NAME}\"");
     let has_group = yaml.lines().any(|l| {
         let t = l.trim();
-        t == format!("- name: {AG_GROUP_NAME}")
-            || t == format!("name: {AG_GROUP_NAME}")
-            || t == format!("- name: '{AG_GROUP_NAME}'")
-            || t == format!("- name: \"{AG_GROUP_NAME}\"")
+        t == grp1 || t == grp2 || t == grp3 || t == grp4
     });
     if !has_group {
         return false;
     }
-    let runtime_rules: HashSet<String> = parse_clash_runtime_rules(yaml)
-        .into_iter()
-        .map(|r| normalize_clash_rule(&r))
-        .collect();
-    expected_rules
+    if expected_rules.is_empty() {
+        return true;
+    }
+    let mut missing: HashSet<String> = expected_rules
         .iter()
-        .all(|r| runtime_rules.contains(&normalize_clash_rule(r)))
+        .map(|r| normalize_clash_rule(r))
+        .collect();
+    // Stream through `rules:` section directly with early exit once all expected rules are seen!
+    let mut in_rules = false;
+    for raw in yaml.lines() {
+        let line = raw.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if !in_rules {
+            if trimmed == "rules:" {
+                in_rules = true;
+            }
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('\t') && !trimmed.starts_with('-') {
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix('-') {
+            let item = rest.trim().trim_matches('\'').trim_matches('"').trim();
+            if !item.is_empty() {
+                let norm = normalize_clash_rule(item);
+                if missing.remove(&norm) && missing.is_empty() {
+                    return true;
+                }
+            }
+        }
+    }
+    missing.is_empty()
 }
 
-fn current_uid() -> String {
-    Command::new("id")
-        .arg("-u")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
-        .unwrap_or_else(|| "501".to_string())
+fn current_uid() -> &'static str {
+    sys_fast::current_uid_str()
 }
 
+#[derive(Clone)]
 enum MihomoEndpoint {
     Unix(PathBuf),
     Tcp(String),
@@ -439,86 +471,141 @@ fn find_mihomo_endpoint_and_secret(
     dir: &Path,
     runtime_yaml: Option<&str>,
 ) -> (Option<MihomoEndpoint>, String) {
+    static EP_CACHE: OnceLock<
+        Mutex<Option<(PathBuf, Option<FileStamp>, Option<FileStamp>, Option<MihomoEndpoint>, String)>>,
+    > = OnceLock::new();
+    let cfg_path = dir.join("config.yaml");
+    let rt_path = dir.join("clash-verge.yaml");
+    let cfg_stamp = file_stamp(&cfg_path);
+    let rt_stamp = file_stamp(&rt_path);
+    let lock = EP_CACHE.get_or_init(|| Mutex::new(None));
+    if runtime_yaml.is_none() {
+        if let Ok(g) = lock.lock() {
+            if let Some((ref d, cst, rst, ref ep, ref sec)) = *g {
+                if d == dir && cst == cfg_stamp && rst == rt_stamp {
+                    // Confirm Unix socket still exists if cached as Unix
+                    let valid = match ep {
+                        Some(MihomoEndpoint::Unix(p)) => p.exists(),
+                        _ => true,
+                    };
+                    if valid {
+                        return (ep.clone(), sec.clone());
+                    }
+                }
+            }
+        }
+    }
+
     let uid = current_uid();
     let mut sock_candidates = vec![PathBuf::from(format!(
         "/var/run/clash-verge-service/users/{uid}/verge-mihomo.sock"
     ))];
-    if let Some(yaml) = runtime_yaml {
+    let cfg_text = fs::read_to_string(&cfg_path).ok();
+    let owned_rt;
+    let rt_ref = match runtime_yaml {
+        Some(y) => Some(y),
+        None => {
+            owned_rt = fs::read_to_string(&rt_path).ok();
+            owned_rt.as_deref()
+        }
+    };
+    if let Some(yaml) = rt_ref {
         if let Some(p) = parse_yaml_top_scalar(yaml, "external-controller-unix") {
             sock_candidates.push(PathBuf::from(p));
         }
     }
-    if let Ok(cfg) = fs::read_to_string(dir.join("config.yaml")) {
-        if let Some(p) = parse_yaml_top_scalar(&cfg, "external-controller-unix") {
+    if let Some(ref cfg) = cfg_text {
+        if let Some(p) = parse_yaml_top_scalar(cfg, "external-controller-unix") {
             sock_candidates.push(PathBuf::from(p));
         }
     }
-    let secret = runtime_yaml
+    let secret = rt_ref
         .and_then(|y| parse_yaml_top_scalar(y, "secret"))
         .or_else(|| {
-            fs::read_to_string(dir.join("config.yaml"))
-                .ok()
-                .and_then(|c| parse_yaml_top_scalar(&c, "secret"))
+            cfg_text
+                .as_deref()
+                .and_then(|c| parse_yaml_top_scalar(c, "secret"))
         })
         .unwrap_or_default();
 
-    if let Some(sock) = sock_candidates.into_iter().find(|p| p.exists()) {
-        return (Some(MihomoEndpoint::Unix(sock)), secret);
-    }
+    let ep = if let Some(sock) = sock_candidates.into_iter().find(|p| p.exists()) {
+        Some(MihomoEndpoint::Unix(sock))
+    } else {
+        // Loopback-only TCP external-controller fallback (e.g. 127.0.0.1:9097)
+        let raw_ctrl = rt_ref
+            .and_then(|y| parse_yaml_top_scalar(y, "external-controller"))
+            .or_else(|| {
+                cfg_text
+                    .as_deref()
+                    .and_then(|c| parse_yaml_top_scalar(c, "external-controller"))
+            });
+        raw_ctrl.and_then(|ctrl| {
+            let cleaned = ctrl
+                .trim()
+                .trim_start_matches("http://")
+                .trim_start_matches("https://");
+            let normalized = if let Some(port_part) = cleaned.strip_prefix(':') {
+                format!("127.0.0.1:{port_part}")
+            } else if let Some(port_part) = cleaned.strip_prefix("0.0.0.0:") {
+                format!("127.0.0.1:{port_part}")
+            } else {
+                cleaned.to_string()
+            };
+            if normalized.starts_with("127.0.0.1:") || normalized.starts_with("localhost:") {
+                Some(MihomoEndpoint::Tcp(normalized))
+            } else {
+                None
+            }
+        })
+    };
 
-    // Loopback-only TCP external-controller fallback (e.g. 127.0.0.1:9097)
-    let raw_ctrl = runtime_yaml
-        .and_then(|y| parse_yaml_top_scalar(y, "external-controller"))
-        .or_else(|| {
-            fs::read_to_string(dir.join("config.yaml"))
-                .ok()
-                .and_then(|c| parse_yaml_top_scalar(&c, "external-controller"))
-        });
-    if let Some(ctrl) = raw_ctrl {
-        let cleaned = ctrl.trim().trim_start_matches("http://").trim_start_matches("https://");
-        let normalized = if let Some(port_part) = cleaned.strip_prefix(':') {
-            format!("127.0.0.1:{port_part}")
-        } else if let Some(port_part) = cleaned.strip_prefix("0.0.0.0:") {
-            format!("127.0.0.1:{port_part}")
-        } else {
-            cleaned.to_string()
-        };
-        if normalized.starts_with("127.0.0.1:") || normalized.starts_with("localhost:") {
-            return (Some(MihomoEndpoint::Tcp(format!("http://{normalized}"))), secret);
+    if let Ok(mut g) = lock.lock() {
+        *g = Some((dir.to_path_buf(), cfg_stamp, rt_stamp, ep.clone(), secret.clone()));
+    }
+    (ep, secret)
+}
+
+fn mihomo_request(
+    ep: &MihomoEndpoint,
+    secret: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Option<(u16, Vec<u8>)> {
+    let auth_val;
+    let mut headers: Vec<(&str, &str)> = Vec::with_capacity(2);
+    if body.is_some() {
+        headers.push(("Content-Type", "application/json"));
+    }
+    if !secret.is_empty() {
+        auth_val = format!("Bearer {secret}");
+        headers.push(("Authorization", &auth_val));
+    }
+    let res = match ep {
+        MihomoEndpoint::Unix(sock) => {
+            sys_fast::http_unix_request(sock, method, path, &headers, body, timeout)
         }
-    }
-
-    (None, secret)
+        MihomoEndpoint::Tcp(host_port) => {
+            let hp = host_port
+                .trim_start_matches("http://")
+                .trim_start_matches("https://");
+            sys_fast::http_tcp_request(hp, method, path, &headers, body, timeout)
+        }
+    };
+    res.ok()
 }
 
 fn query_mihomo_antigravity_group(
     ep: &MihomoEndpoint,
     secret: &str,
 ) -> Option<(Option<String>, Vec<String>)> {
-    let mut cmd = Command::new("/usr/bin/curl");
-    cmd.env_remove("HTTP_PROXY")
-        .env_remove("HTTPS_PROXY")
-        .env_remove("ALL_PROXY")
-        .env_remove("http_proxy")
-        .env_remove("https_proxy")
-        .env_remove("all_proxy")
-        .args(["-sS", "--max-time", "1"]);
-    let url = match ep {
-        MihomoEndpoint::Unix(sock) => {
-            cmd.args(["--unix-socket", &sock.to_string_lossy()]);
-            format!("http://localhost/proxies/{AG_GROUP_NAME}")
-        }
-        MihomoEndpoint::Tcp(base) => format!("{base}/proxies/{AG_GROUP_NAME}"),
-    };
-    if !secret.is_empty() {
-        cmd.args(["-H", &format!("Authorization: Bearer {secret}")]);
-    }
-    cmd.arg(url);
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
+    let path = format!("/proxies/{AG_GROUP_NAME}");
+    let (status, body) = mihomo_request(ep, secret, "GET", &path, None, Duration::from_secs(1))?;
+    if !(200..300).contains(&status) {
         return None;
     }
-    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let v: Value = serde_json::from_slice(&body).ok()?;
     if v.get("name").and_then(|n| n.as_str()).is_none() {
         return None;
     }
@@ -539,59 +626,32 @@ fn query_mihomo_antigravity_group(
 }
 
 pub fn select_antigravity_hub_via_mihomo_api(dir: &Path) -> bool {
-    let runtime_yaml = fs::read_to_string(dir.join("clash-verge.yaml")).ok();
-    let (Some(ep), secret) = find_mihomo_endpoint_and_secret(dir, runtime_yaml.as_deref()) else {
+    let (Some(ep), secret) = find_mihomo_endpoint_and_secret(dir, None) else {
         return false;
     };
     let body = json!({ "name": AG_PROXY_NAME }).to_string();
-    let mut cmd = Command::new("/usr/bin/curl");
-    cmd.env_remove("HTTP_PROXY")
-        .env_remove("HTTPS_PROXY")
-        .env_remove("ALL_PROXY")
-        .env_remove("http_proxy")
-        .env_remove("https_proxy")
-        .env_remove("all_proxy")
-        .args(["-sS", "-X", "PUT", "--max-time", "2"]);
-    let url = match ep {
-        MihomoEndpoint::Unix(sock) => {
-            cmd.args(["--unix-socket", &sock.to_string_lossy()]);
-            format!("http://localhost/proxies/{AG_GROUP_NAME}")
-        }
-        MihomoEndpoint::Tcp(base) => format!("{base}/proxies/{AG_GROUP_NAME}"),
-    };
-    cmd.args(["-H", "Content-Type: application/json"]);
-    if !secret.is_empty() {
-        cmd.args(["-H", &format!("Authorization: Bearer {secret}")]);
+    let path = format!("/proxies/{AG_GROUP_NAME}");
+    let ok = mihomo_request(
+        &ep,
+        &secret,
+        "PUT",
+        &path,
+        Some(body.as_bytes()),
+        Duration::from_secs(2),
+    )
+    .is_some_and(|(st, _)| (200..300).contains(&st));
+    if ok {
+        invalidate_clash_detour_health_cache();
     }
-    cmd.args(["-d", &body, &url]);
-    cmd.output().map(|o| o.status.success()).unwrap_or(false)
+    ok
 }
 
 fn mihomo_get_json(ep: &MihomoEndpoint, secret: &str, path: &str) -> Option<Value> {
-    let mut cmd = Command::new("/usr/bin/curl");
-    cmd.env_remove("HTTP_PROXY")
-        .env_remove("HTTPS_PROXY")
-        .env_remove("ALL_PROXY")
-        .env_remove("http_proxy")
-        .env_remove("https_proxy")
-        .env_remove("all_proxy")
-        .args(["-sS", "--max-time", "1"]);
-    let url = match ep {
-        MihomoEndpoint::Unix(sock) => {
-            cmd.args(["--unix-socket", &sock.to_string_lossy()]);
-            format!("http://localhost{path}")
-        }
-        MihomoEndpoint::Tcp(base) => format!("{base}{path}"),
-    };
-    if !secret.is_empty() {
-        cmd.args(["-H", &format!("Authorization: Bearer {secret}")]);
-    }
-    cmd.arg(url);
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
+    let (status, body) = mihomo_request(ep, secret, "GET", path, None, Duration::from_secs(1))?;
+    if !(200..300).contains(&status) {
         return None;
     }
-    serde_json::from_slice::<Value>(&out.stdout).ok()
+    serde_json::from_slice::<Value>(&body).ok()
 }
 
 fn is_non_relay_proxy_name(name: &str) -> bool {
@@ -834,51 +894,138 @@ pub fn evaluate_clash_detour_health(
     st
 }
 
-/// Inspect Clash Verge's live mihomo detour chain via local UNIX socket / loopback controller.
-pub fn inspect_clash_detour_health() -> crate::models::ClashDetourHealth {
+static DETOUR_HEALTH_CACHE: OnceLock<Mutex<Option<(Instant, crate::models::ClashDetourHealth)>>> =
+    OnceLock::new();
+static MATCH_RULE_CACHE: OnceLock<Mutex<Option<(Option<FileStamp>, Option<String>)>>> =
+    OnceLock::new();
+
+pub fn invalidate_clash_detour_health_cache() {
+    if let Some(m) = DETOUR_HEALTH_CACHE.get() {
+        if let Ok(mut g) = m.lock() {
+            *g = None;
+        }
+    }
+    if let Some(m) = MATCH_RULE_CACHE.get() {
+        if let Ok(mut g) = m.lock() {
+            *g = None;
+        }
+    }
+}
+
+fn inspect_clash_detour_health_opt(force_fresh: bool) -> crate::models::ClashDetourHealth {
+    const DETOUR_TTL: Duration = Duration::from_millis(1500);
+    let lock = DETOUR_HEALTH_CACHE.get_or_init(|| Mutex::new(None));
+    if !force_fresh {
+        if let Ok(g) = lock.lock() {
+            if let Some((at, ref cached)) = *g {
+                if at.elapsed() < DETOUR_TTL {
+                    return cached.clone();
+                }
+            }
+        }
+    }
+
     let dir = clash_verge_dir();
     if !dir.is_dir() {
         return crate::models::ClashDetourHealth::default();
     }
-    let runtime_yaml = fs::read_to_string(dir.join("clash-verge.yaml")).ok();
-    let (Some(ep), secret) = find_mihomo_endpoint_and_secret(&dir, runtime_yaml.as_deref()) else {
-        return crate::models::ClashDetourHealth {
+    let (Some(ep), secret) = find_mihomo_endpoint_and_secret(&dir, None) else {
+        let res = crate::models::ClashDetourHealth {
             checked: true,
             clash_running: false,
             ok: false,
             detail: Some("未检测到正在运行的 Clash Verge 内核控制接口，请确认 Clash Verge 已启动。".to_string()),
             ..Default::default()
         };
+        if let Ok(mut g) = lock.lock() {
+            *g = Some((Instant::now(), res.clone()));
+        }
+        return res;
     };
     let Some(proxies_root) = mihomo_get_json(&ep, &secret, "/proxies") else {
-        return crate::models::ClashDetourHealth {
+        let res = crate::models::ClashDetourHealth {
             checked: true,
             clash_running: false,
             ok: false,
             detail: Some("Clash Verge 内核未响应，请确认 Clash Verge 已启动。".to_string()),
             ..Default::default()
         };
+        if let Ok(mut g) = lock.lock() {
+            *g = Some((Instant::now(), res.clone()));
+        }
+        return res;
     };
     let configs = mihomo_get_json(&ep, &secret, "/configs");
-    let rules = mihomo_get_json(&ep, &secret, "/rules");
     let mode = configs
         .as_ref()
         .and_then(|c| c.get("mode"))
         .and_then(|m| m.as_str());
-    evaluate_clash_detour_health(mode, &proxies_root, rules.as_ref())
+
+    // Only fetch `/rules` (which can be multi-MB!) when needed AND clash-verge.yaml changed.
+    let mode_norm = mode.unwrap_or("rule").trim().to_ascii_lowercase();
+    let rules_val: Option<Value> = if mode_norm == "direct" || mode_norm == "global" {
+        None
+    } else {
+        let rt_stamp = file_stamp(&dir.join("clash-verge.yaml"));
+        let mr_lock = MATCH_RULE_CACHE.get_or_init(|| Mutex::new(None));
+        let cached_target = if !force_fresh {
+            mr_lock.lock().ok().and_then(|g| {
+                g.as_ref()
+                    .filter(|(st, _)| *st == rt_stamp)
+                    .map(|(_, t)| t.clone())
+            })
+        } else {
+            None
+        };
+        let target = match cached_target {
+            Some(t) => t,
+            None => {
+                let fetched = mihomo_get_json(&ep, &secret, "/rules")
+                    .and_then(|r| {
+                        r.get("rules")?
+                            .as_array()?
+                            .iter()
+                            .rev()
+                            .find_map(|rule| {
+                                let rt = rule.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                                if rt.eq_ignore_ascii_case("Match") {
+                                    rule.get("proxy").and_then(|v| v.as_str()).map(str::to_string)
+                                } else {
+                                    None
+                                }
+                            })
+                    });
+                if let Ok(mut g) = mr_lock.lock() {
+                    *g = Some((rt_stamp, fetched.clone()));
+                }
+                fetched
+            }
+        };
+        target.map(|t| json!({ "rules": [{ "type": "Match", "proxy": t }] }))
+    };
+
+    let res = evaluate_clash_detour_health(mode, &proxies_root, rules_val.as_ref());
+    if let Ok(mut g) = lock.lock() {
+        *g = Some((Instant::now(), res.clone()));
+    }
+    res
+}
+
+/// Inspect Clash Verge's live mihomo detour chain via local UNIX socket / loopback controller.
+pub fn inspect_clash_detour_health() -> crate::models::ClashDetourHealth {
+    inspect_clash_detour_health_opt(false)
 }
 
 /// Actively force mihomo to test the currently selected detour leaf proxy (and if dead,
 /// refresh the selector group's member delays concurrently) so manual `Selector` groups
 /// never get stuck with a stale `alive: true` cache after a node drops.
 pub fn probe_clash_detour_live() -> crate::models::ClashDetourHealth {
-    let initial = inspect_clash_detour_health();
+    let initial = inspect_clash_detour_health_opt(true);
     if !initial.clash_running {
         return initial;
     }
     let dir = clash_verge_dir();
-    let runtime_yaml = fs::read_to_string(dir.join("clash-verge.yaml")).ok();
-    let (Some(ep), secret) = find_mihomo_endpoint_and_secret(&dir, runtime_yaml.as_deref()) else {
+    let (Some(ep), secret) = find_mihomo_endpoint_and_secret(&dir, None) else {
         return initial;
     };
 
@@ -892,30 +1039,11 @@ pub fn probe_clash_detour_live() -> crate::models::ClashDetourHealth {
             let path = format!(
                 "/proxies/{encoded_leaf}/delay?timeout=4000&url=https://www.gstatic.com/generate_204"
             );
-            let mut cmd = Command::new("/usr/bin/curl");
-            cmd.env_remove("HTTP_PROXY")
-                .env_remove("HTTPS_PROXY")
-                .env_remove("ALL_PROXY")
-                .env_remove("http_proxy")
-                .env_remove("https_proxy")
-                .env_remove("all_proxy")
-                .args(["-sS", "--max-time", "5"]);
-            let url = match &ep {
-                MihomoEndpoint::Unix(sock) => {
-                    cmd.args(["--unix-socket", &sock.to_string_lossy()]);
-                    format!("http://localhost{path}")
-                }
-                MihomoEndpoint::Tcp(base) => format!("{base}{path}"),
-            };
-            if !secret.is_empty() {
-                cmd.args(["-H", &format!("Authorization: Bearer {secret}")]);
-            }
-            cmd.arg(url);
-            let _ = cmd.output();
+            let _ = mihomo_request(&ep, &secret, "GET", &path, None, Duration::from_secs(5));
         }
     }
 
-    let after_leaf = inspect_clash_detour_health();
+    let after_leaf = inspect_clash_detour_health_opt(true);
     if !after_leaf.ok {
         // Refresh the selector group so recommended_proxy is freshly verified alive right now!
         if let Some(ref grp) = after_leaf.selector_group {
@@ -927,27 +1055,8 @@ pub fn probe_clash_detour_live() -> crate::models::ClashDetourHealth {
             let path = format!(
                 "/group/{encoded_grp}/delay?timeout=3500&url=https://www.gstatic.com/generate_204"
             );
-            let mut cmd = Command::new("/usr/bin/curl");
-            cmd.env_remove("HTTP_PROXY")
-                .env_remove("HTTPS_PROXY")
-                .env_remove("ALL_PROXY")
-                .env_remove("http_proxy")
-                .env_remove("https_proxy")
-                .env_remove("all_proxy")
-                .args(["-sS", "--max-time", "5"]);
-            let url = match &ep {
-                MihomoEndpoint::Unix(sock) => {
-                    cmd.args(["--unix-socket", &sock.to_string_lossy()]);
-                    format!("http://localhost{path}")
-                }
-                MihomoEndpoint::Tcp(base) => format!("{base}{path}"),
-            };
-            if !secret.is_empty() {
-                cmd.args(["-H", &format!("Authorization: Bearer {secret}")]);
-            }
-            cmd.arg(url);
-            let _ = cmd.output();
-            return inspect_clash_detour_health();
+            let _ = mihomo_request(&ep, &secret, "GET", &path, None, Duration::from_secs(5));
+            return inspect_clash_detour_health_opt(true);
         }
     }
     after_leaf
@@ -957,7 +1066,7 @@ pub fn probe_clash_detour_live() -> crate::models::ClashDetourHealth {
 pub fn switch_clash_detour_to_healthy_node(
     preferred_proxy: Option<&str>,
 ) -> Result<ActionFeedback, String> {
-    let health = inspect_clash_detour_health();
+    let health = inspect_clash_detour_health_opt(true);
     if !health.clash_running {
         return Err(health
             .detail
@@ -979,8 +1088,7 @@ pub fn switch_clash_detour_to_healthy_node(
         })?;
 
     let dir = clash_verge_dir();
-    let runtime_yaml = fs::read_to_string(dir.join("clash-verge.yaml")).ok();
-    let (Some(ep), secret) = find_mihomo_endpoint_and_secret(&dir, runtime_yaml.as_deref()) else {
+    let (Some(ep), secret) = find_mihomo_endpoint_and_secret(&dir, None) else {
         return Err("未找到 Clash Verge 控制接口".to_string());
     };
 
@@ -990,38 +1098,24 @@ pub fn switch_clash_detour_to_healthy_node(
     )
     .to_string();
     let body = json!({ "name": target }).to_string();
-    let mut cmd = Command::new("/usr/bin/curl");
-    cmd.env_remove("HTTP_PROXY")
-        .env_remove("HTTPS_PROXY")
-        .env_remove("ALL_PROXY")
-        .env_remove("http_proxy")
-        .env_remove("https_proxy")
-        .env_remove("all_proxy")
-        .args(["-sS", "-X", "PUT", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "2"]);
-    let url = match ep {
-        MihomoEndpoint::Unix(sock) => {
-            cmd.args(["--unix-socket", &sock.to_string_lossy()]);
-            format!("http://localhost/proxies/{encoded_group}")
-        }
-        MihomoEndpoint::Tcp(base) => format!("{base}/proxies/{encoded_group}"),
-    };
-    cmd.args(["-H", "Content-Type: application/json"]);
-    if !secret.is_empty() {
-        cmd.args(["-H", &format!("Authorization: Bearer {secret}")]);
-    }
-    cmd.args(["-d", &body, &url]);
-    let out = cmd.output().map_err(|e| format!("调用 Clash 控制接口失败: {e}"))?;
-    let code: u16 = String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse()
-        .unwrap_or(0);
-    if !out.status.success() || !(200..300).contains(&code) {
+    let path = format!("/proxies/{encoded_group}");
+    let (code, _) = mihomo_request(
+        &ep,
+        &secret,
+        "PUT",
+        &path,
+        Some(body.as_bytes()),
+        Duration::from_secs(2),
+    )
+    .ok_or_else(|| "调用 Clash 控制接口失败".to_string())?;
+    if !(200..300).contains(&code) {
         return Err(format!(
             "切换 Clash 代理组「{group}」到「{target}」失败（HTTP {code}）"
         ));
     }
 
-    let after = inspect_clash_detour_health();
+    invalidate_clash_detour_health_cache();
+    let after = inspect_clash_detour_health_opt(true);
     if !after.ok {
         return Err(after
             .detail
@@ -1202,7 +1296,7 @@ pub fn parse_clash_yaml_proxies(yaml: &str) -> Vec<ParsedClashProxy> {
     out
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct ClashCurrentOverridePaths {
     proxies_file: Option<PathBuf>,
     groups_file: Option<PathBuf>,
@@ -1210,97 +1304,18 @@ struct ClashCurrentOverridePaths {
 }
 
 /// Locate the active Clash Verge subscription's per-profile override files (`proxies` / `groups` / `rules`)
-/// by reading `profiles.yaml`.
+/// by reading `profiles.yaml` (parsed filenames cached by `profiles.yaml` FileStamp; file existence verified live).
 fn parse_clash_current_override_paths(dir: &Path) -> ClashCurrentOverridePaths {
-    let mut out = ClashCurrentOverridePaths::default();
-    let Ok(raw) = fs::read_to_string(dir.join("profiles.yaml")) else {
-        return out;
-    };
-    let current_uid = parse_yaml_top_scalar(&raw, "current");
-    let Some(cur_uid) = current_uid else {
-        return out;
-    };
-
-    #[derive(Default)]
-    struct Item {
-        uid: String,
-        file: String,
-        opt_proxies: String,
-        opt_groups: String,
-        opt_rules: String,
-    }
-    let mut items: Vec<Item> = Vec::new();
-    let mut cur: Option<Item> = None;
-    let mut item_indent: usize = 0;
-    let mut option_indent: Option<usize> = None;
-
-    for raw_line in raw.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let indent = line.len() - line.trim_start().len();
-
-        if let Some(rest) = trimmed.strip_prefix("- ") {
-            if let Some(it) = cur.take() {
-                items.push(it);
-            }
-            item_indent = indent;
-            option_indent = None;
-            let mut it = Item::default();
-            if let Some(v) = rest.trim().strip_prefix("uid:") {
-                it.uid = unquote_yaml_val(v);
-            } else if let Some(v) = rest.trim().strip_prefix("file:") {
-                it.file = unquote_yaml_val(v);
-            }
-            cur = Some(it);
-            continue;
-        }
-        let Some(ref mut it) = cur else {
-            continue;
-        };
-        if indent <= item_indent {
-            if let Some(done) = cur.take() {
-                items.push(done);
-            }
-            option_indent = None;
-            continue;
-        }
-        if let Some(opt_ind) = option_indent {
-            if indent > opt_ind {
-                if let Some(v) = trimmed.strip_prefix("proxies:") {
-                    it.opt_proxies = unquote_yaml_val(v);
-                } else if let Some(v) = trimmed.strip_prefix("groups:") {
-                    it.opt_groups = unquote_yaml_val(v);
-                } else if let Some(v) = trimmed.strip_prefix("rules:") {
-                    it.opt_rules = unquote_yaml_val(v);
-                }
-                continue;
-            } else {
-                option_indent = None;
-            }
-        }
-        if trimmed == "option:" {
-            option_indent = Some(indent);
-        } else if let Some(v) = trimmed.strip_prefix("uid:") {
-            it.uid = unquote_yaml_val(v);
-        } else if let Some(v) = trimmed.strip_prefix("file:") {
-            it.file = unquote_yaml_val(v);
-        }
-    }
-    if let Some(it) = cur.take() {
-        items.push(it);
-    }
-
-    let uid_to_file: HashMap<String, String> = items
-        .iter()
-        .filter(|i| !i.uid.is_empty() && !i.file.is_empty())
-        .map(|i| (i.uid.clone(), i.file.clone()))
-        .collect();
+    type CachedNames = (Option<String>, Option<String>, Option<String>);
+    static CACHE: OnceLock<Mutex<Option<(PathBuf, Option<sys_fast::FileStamp>, CachedNames)>>> =
+        OnceLock::new();
+    let profiles_yaml = dir.join("profiles.yaml");
+    let stamp = sys_fast::file_stamp(&profiles_yaml);
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
 
     let profiles_dir = dir.join("profiles");
-    let safe_join = |fname: &str| -> Option<PathBuf> {
+    let safe_join = |fname: Option<&str>| -> Option<PathBuf> {
+        let fname = fname?;
         if fname.is_empty() || fname.contains('/') || fname.contains("..") {
             return None;
         }
@@ -1308,18 +1323,115 @@ fn parse_clash_current_override_paths(dir: &Path) -> ClashCurrentOverridePaths {
         p.is_file().then_some(p)
     };
 
-    if let Some(active) = items.iter().find(|i| i.uid == cur_uid) {
-        if let Some(f) = uid_to_file.get(&active.opt_proxies) {
-            out.proxies_file = safe_join(f);
-        }
-        if let Some(f) = uid_to_file.get(&active.opt_groups) {
-            out.groups_file = safe_join(f);
-        }
-        if let Some(f) = uid_to_file.get(&active.opt_rules) {
-            out.rules_file = safe_join(f);
+    if let Ok(guard) = cache.lock() {
+        if let Some((ref cached_dir, cached_stamp, (ref pf, ref gf, ref rf))) = *guard {
+            if cached_dir == dir && cached_stamp == stamp {
+                return ClashCurrentOverridePaths {
+                    proxies_file: safe_join(pf.as_deref()),
+                    groups_file: safe_join(gf.as_deref()),
+                    rules_file: safe_join(rf.as_deref()),
+                };
+            }
         }
     }
-    out
+
+    let mut names: CachedNames = (None, None, None);
+    if let Ok(raw) = fs::read_to_string(&profiles_yaml) {
+        if let Some(cur_uid) = parse_yaml_top_scalar(&raw, "current") {
+            #[derive(Default)]
+            struct Item {
+                uid: String,
+                file: String,
+                opt_proxies: String,
+                opt_groups: String,
+                opt_rules: String,
+            }
+            let mut items: Vec<Item> = Vec::new();
+            let mut cur: Option<Item> = None;
+            let mut item_indent: usize = 0;
+            let mut option_indent: Option<usize> = None;
+
+            for raw_line in raw.lines() {
+                let line = raw_line.trim_end_matches('\r');
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let indent = line.len() - line.trim_start().len();
+
+                if let Some(rest) = trimmed.strip_prefix("- ") {
+                    if let Some(it) = cur.take() {
+                        items.push(it);
+                    }
+                    item_indent = indent;
+                    option_indent = None;
+                    let mut it = Item::default();
+                    if let Some(v) = rest.trim().strip_prefix("uid:") {
+                        it.uid = unquote_yaml_val(v);
+                    } else if let Some(v) = rest.trim().strip_prefix("file:") {
+                        it.file = unquote_yaml_val(v);
+                    }
+                    cur = Some(it);
+                    continue;
+                }
+                let Some(ref mut it) = cur else {
+                    continue;
+                };
+                if indent <= item_indent {
+                    if let Some(done) = cur.take() {
+                        items.push(done);
+                    }
+                    option_indent = None;
+                    continue;
+                }
+                if let Some(opt_ind) = option_indent {
+                    if indent > opt_ind {
+                        if let Some(v) = trimmed.strip_prefix("proxies:") {
+                            it.opt_proxies = unquote_yaml_val(v);
+                        } else if let Some(v) = trimmed.strip_prefix("groups:") {
+                            it.opt_groups = unquote_yaml_val(v);
+                        } else if let Some(v) = trimmed.strip_prefix("rules:") {
+                            it.opt_rules = unquote_yaml_val(v);
+                        }
+                        continue;
+                    } else {
+                        option_indent = None;
+                    }
+                }
+                if trimmed == "option:" {
+                    option_indent = Some(indent);
+                } else if let Some(v) = trimmed.strip_prefix("uid:") {
+                    it.uid = unquote_yaml_val(v);
+                } else if let Some(v) = trimmed.strip_prefix("file:") {
+                    it.file = unquote_yaml_val(v);
+                }
+            }
+            if let Some(it) = cur.take() {
+                items.push(it);
+            }
+
+            let uid_to_file: HashMap<String, String> = items
+                .iter()
+                .filter(|i| !i.uid.is_empty() && !i.file.is_empty())
+                .map(|i| (i.uid.clone(), i.file.clone()))
+                .collect();
+
+            if let Some(active) = items.iter().find(|i| i.uid == cur_uid) {
+                names.0 = uid_to_file.get(&active.opt_proxies).cloned();
+                names.1 = uid_to_file.get(&active.opt_groups).cloned();
+                names.2 = uid_to_file.get(&active.opt_rules).cloned();
+            }
+        }
+    }
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((dir.to_path_buf(), stamp, names.clone()));
+    }
+    ClashCurrentOverridePaths {
+        proxies_file: safe_join(names.0.as_deref()),
+        groups_file: safe_join(names.1.as_deref()),
+        rules_file: safe_join(names.2.as_deref()),
+    }
 }
 
 /// Extract member proxy names of the `Antigravity` proxy group from a Clash YAML file.
@@ -1658,108 +1770,155 @@ pub fn clash_proxy_to_hub_node(
     })
 }
 
+#[derive(Clone)]
+struct CachedAgRawLogins {
+    stamps: [Option<FileStamp>; 5],
+    cli_model: Option<String>,
+    records: Vec<(String, Vec<String>, Option<String>)>,
+}
+
 /// Read-only discovery of all locally logged-in Antigravity / Gemini accounts on this Mac.
 /// NEVER returns or logs OAuth tokens — only masked email, deterministic hash, source labels & model.
 pub fn discover_local_antigravity_logins(state: &AppState) -> Vec<DiscoveredAntigravityLogin> {
     let home = home_dir();
-    let cli_model = fs::read_to_string(home.join(".gemini").join("antigravity-cli").join("settings.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(|s| s.trim().to_string()))
-        .filter(|s| !s.is_empty());
-
-    struct AccRecord {
-        email: String,
-        sources: Vec<String>,
-        auth_method: Option<String>,
-    }
-    let mut by_email: HashMap<String, AccRecord> = HashMap::new();
-    let mut order: Vec<String> = Vec::new();
-
-    let mut add = |raw_email: &str, source: &str, auth_method: Option<String>| {
-        let email = raw_email.trim().to_ascii_lowercase();
-        if email.is_empty() || !email.contains('@') || email.len() > 160 {
-            return;
-        }
-        let rec = by_email.entry(email.clone()).or_insert_with(|| {
-            order.push(email.clone());
-            AccRecord {
-                email: email.clone(),
-                sources: Vec::new(),
-                auth_method: None,
-            }
-        });
-        if !rec.sources.iter().any(|s| s == source) {
-            rec.sources.push(source.to_string());
-        }
-        if rec.auth_method.is_none() {
-            rec.auth_method = auth_method;
-        }
-    };
-
-    // 1. ~/.gemini/antigravity-cli/antigravity-oauth-token (id_token_email + auth_method ONLY)
+    let settings_path = home.join(".gemini").join("antigravity-cli").join("settings.json");
     let cli_tok = home
         .join(".gemini")
         .join("antigravity-cli")
         .join("antigravity-oauth-token");
-    if let Ok(raw) = fs::read_to_string(&cli_tok) {
-        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            let auth_method = v
-                .get("auth_method")
-                .and_then(|x| x.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            if let Some(em) = v.get("id_token_email").and_then(|x| x.as_str()) {
-                add(em, "agy CLI", auth_method);
-            }
-        }
-    }
-
-    // 2. ~/Library/Application Support/Antigravity/app_storage.json
     let desktop_storage = home
         .join("Library")
         .join("Application Support")
         .join("Antigravity")
         .join("app_storage.json");
-    if let Ok(raw) = fs::read_to_string(&desktop_storage) {
-        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            if let Some(em) = v
-                .get("agy.onboarding.lastLoginUsername")
-                .and_then(|x| x.as_str())
-            {
-                add(em, "Antigravity Desktop", None);
+    let magpie_logins = magpie_config_dir().join("logins.json");
+    let gemini_accounts = home.join(".gemini").join("google_accounts.json");
+
+    let stamps = [
+        file_stamp(&settings_path),
+        file_stamp(&cli_tok),
+        file_stamp(&desktop_storage),
+        file_stamp(&magpie_logins),
+        file_stamp(&gemini_accounts),
+    ];
+
+    static LOGIN_CACHE: OnceLock<Mutex<Option<CachedAgRawLogins>>> = OnceLock::new();
+    let lock = LOGIN_CACHE.get_or_init(|| Mutex::new(None));
+    let cached = lock
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().filter(|c| c.stamps == stamps).cloned());
+
+    let raw_data = if let Some(hit) = cached {
+        hit
+    } else {
+        let cli_model = fs::read_to_string(&settings_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| {
+                v.get("model")
+                    .and_then(|m| m.as_str())
+                    .map(|s| s.trim().to_string())
+            })
+            .filter(|s| !s.is_empty());
+
+        struct AccRecord {
+            email: String,
+            sources: Vec<String>,
+            auth_method: Option<String>,
+        }
+        let mut by_email: HashMap<String, AccRecord> = HashMap::new();
+        let mut order: Vec<String> = Vec::new();
+
+        let mut add = |raw_email: &str, source: &str, auth_method: Option<String>| {
+            let email = raw_email.trim().to_ascii_lowercase();
+            if email.is_empty() || !email.contains('@') || email.len() > 160 {
+                return;
+            }
+            let rec = by_email.entry(email.clone()).or_insert_with(|| {
+                order.push(email.clone());
+                AccRecord {
+                    email: email.clone(),
+                    sources: Vec::new(),
+                    auth_method: None,
+                }
+            });
+            if !rec.sources.iter().any(|s| s == source) {
+                rec.sources.push(source.to_string());
+            }
+            if rec.auth_method.is_none() {
+                rec.auth_method = auth_method;
+            }
+        };
+
+        // 1. ~/.gemini/antigravity-cli/antigravity-oauth-token (id_token_email + auth_method ONLY)
+        if let Ok(raw) = fs::read_to_string(&cli_tok) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                let auth_method = v
+                    .get("auth_method")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if let Some(em) = v.get("id_token_email").and_then(|x| x.as_str()) {
+                    add(em, "agy CLI", auth_method);
+                }
             }
         }
-    }
 
-    // 3. ~/.config/magpie/logins.json (plugin:agy-cli / antigravity / gemini)
-    let magpie_logins = magpie_config_dir().join("logins.json");
-    if let Ok(raw) = fs::read_to_string(&magpie_logins) {
-        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) {
-            for it in items {
-                let agent = it
-                    .get("agent")
+        // 2. ~/Library/Application Support/Antigravity/app_storage.json
+        if let Ok(raw) = fs::read_to_string(&desktop_storage) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(em) = v
+                    .get("agy.onboarding.lastLoginUsername")
                     .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if agent.contains("agy") || agent.contains("antigravity") || agent == "gemini" {
-                    if let Some(u) = it.get("user").and_then(|x| x.as_str()) {
-                        add(u, "Magpie", None);
+                {
+                    add(em, "Antigravity Desktop", None);
+                }
+            }
+        }
+
+        // 3. ~/.config/magpie/logins.json (plugin:agy-cli / antigravity / gemini)
+        if let Ok(raw) = fs::read_to_string(&magpie_logins) {
+            if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) {
+                for it in items {
+                    let agent = it
+                        .get("agent")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if agent.contains("agy") || agent.contains("antigravity") || agent == "gemini" {
+                        if let Some(u) = it.get("user").and_then(|x| x.as_str()) {
+                            add(u, "Magpie", None);
+                        }
                     }
                 }
             }
         }
-    }
 
-    // 4. ~/.gemini/google_accounts.json (Gemini CLI standard account registry if present)
-    let gemini_accounts = home.join(".gemini").join("google_accounts.json");
-    if let Ok(raw) = fs::read_to_string(&gemini_accounts) {
-        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            if let Some(active) = v.get("active").and_then(|x| x.as_str()) {
-                add(active, "Gemini CLI", None);
+        // 4. ~/.gemini/google_accounts.json (Gemini CLI standard account registry if present)
+        if let Ok(raw) = fs::read_to_string(&gemini_accounts) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(active) = v.get("active").and_then(|x| x.as_str()) {
+                    add(active, "Gemini CLI", None);
+                }
             }
         }
-    }
+
+        let records: Vec<(String, Vec<String>, Option<String>)> = order
+            .into_iter()
+            .filter_map(|em| by_email.remove(&em))
+            .map(|r| (r.email, r.sources, r.auth_method))
+            .collect();
+        let computed = CachedAgRawLogins {
+            stamps,
+            cli_model,
+            records,
+        };
+        if let Ok(mut g) = lock.lock() {
+            *g = Some(computed.clone());
+        }
+        computed
+    };
 
     let ag_accounts: Vec<&ServiceAccount> = state
         .service_accounts
@@ -1767,12 +1926,12 @@ pub fn discover_local_antigravity_logins(state: &AppState) -> Vec<DiscoveredAnti
         .filter(|a| a.provider == ServiceProvider::Antigravity)
         .collect();
 
-    order
+    raw_data
+        .records
         .into_iter()
-        .filter_map(|em| by_email.remove(&em))
-        .map(|rec| {
-            let hash = magpie_claude_dir_hash(&rec.email);
-            let masked = mask_email(&rec.email);
+        .map(|(email, sources, auth_method)| {
+            let hash = magpie_claude_dir_hash(&email);
+            let masked = mask_email(&email);
             let matched_account_id = ag_accounts
                 .iter()
                 .find(|a| {
@@ -1782,7 +1941,7 @@ pub fn discover_local_antigravity_logins(state: &AppState) -> Vec<DiscoveredAnti
                             .as_deref()
                             .map(|n| {
                                 let nl = n.to_ascii_lowercase();
-                                nl.contains(&rec.email) || nl.contains(&masked.to_ascii_lowercase())
+                                nl.contains(&email) || nl.contains(&masked.to_ascii_lowercase())
                             })
                             .unwrap_or(false)
                 })
@@ -1791,9 +1950,9 @@ pub fn discover_local_antigravity_logins(state: &AppState) -> Vec<DiscoveredAnti
             DiscoveredAntigravityLogin {
                 email_masked: masked,
                 email_hash: hash,
-                sources: rec.sources,
-                auth_method: rec.auth_method,
-                cli_model: cli_model.clone(),
+                sources,
+                auth_method,
+                cli_model: raw_data.cli_model.clone(),
                 matched_account_id,
             }
         })
@@ -1886,15 +2045,31 @@ pub fn discover_existing_antigravity(
     mihomo_group_now: Option<&str>,
     mihomo_group_all: &[String],
 ) -> ExistingAntigravityDiscovery {
-    let logins = discover_local_antigravity_logins(state);
-    let switch_script_detected = detect_switch_antigravity_script();
-
     let (parsed_proxies, group_members, existing_clash_rules) =
         if dir.join("profiles.yaml").is_file() {
             collect_clash_antigravity_proxies(dir, runtime_yaml, mihomo_group_all)
         } else {
             (Vec::new(), Vec::new(), Vec::new())
         };
+    build_existing_antigravity_discovery_from_parts(
+        state,
+        &parsed_proxies,
+        &group_members,
+        &existing_clash_rules,
+        mihomo_group_now,
+    )
+}
+
+fn build_existing_antigravity_discovery_from_parts(
+    state: &AppState,
+    parsed_proxies: &[ParsedClashProxy],
+    group_members: &[String],
+    existing_clash_rules: &[String],
+    mihomo_group_now: Option<&str>,
+) -> ExistingAntigravityDiscovery {
+    let logins = discover_local_antigravity_logins(state);
+    let switch_script_detected = detect_switch_antigravity_script();
+    let existing_clash_rules = existing_clash_rules.to_vec();
 
     // Determine currently active legacy Clash selection (ignoring our own Antigravity-Hub, DIRECT, REJECT)
     let legacy_clash_current_proxy = mihomo_group_now
@@ -1917,7 +2092,7 @@ pub fn discover_existing_antigravity(
     let mut current_matched_exit_ip: Option<String> = None;
     let mut current_clash_dialer_proxy: Option<String> = None;
 
-    for cp in &parsed_proxies {
+    for cp in parsed_proxies {
         let matched = match_clash_proxy_to_hub_node(cp, &state.nodes);
         if matched.is_none() {
             unimported_clash_node_count += 1;
@@ -2269,11 +2444,7 @@ pub fn adopt_existing_antigravity_into_state(
 }
 
 fn detect_clash_verge_running() -> bool {
-    Command::new("pgrep")
-        .args(["-x", "clash-verge"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    sys_fast::has_exact_process_name("clash-verge")
 }
 
 fn find_antigravity_app_installed() -> bool {
@@ -2294,27 +2465,17 @@ fn find_agy_cli_installed() -> bool {
 }
 
 pub fn detect_running_antigravity_pids() -> (Vec<u32>, Vec<u32>) {
+    let snap = sys_fast::process_snapshot();
     let mut desktop = Vec::new();
-    if let Ok(out) = Command::new("pgrep")
-        .args(["-f", "/Antigravity.app/Contents/"])
-        .output()
-    {
-        if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if let Ok(pid) = line.trim().parse::<u32>() {
-                    desktop.push(pid);
-                }
-            }
-        }
-    }
     let mut cli = Vec::new();
-    if let Ok(out) = Command::new("pgrep").args(["-x", "agy"]).output() {
-        if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if let Ok(pid) = line.trim().parse::<u32>() {
-                    cli.push(pid);
-                }
-            }
+    for (pid, cmd) in snap.iter() {
+        if cmd.contains("/Antigravity.app/Contents/") {
+            desktop.push(*pid);
+        }
+        let exe = cmd.split_whitespace().next().unwrap_or("");
+        let base = exe.rsplit('/').next().unwrap_or(exe);
+        if base == "agy" {
+            cli.push(*pid);
         }
     }
     desktop.sort_unstable();
@@ -2322,6 +2483,32 @@ pub fn detect_running_antigravity_pids() -> (Vec<u32>, Vec<u32>) {
     cli.sort_unstable();
     cli.dedup();
     (desktop, cli)
+}
+
+#[derive(Clone)]
+struct CachedAgClashDiskData {
+    key: (
+        PathBuf,
+        Option<u16>,
+        Vec<String>,
+        Vec<String>,
+        Option<FileStamp>, // profiles.yaml
+        Option<FileStamp>, // config.yaml
+        Option<FileStamp>, // clash-verge.yaml
+        Vec<(PathBuf, Option<FileStamp>)>, // scripts
+        Vec<(PathBuf, Option<FileStamp>)>, // overrides
+        Vec<String>, // mihomo_group_all
+    ),
+    total_script_count: usize,
+    injected_script_count: usize,
+    script_injected: bool,
+    clash_mode: String,
+    find_process_mode: Option<String>,
+    tun_enabled: Option<bool>,
+    runtime_effective: bool,
+    parsed_proxies: Vec<ParsedClashProxy>,
+    group_members: Vec<String>,
+    existing_clash_rules: Vec<String>,
 }
 
 pub fn inspect_antigravity_clash_status(state: &AppState) -> AntigravityClashStatus {
@@ -2388,75 +2575,162 @@ pub fn inspect_antigravity_clash_status(state: &AppState) -> AntigravityClashSta
         return st;
     }
 
-    let expected_rules = antigravity_rules(&state.antigravity.extra_process_names);
-    let expected_block = gateway_port.map(|p| {
-        build_clash_antigravity_block(
-            p,
-            &state.antigravity.extra_process_names,
-            &direct_node_exclude_cidrs(state),
-        )
+    // Query mihomo group first via fast native UnixSocket HTTP (~0.5ms) with 1.5s short TTL cache
+    static MIHOMO_AG_CACHE: OnceLock<Mutex<Option<(Instant, bool, Option<String>, Vec<String>)>>> =
+        OnceLock::new();
+    let mihomo_lock = MIHOMO_AG_CACHE.get_or_init(|| Mutex::new(None));
+    let mihomo_cached = mihomo_lock.lock().ok().and_then(|g| {
+        g.as_ref()
+            .filter(|(at, _, _, _)| at.elapsed() < Duration::from_millis(1500))
+            .map(|(_, reach, now, all)| (*reach, now.clone(), all.clone()))
     });
+    if let Some((reach, now, all)) = mihomo_cached {
+        st.mihomo_api_reachable = reach;
+        st.mihomo_group_now = now;
+        st.mihomo_group_all = all;
+    } else {
+        let (ep, secret) = find_mihomo_endpoint_and_secret(&dir, None);
+        if let Some(ref endpoint) = ep {
+            if let Some((now, all)) = query_mihomo_antigravity_group(endpoint, &secret) {
+                st.mihomo_api_reachable = true;
+                st.mihomo_group_now = now;
+                st.mihomo_group_all = all;
+            }
+        }
+        if let Ok(mut g) = mihomo_lock.lock() {
+            *g = Some((
+                Instant::now(),
+                st.mihomo_api_reachable,
+                st.mihomo_group_now.clone(),
+                st.mihomo_group_all.clone(),
+            ));
+        }
+    }
 
+    // File-stamp-gated cache for multi-MB clash-verge.yaml / profiles.yaml / Script.js / overrides!
+    static DISK_CACHE: OnceLock<Mutex<Option<CachedAgClashDiskData>>> = OnceLock::new();
+    let profiles_stamp = file_stamp(&dir.join("profiles.yaml"));
+    let config_stamp = file_stamp(&dir.join("config.yaml"));
+    let runtime_stamp = file_stamp(&dir.join("clash-verge.yaml"));
     let scripts: Vec<PathBuf> = verge_script_files(&dir)
         .into_iter()
         .filter(|p| p.is_file())
         .collect();
-    st.total_script_count = scripts.len();
-    let global = dir.join("profiles").join("Script.js");
-    if let Some(ref blk) = expected_block {
-        for p in &scripts {
-            let content = fs::read_to_string(p).unwrap_or_default();
-            if script_has_current_antigravity(&content, blk) {
-                st.injected_script_count += 1;
-                if p == &global {
-                    st.script_injected = true;
+    let script_stamps: Vec<(PathBuf, Option<FileStamp>)> =
+        scripts.iter().map(|p| (p.clone(), file_stamp(p))).collect();
+    let overrides = parse_clash_current_override_paths(&dir);
+    let mut override_stamps: Vec<(PathBuf, Option<FileStamp>)> = Vec::new();
+    for opt_p in [
+        &overrides.groups_file,
+        &overrides.proxies_file,
+        &overrides.rules_file,
+    ] {
+        if let Some(p) = opt_p {
+            override_stamps.push((p.clone(), file_stamp(p)));
+        }
+    }
+    let direct_cidrs = direct_node_exclude_cidrs(state);
+    let cache_key = (
+        dir.clone(),
+        gateway_port,
+        state.antigravity.extra_process_names.clone(),
+        direct_cidrs.clone(),
+        profiles_stamp,
+        config_stamp,
+        runtime_stamp,
+        script_stamps,
+        override_stamps,
+        st.mihomo_group_all.clone(),
+    );
+
+    let disk_lock = DISK_CACHE.get_or_init(|| Mutex::new(None));
+    let cached_disk = disk_lock
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().filter(|c| c.key == cache_key).cloned());
+
+    let disk_data = if let Some(hit) = cached_disk {
+        hit
+    } else {
+        let expected_rules = antigravity_rules(&state.antigravity.extra_process_names);
+        let expected_block = gateway_port.map(|p| {
+            build_clash_antigravity_block(p, &state.antigravity.extra_process_names, &direct_cidrs)
+        });
+        let global = dir.join("profiles").join("Script.js");
+        let mut injected_script_count = 0usize;
+        let mut script_injected = false;
+        if let Some(ref blk) = expected_block {
+            for p in &scripts {
+                let content = fs::read_to_string(p).unwrap_or_default();
+                if script_has_current_antigravity(&content, blk) {
+                    injected_script_count += 1;
+                    if p == &global {
+                        script_injected = true;
+                    }
                 }
             }
         }
-    }
-
-    let runtime_yaml = fs::read_to_string(dir.join("clash-verge.yaml")).ok();
-    st.clash_mode = fs::read_to_string(dir.join("config.yaml"))
-        .ok()
-        .and_then(|y| parse_clash_mode(&y))
-        .or_else(|| runtime_yaml.as_deref().and_then(parse_clash_mode))
-        .unwrap_or_else(|| "rule".to_string());
-    st.find_process_mode = runtime_yaml
-        .as_deref()
-        .and_then(|y| parse_yaml_top_scalar(y, "find-process-mode"))
-        .or_else(|| {
-            fs::read_to_string(dir.join("config.yaml"))
-                .ok()
-                .and_then(|y| parse_yaml_top_scalar(&y, "find-process-mode"))
-        });
-    st.tun_enabled = parse_clash_tun_enabled(&dir, runtime_yaml.as_deref());
-
-    if let Some(ref yaml) = runtime_yaml {
-        st.runtime_effective =
+        let runtime_yaml = fs::read_to_string(dir.join("clash-verge.yaml")).ok();
+        let config_yaml = fs::read_to_string(dir.join("config.yaml")).ok();
+        let clash_mode = config_yaml
+            .as_deref()
+            .and_then(parse_clash_mode)
+            .or_else(|| runtime_yaml.as_deref().and_then(parse_clash_mode))
+            .unwrap_or_else(|| "rule".to_string());
+        let find_process_mode = runtime_yaml
+            .as_deref()
+            .and_then(|y| parse_yaml_top_scalar(y, "find-process-mode"))
+            .or_else(|| {
+                config_yaml
+                    .as_deref()
+                    .and_then(|y| parse_yaml_top_scalar(y, "find-process-mode"))
+            });
+        let tun_enabled =
+            parse_clash_tun_enabled_with_cfg(&dir, config_yaml.as_deref(), runtime_yaml.as_deref());
+        let runtime_effective = runtime_yaml.as_deref().is_some_and(|yaml| {
             runtime_yaml_has_antigravity(yaml, gateway_port, &expected_rules)
-                && st.clash_mode == "rule"
-                && st
-                    .find_process_mode
+                && clash_mode == "rule"
+                && find_process_mode
                     .as_deref()
                     .map(|m| !m.eq_ignore_ascii_case("off"))
-                    .unwrap_or(true);
-    }
+                    .unwrap_or(true)
+        });
+        let (parsed_proxies, group_members, existing_clash_rules) =
+            collect_clash_antigravity_proxies(&dir, runtime_yaml.as_deref(), &st.mihomo_group_all);
 
-    let (ep, secret) = find_mihomo_endpoint_and_secret(&dir, runtime_yaml.as_deref());
-    if let Some(ref endpoint) = ep {
-        if let Some((now, all)) = query_mihomo_antigravity_group(endpoint, &secret) {
-            st.mihomo_api_reachable = true;
-            st.mihomo_group_now = now;
-            st.mihomo_group_all = all;
+        let computed = CachedAgClashDiskData {
+            key: cache_key,
+            total_script_count: scripts.len(),
+            injected_script_count,
+            script_injected,
+            clash_mode,
+            find_process_mode,
+            tun_enabled,
+            runtime_effective,
+            parsed_proxies,
+            group_members,
+            existing_clash_rules,
+        };
+        if let Ok(mut g) = disk_lock.lock() {
+            *g = Some(computed.clone());
         }
-    }
+        computed
+    };
 
-    st.discovery = discover_existing_antigravity(
+    st.total_script_count = disk_data.total_script_count;
+    st.injected_script_count = disk_data.injected_script_count;
+    st.script_injected = disk_data.script_injected;
+    st.clash_mode = disk_data.clash_mode;
+    st.find_process_mode = disk_data.find_process_mode;
+    st.tun_enabled = disk_data.tun_enabled;
+    st.runtime_effective = disk_data.runtime_effective;
+
+    st.discovery = build_existing_antigravity_discovery_from_parts(
         state,
-        &dir,
-        runtime_yaml.as_deref(),
+        &disk_data.parsed_proxies,
+        &disk_data.group_members,
+        &disk_data.existing_clash_rules,
         st.mihomo_group_now.as_deref(),
-        &st.mihomo_group_all,
     );
 
     st.detail = if !st.clash_routing_enabled {
@@ -2707,41 +2981,49 @@ pub fn restart_clash_verge_and_verify(state: &AppState) -> Result<ActionFeedback
     let runtime_path = dir.join("clash-verge.yaml");
     let wait_deadline = Instant::now() + Duration::from_secs(24);
     let mut verified_yaml = false;
+    let mut last_rt_stamp: Option<FileStamp> = None;
+    let mut poll_ms = 150u64;
     while Instant::now() < wait_deadline {
-        if !crate::installer::find_running_clash_verge_gui_processes()
-            .iter()
-            .any(|(p, _)| *p == handle.new_pid)
-        {
+        if !sys_fast::pid_exists(handle.new_pid) {
             return Err("Clash Verge 在启动加载配置期间异常退出，请手动打开 Clash Verge 查看报错。".into());
         }
-        if let Ok(yaml) = fs::read_to_string(&runtime_path) {
-            if !state.antigravity.clash_routing_enabled {
-                verified_yaml = !yaml.contains(AG_PROXY_NAME);
-                if verified_yaml {
+        let cur_stamp = file_stamp(&runtime_path);
+        if cur_stamp.is_some() && cur_stamp != last_rt_stamp {
+            last_rt_stamp = cur_stamp;
+            if let Ok(yaml) = fs::read_to_string(&runtime_path) {
+                if !state.antigravity.clash_routing_enabled {
+                    verified_yaml = !yaml.contains(AG_PROXY_NAME);
+                    if verified_yaml {
+                        break;
+                    }
+                } else if runtime_yaml_has_antigravity(
+                    &yaml,
+                    state.antigravity.gateway_port,
+                    &expected_rules,
+                ) {
+                    verified_yaml = true;
                     break;
                 }
-            } else if runtime_yaml_has_antigravity(
-                &yaml,
-                state.antigravity.gateway_port,
-                &expected_rules,
-            ) {
-                verified_yaml = true;
-                break;
             }
         }
-        std::thread::sleep(Duration::from_millis(700));
+        std::thread::sleep(Duration::from_millis(poll_ms));
+        poll_ms = (poll_ms + 75).min(400);
     }
 
     if state.antigravity.clash_routing_enabled {
         // Poll mihomo socket briefly and force Antigravity group -> Antigravity-Hub
         let sock_deadline = Instant::now() + Duration::from_secs(10);
+        let mut delay_ms = 150u64;
         while Instant::now() < sock_deadline {
             if select_antigravity_hub_via_mihomo_api(&dir) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            delay_ms = (delay_ms + 100).min(400);
         }
     }
+    invalidate_clash_detour_health_cache();
+    sys_fast::invalidate_process_cache();
 
     let st = inspect_antigravity_clash_status(state);
     if !state.antigravity.clash_routing_enabled {
@@ -2774,30 +3056,17 @@ pub fn restart_clash_verge_and_verify(state: &AppState) -> Result<ActionFeedback
     }
 }
 
-/// Inspect active isolated Chrome processes strictly belonging to `acc.chrome_profile_dir`.
-pub fn get_service_account_chrome_pids(acc: &ServiceAccount) -> Vec<u32> {
+fn get_service_account_chrome_pids_with_snapshot(
+    acc: &ServiceAccount,
+    proc_snap: &[(u32, String)],
+) -> Vec<u32> {
     let mut chrome_pids = Vec::new();
     if let Some(chrome_dir) = acc.chrome_profile_dir.as_deref() {
         if !chrome_dir.is_empty() {
             let needle = format!("--user-data-dir={chrome_dir}");
-            if let Ok(out) = Command::new("pgrep").args(["-f", "--", &needle]).output() {
-                if out.status.success() {
-                    for line in String::from_utf8_lossy(&out.stdout).lines() {
-                        if let Ok(pid) = line.trim().parse::<u32>() {
-                            if let Ok(ps) = Command::new("ps")
-                                .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
-                                .output()
-                            {
-                                let cmd = String::from_utf8_lossy(&ps.stdout);
-                                if cmd.contains(&needle)
-                                    && !cmd.contains("--type=")
-                                    && !cmd.contains("pgrep")
-                                {
-                                    chrome_pids.push(pid);
-                                }
-                            }
-                        }
-                    }
+            for (pid, cmd) in proc_snap {
+                if cmd.contains(&needle) && !cmd.contains("--type=") && !cmd.contains("pgrep") {
+                    chrome_pids.push(*pid);
                 }
             }
         }
@@ -2807,27 +3076,18 @@ pub fn get_service_account_chrome_pids(acc: &ServiceAccount) -> Vec<u32> {
     chrome_pids
 }
 
+/// Inspect active isolated Chrome processes strictly belonging to `acc.chrome_profile_dir`.
+pub fn get_service_account_chrome_pids(acc: &ServiceAccount) -> Vec<u32> {
+    let snap = sys_fast::process_snapshot();
+    get_service_account_chrome_pids_with_snapshot(acc, &snap)
+}
+
 pub fn terminate_service_account_chrome(acc: &ServiceAccount) -> Result<usize, String> {
-    let pids = get_service_account_chrome_pids(acc);
+    let snap = sys_fast::process_snapshot_fresh();
+    let pids = get_service_account_chrome_pids_with_snapshot(acc, &snap);
     let count = pids.len();
-    for pid in &pids {
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .output();
-    }
     if !pids.is_empty() {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            if get_service_account_chrome_pids(acc).is_empty() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(120));
-        }
-        for pid in get_service_account_chrome_pids(acc) {
-            let _ = Command::new("kill")
-                .args(["-KILL", &pid.to_string()])
-                .output();
-        }
+        sys_fast::terminate_pids_gracefully(&pids, Duration::from_secs(3));
     }
     if let Some(chrome_dir) = acc.chrome_profile_dir.as_deref() {
         let cd = Path::new(chrome_dir);
@@ -3070,6 +3330,8 @@ pub fn get_service_accounts_runtime_info(
         }
     }
 
+    let proc_snap = sys_fast::process_snapshot();
+
     state
         .service_accounts
         .iter()
@@ -3126,7 +3388,7 @@ pub fn get_service_accounts_runtime_info(
                 is_active,
                 ip_conflict_with: conflicts,
                 shared_with_other_providers: shared_others,
-                active_chrome_pids: get_service_account_chrome_pids(sa),
+                active_chrome_pids: get_service_account_chrome_pids_with_snapshot(sa, &proc_snap),
             }
         })
         .collect()

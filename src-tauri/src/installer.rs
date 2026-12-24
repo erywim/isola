@@ -32,6 +32,7 @@ use crate::storage::{
     home_dir, hub_root, inspect_legacy_environment, is_port_listening, lulu_rules_path,
     shim_bin_path, singbox_bin_path, singbox_config_path,
 };
+use crate::sys_fast::{self, file_stamp, FileStamp};
 
 const LAUNCH_AGENT_LABEL: &str = "local.claude-proxy-hub.singbox";
 const OBJECTIVE_SEE_TEAM_ID: &str = "VBG97UB4TA";
@@ -62,10 +63,9 @@ fn little_snitch_app_path() -> Option<PathBuf> {
 }
 
 fn detect_firewall_extension() -> (bool, Option<String>) {
-    let Ok(o) = Command::new("systemextensionsctl").arg("list").output() else {
+    let Some(stdout) = sys_fast::systemextensionsctl_list_output() else {
         return (false, None);
     };
-    let stdout = String::from_utf8_lossy(&o.stdout);
     for line in stdout.lines() {
         if !line.contains("activated enabled") {
             continue;
@@ -78,6 +78,20 @@ fn detect_firewall_extension() -> (bool, Option<String>) {
         }
     }
     (false, None)
+}
+
+#[derive(Clone)]
+struct CachedLuluPlistInfo {
+    stamps: (Option<FileStamp>, Option<FileStamp>),
+    lulu_prefs_readable: bool,
+    lulu_rules_readable: bool,
+    lulu_disabled: Option<bool>,
+    lulu_passive_mode: Option<bool>,
+    claude_public_blocked: bool,
+    claude_loopback_allowed: bool,
+    claude_clash_ports_blocked: Vec<String>,
+    claude_desktop_blocked: bool,
+    singbox_rules_present: bool,
 }
 
 /// Strictly check macOS systemextensionsctl for LuLu or Little Snitch active network extension.
@@ -120,8 +134,30 @@ pub fn inspect_firewall_live_status() -> FirewallLiveStatus {
 
     let prefs_path = Path::new("/Library/Objective-See/LuLu/preferences.plist");
     let rules_path = Path::new("/Library/Objective-See/LuLu/rules.plist");
-    if !prefs_path.is_file() && !rules_path.is_file() {
+    let stamps = (file_stamp(prefs_path), file_stamp(rules_path));
+    if stamps.0.is_none() && stamps.1.is_none() {
         return status;
+    }
+
+    // Cache the JXA plist parse by exact (preferences.plist, rules.plist) FileStamps so
+    // we NEVER pay 200-600ms JavaScriptCore startup when LuLu's plists haven't changed!
+    static LULU_CACHE: OnceLock<Mutex<Option<CachedLuluPlistInfo>>> = OnceLock::new();
+    let lock = LULU_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = lock.lock() {
+        if let Some(ref c) = *g {
+            if c.stamps == stamps {
+                status.lulu_prefs_readable = c.lulu_prefs_readable;
+                status.lulu_rules_readable = c.lulu_rules_readable;
+                status.lulu_disabled = c.lulu_disabled;
+                status.lulu_passive_mode = c.lulu_passive_mode;
+                status.claude_public_blocked = c.claude_public_blocked;
+                status.claude_loopback_allowed = c.claude_loopback_allowed;
+                status.claude_clash_ports_blocked = c.claude_clash_ports_blocked.clone();
+                status.claude_desktop_blocked = c.claude_desktop_blocked;
+                status.singbox_rules_present = c.singbox_rules_present;
+                return status;
+            }
+        }
     }
 
     const JXA_LULU_INSPECT: &str = r#"
@@ -298,6 +334,20 @@ JSON.stringify(res);
         .get("singboxRulesPresent")
         .and_then(|x| x.as_bool())
         .unwrap_or(false);
+    if let Ok(mut g) = lock.lock() {
+        *g = Some(CachedLuluPlistInfo {
+            stamps,
+            lulu_prefs_readable: status.lulu_prefs_readable,
+            lulu_rules_readable: status.lulu_rules_readable,
+            lulu_disabled: status.lulu_disabled,
+            lulu_passive_mode: status.lulu_passive_mode,
+            claude_public_blocked: status.claude_public_blocked,
+            claude_loopback_allowed: status.claude_loopback_allowed,
+            claude_clash_ports_blocked: status.claude_clash_ports_blocked.clone(),
+            claude_desktop_blocked: status.claude_desktop_blocked,
+            singbox_rules_present: status.singbox_rules_present,
+        });
+    }
     status
 }
 
@@ -450,14 +500,11 @@ pub fn detect_magpie_running(base_url: Option<&str>) -> bool {
 }
 
 fn extract_localhost_port_from_scutil() -> Option<u16> {
-    let Ok(out) = Command::new("/usr/sbin/scutil").arg("--proxy").output() else {
-        return None;
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = sys_fast::scutil_proxy_output()?;
     let mut http_en = false;
     let mut https_en = false;
-    let mut http_host = String::new();
-    let mut https_host = String::new();
+    let mut http_host = "";
+    let mut https_host = "";
     let mut http_port: Option<u16> = None;
     let mut https_port: Option<u16> = None;
 
@@ -471,8 +518,8 @@ fn extract_localhost_port_from_scutil() -> Option<u16> {
         match key {
             "HTTPEnable" => http_en = val == "1",
             "HTTPSEnable" => https_en = val == "1",
-            "HTTPProxy" => http_host = val.to_string(),
-            "HTTPSProxy" => https_host = val.to_string(),
+            "HTTPProxy" => http_host = val,
+            "HTTPSProxy" => https_host = val,
             "HTTPPort" => http_port = val.parse().ok(),
             "HTTPSPort" => https_port = val.parse().ok(),
             _ => {}
@@ -553,19 +600,17 @@ pub fn detect_shadowed_claude_paths() -> Vec<String> {
     found
 }
 
-/// Detect local proxy ONLY for public GitHub / Chrome downloads (sing-box / LuLu / Chrome).
-/// Prefers our own running built-in sing-box first (zero-Clash!), then local Clash if present.
-/// NEVER used for Anthropic/claude.ai traffic!
-pub fn detect_github_download_proxy(state: &AppState) -> Option<String> {
-    if let Some(p) = detect_anthropic_proxy(state) {
-        return Some(p);
-    }
+/// Detect regular local proxy ONLY for public GitHub / Chrome downloads (sing-box / LuLu / Chrome).
+/// STRICTLY excludes claude-hub's own residential sing-box ports so expensive residential IP
+/// bandwidth is NEVER burned by bulk software downloads!
+pub fn detect_github_download_proxy(_state: &AppState) -> Option<String> {
     detect_clash_local().map(|port| format!("http://127.0.0.1:{port}"))
 }
 
-/// Detect ONLY a dedicated fail-closed sing-box proxy port safe for Anthropic / claude.ai!
-/// Never falls back to Clash/airport (7897/7890/6152) or direct!
-pub fn detect_anthropic_proxy(state: &AppState) -> Option<String> {
+fn detect_anthropic_proxy_with_legacy(
+    state: &AppState,
+    legacy: Option<&crate::models::LegacyEnvironmentInfo>,
+) -> Option<String> {
     for acc in &state.accounts {
         if acc.kind == AccountKind::Official && acc.node_id.is_some() {
             if let Some(port) = acc.local_port {
@@ -584,13 +629,26 @@ pub fn detect_anthropic_proxy(state: &AppState) -> Option<String> {
             }
         }
     }
-    let legacy = inspect_legacy_environment();
+    let owned;
+    let legacy = match legacy {
+        Some(l) => l,
+        None => {
+            owned = inspect_legacy_environment();
+            &owned
+        }
+    };
     if legacy.legacy_docker_running {
         if let Some(port) = legacy.legacy_port {
             return Some(format!("http://127.0.0.1:{port}"));
         }
     }
     None
+}
+
+/// Detect ONLY a dedicated fail-closed sing-box proxy port safe for Anthropic / claude.ai!
+/// Never falls back to Clash/airport (7897/7890/6152) or direct!
+pub fn detect_anthropic_proxy(state: &AppState) -> Option<String> {
+    detect_anthropic_proxy_with_legacy(state, None)
 }
 
 fn detect_user_shell_name() -> String {
@@ -755,7 +813,7 @@ pub(crate) fn validate_github_asset_url(raw: &str) -> Result<Url, String> {
     Ok(parsed)
 }
 
-fn validate_proxy_url(raw: &str) -> Result<String, String> {
+pub(crate) fn validate_proxy_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     let parsed = Url::parse(trimmed).map_err(|e| format!("代理地址格式无效 ({trimmed}): {e}"))?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
@@ -800,9 +858,9 @@ fn xml_escape(s: &str) -> String {
 /// Browsers, Magpie live listening, Shell/System Proxy & MCP, Docker/OrbStack, LaunchAgent).
 pub fn run_preflight(state: &AppState) -> PreflightReport {
     let mut items = Vec::new();
-    let anthropic_proxy = detect_anthropic_proxy(state);
-    let fw = inspect_firewall_live_status();
     let legacy_info = inspect_legacy_environment();
+    let anthropic_proxy = detect_anthropic_proxy_with_legacy(state, Some(&legacy_info));
+    let fw = inspect_firewall_live_status();
     let legacy_nodes_remaining = count_unimported_legacy_nodes(&state.nodes);
     let clash_port = detect_clash_local();
     let local_proxy_apps = detect_local_proxy_apps();
@@ -1278,7 +1336,7 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
         && pf_guard.active
         && browser_broker_loaded;
 
-    let detected_local_proxy = detect_github_download_proxy(state);
+    let detected_local_proxy = clash_port.map(|port| format!("http://127.0.0.1:{port}"));
 
     PreflightReport {
         items,
@@ -2615,8 +2673,13 @@ pub fn resolve_app_bundle_from_exe(exe: &Path) -> Option<PathBuf> {
 }
 
 pub fn current_app_bundle_path() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    resolve_app_bundle_from_exe(&exe)
+    static BUNDLE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    BUNDLE
+        .get_or_init(|| {
+            let exe = std::env::current_exe().ok()?;
+            resolve_app_bundle_from_exe(&exe)
+        })
+        .clone()
 }
 
 #[cfg(target_os = "macos")]
@@ -2793,7 +2856,23 @@ mod macos_tcc {
 pub fn check_app_management_permission_live() -> AppManagementAuthState {
     #[cfg(target_os = "macos")]
     {
-        macos_tcc::check_app_bundles_preflight()
+        // Only cache positive `Granted` results briefly (1.5s) so repeated status/preflight
+        // calls in the same poll cycle avoid redundant TCC Mach IPC, while Denied/Unknown
+        // stays uncached so newly granted permissions are picked up immediately.
+        static GRANTED_AT: OnceLock<std::sync::Mutex<Option<Instant>>> = OnceLock::new();
+        let cache = GRANTED_AT.get_or_init(|| std::sync::Mutex::new(None));
+        if let Ok(guard) = cache.lock() {
+            if let Some(at) = *guard {
+                if at.elapsed() < Duration::from_millis(1500) {
+                    return AppManagementAuthState::Granted;
+                }
+            }
+        }
+        let st = macos_tcc::check_app_bundles_preflight();
+        if let Ok(mut guard) = cache.lock() {
+            *guard = (st == AppManagementAuthState::Granted).then(Instant::now);
+        }
+        st
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -2902,21 +2981,16 @@ pub fn set_autostart_launch_agent(
     manager: &SingboxManager,
 ) -> Result<ActionFeedback, String> {
     let plist_path = launch_agent_path();
-    let uid = Command::new("id")
-        .arg("-u")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "501".to_string());
+    let uid = sys_fast::current_uid_str();
     let domain = format!("gui/{uid}");
     let service = format!("{domain}/{LAUNCH_AGENT_LABEL}");
 
     if !enable {
-        let was_running = manager.status(state).running;
+        let was_running = manager.is_running_fast();
         let _ = Command::new("launchctl")
             .args(["bootout", &service])
             .output();
+        sys_fast::invalidate_launchctl_cache();
         let _ = fs::remove_file(&plist_path);
         // Keep sing-box running detached in background so disabling boot autostart NEVER cuts off active Claude!
         if was_running {
@@ -2950,15 +3024,20 @@ pub fn set_autostart_launch_agent(
     }
     let sb_path = write_checked_live_config_and_sandbox(&bin, &cfg_val)?;
 
-    let was_running = manager.status(state).running;
+    let was_running = manager.is_running_fast();
     // Hand off cleanly from any detached/in-app sing-box process to macOS launchd
     manager.stop()?;
     let _ = Command::new("launchctl")
         .args(["bootout", &service])
         .output();
+    sys_fast::invalidate_launchctl_cache();
     let unload_deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
-    while std::time::Instant::now() < unload_deadline && is_launch_agent_loaded() {
-        std::thread::sleep(std::time::Duration::from_millis(80));
+    let mut unload_wait_ms = 25u64;
+    while std::time::Instant::now() < unload_deadline
+        && sys_fast::launchctl_service_info(LAUNCH_AGENT_LABEL, true).0
+    {
+        std::thread::sleep(std::time::Duration::from_millis(unload_wait_ms));
+        unload_wait_ms = (unload_wait_ms * 2).min(80);
     }
 
     if let Some(parent) = plist_path.parent() {
@@ -2985,6 +3064,7 @@ pub fn set_autostart_launch_agent(
             }
             format!("执行 launchctl bootstrap 失败: {e}")
         })?;
+    sys_fast::invalidate_launchctl_cache();
 
     if !boot.status.success() {
         let stderr = String::from_utf8_lossy(&boot.stderr).trim().to_string();
@@ -3013,16 +3093,20 @@ pub fn set_autostart_launch_agent(
         return Err(format!("注册 LaunchAgent 失败: {stderr}"));
     }
 
-    // Wait up to 3s for launchd-managed sing-box to come online
+    // Wait up to 3s for launchd-managed sing-box to come online (lightweight check, zero full status())
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut wait_ms = 30u64;
     while std::time::Instant::now() < deadline {
-        if is_launch_agent_loaded() && manager.status(state).running {
+        let (loaded, pid) = sys_fast::launchctl_service_info(LAUNCH_AGENT_LABEL, true);
+        if loaded && (pid.is_some() || manager.is_running_fast()) {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(120));
+        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+        wait_ms = (wait_ms * 2).min(100);
     }
+    sys_fast::invalidate_all_runtime_caches();
 
-    if is_launch_agent_disabled_by_system() || !is_launch_agent_loaded() {
+    if is_launch_agent_disabled_by_system() || !sys_fast::launchctl_service_info(LAUNCH_AGENT_LABEL, true).0 {
         let _ = open_login_items_settings();
         return Ok(ActionFeedback {
             ok: false,
@@ -3291,40 +3375,18 @@ fn parse_pf_status(text: &str) -> ParsedPfStatus {
     p
 }
 
-/// Unprivileged liveness probe: `nc -z` to the TEST-NET canary must be refused (pf `block return` RST).
+/// Unprivileged liveness probe: TCP connect to the TEST-NET canary must be refused
+/// immediately by kernel pf (`block return` -> RST -> `ErrorKind::ConnectionRefused`).
+/// Runs in-process in ~0.3ms (vs ~45ms spawning `/usr/bin/nc` + 40ms sleep loop).
 fn pf_canary_refused() -> bool {
-    let port = guard_spec::PF_CANARY_PORT.to_string();
-    let Ok(mut child) = Command::new("/usr/bin/nc")
-        .args(["-z", "-v", "-G", "2", "-w", "2", guard_spec::PF_CANARY_IP, &port])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    else {
+    let Ok(ip) = guard_spec::PF_CANARY_IP.parse::<std::net::IpAddr>() else {
         return false;
     };
-    let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(40)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-        }
+    let addr = std::net::SocketAddr::new(ip, guard_spec::PF_CANARY_PORT);
+    match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(600)) {
+        Err(e) => e.kind() == std::io::ErrorKind::ConnectionRefused,
+        Ok(_) => false,
     }
-    let Ok(out) = child.wait_with_output() else {
-        return false;
-    };
-    let text = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    )
-    .to_ascii_lowercase();
-    text.contains("refused")
 }
 
 /// Pure evaluation (unit-testable). The canary closure only runs when the installed files are current
@@ -3392,10 +3454,41 @@ fn evaluate_pf_guard_status(
 /// Installed guard.sh / anchor.conf / plist are byte-identical to what this app version generates
 /// (all world-readable). Catches old block ranges after an app update and tampered files.
 fn pf_guard_files_current() -> bool {
-    let same = |path: &str, want: String| fs::read(path).map(|b| b == want.as_bytes()).unwrap_or(false);
-    same(guard_spec::PF_GUARD_SCRIPT_FILE, pf_guard_script_text())
-        && same(guard_spec::PF_GUARD_ANCHOR_FILE, pf_guard_anchor_text())
-        && same(guard_spec::PF_GUARD_DAEMON_PLIST, pf_guard_plist_text())
+    static EXPECTED: OnceLock<(Vec<u8>, Vec<u8>, Vec<u8>)> = OnceLock::new();
+    static VERIFIED_CACHE: OnceLock<
+        Mutex<Option<((Option<FileStamp>, Option<FileStamp>, Option<FileStamp>), bool)>>,
+    > = OnceLock::new();
+
+    let stamps = (
+        file_stamp(Path::new(guard_spec::PF_GUARD_SCRIPT_FILE)),
+        file_stamp(Path::new(guard_spec::PF_GUARD_ANCHOR_FILE)),
+        file_stamp(Path::new(guard_spec::PF_GUARD_DAEMON_PLIST)),
+    );
+    if stamps.0.is_none() || stamps.1.is_none() || stamps.2.is_none() {
+        return false;
+    }
+    let lock = VERIFIED_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = lock.lock() {
+        if let Some((cached_stamps, ok)) = *g {
+            if cached_stamps == stamps {
+                return ok;
+            }
+        }
+    }
+    let (want_script, want_anchor, want_plist) = EXPECTED.get_or_init(|| {
+        (
+            pf_guard_script_text().into_bytes(),
+            pf_guard_anchor_text().into_bytes(),
+            pf_guard_plist_text().into_bytes(),
+        )
+    });
+    let ok = fs::read(guard_spec::PF_GUARD_SCRIPT_FILE).is_ok_and(|b| b == *want_script)
+        && fs::read(guard_spec::PF_GUARD_ANCHOR_FILE).is_ok_and(|b| b == *want_anchor)
+        && fs::read(guard_spec::PF_GUARD_DAEMON_PLIST).is_ok_and(|b| b == *want_plist);
+    if let Ok(mut g) = lock.lock() {
+        *g = Some((stamps, ok));
+    }
+    ok
 }
 
 /// L2 pf guard live status (unprivileged): installed files current, fresh status file with ok=1 AND
@@ -3665,9 +3758,24 @@ fn script_has_current_guard(content: &str) -> bool {
 
 /// All Verge `type: script` enhancement files (global `Script.js` + every profile's own script).
 pub(crate) fn verge_script_files(dir: &Path) -> Vec<PathBuf> {
+    static CACHE: OnceLock<std::sync::Mutex<Option<(PathBuf, Option<sys_fast::FileStamp>, Vec<PathBuf>)>>> =
+        OnceLock::new();
+    let profiles_yaml = dir.join("profiles.yaml");
+    let stamp = sys_fast::file_stamp(&profiles_yaml);
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ref cached_dir, cached_stamp, ref files)) = *guard {
+            if cached_dir == dir && cached_stamp == stamp {
+                return files.clone();
+            }
+        }
+    }
     let profiles_dir = dir.join("profiles");
     let mut files = vec![profiles_dir.join("Script.js")];
-    let Ok(raw) = fs::read_to_string(dir.join("profiles.yaml")) else {
+    let Ok(raw) = fs::read_to_string(&profiles_yaml) else {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((dir.to_path_buf(), stamp, files.clone()));
+        }
         return files;
     };
     let mut cur_type: Option<String> = None;
@@ -3714,12 +3822,18 @@ pub(crate) fn verge_script_files(dir: &Path) -> Vec<PathBuf> {
         }
     }
     flush(&mut cur_type, &mut cur_file, &mut files);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((dir.to_path_buf(), stamp, files.clone()));
+    }
     files
 }
 
-/// Extract top-level `rules:` list entries from a generated mihomo/Clash YAML (no YAML crate needed).
-pub fn parse_clash_runtime_rules(yaml: &str) -> Vec<String> {
-    let mut rules = Vec::new();
+/// Extract the first `limit` top-level `rules:` entries from Clash YAML (O(limit), stops early!).
+pub fn parse_clash_runtime_rules_head(yaml: &str, limit: usize) -> Vec<String> {
+    let mut rules = Vec::with_capacity(limit.min(64));
+    if limit == 0 {
+        return rules;
+    }
     let mut in_rules = false;
     for raw in yaml.lines() {
         let line = raw.trim_end_matches('\r');
@@ -3741,6 +3855,9 @@ pub fn parse_clash_runtime_rules(yaml: &str) -> Vec<String> {
                 .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
                 .unwrap_or(v);
             rules.push(v.to_string());
+            if rules.len() >= limit {
+                break;
+            }
             continue;
         }
         if !line.starts_with(' ') && !line.starts_with('\t') {
@@ -3748,6 +3865,11 @@ pub fn parse_clash_runtime_rules(yaml: &str) -> Vec<String> {
         }
     }
     rules
+}
+
+/// Extract top-level `rules:` list entries from a generated mihomo/Clash YAML (no YAML crate needed).
+pub fn parse_clash_runtime_rules(yaml: &str) -> Vec<String> {
+    parse_clash_runtime_rules_head(yaml, usize::MAX)
 }
 
 fn normalize_clash_rule(r: &str) -> String {
@@ -3806,14 +3928,33 @@ pub fn clash_guard_status() -> ClashGuardStatus {
     clash_guard_status_and_mode().0
 }
 
+#[derive(Clone)]
+struct CachedClashGuardStatus {
+    key: (
+        PathBuf,
+        Option<FileStamp>, // profiles.yaml
+        Option<FileStamp>, // clash-verge.yaml
+        Option<FileStamp>, // config.yaml
+        Vec<(PathBuf, Option<FileStamp>)>, // scripts
+    ),
+    status: ClashGuardStatus,
+    bad_mode: Option<String>,
+}
+
 /// L3 status plus the Clash mode when it is NOT `rule` (rules not evaluated => guard not effective).
-fn clash_guard_status_and_mode() -> (ClashGuardStatus, Option<String>) {
+fn clash_guard_status_and_mode_opt(include_other_clients: bool) -> (ClashGuardStatus, Option<String>) {
     let dir = clash_verge_dir();
-    let mut st = ClashGuardStatus {
-        other_clash_client: detect_other_clash_clients(),
-        ..Default::default()
-    };
-    if !dir.join("profiles.yaml").is_file() {
+    let profiles_path = dir.join("profiles.yaml");
+    let profiles_stamp = file_stamp(&profiles_path);
+    if profiles_stamp.is_none() {
+        let mut st = ClashGuardStatus {
+            other_clash_client: if include_other_clients {
+                detect_other_clash_clients()
+            } else {
+                None
+            },
+            ..Default::default()
+        };
         st.detail = match st.other_clash_client {
             Some(ref o) => format!(
                 "未检测到 Clash Verge Rev；检测到 {o}，本软件无法自动写入。若它在接管系统代理/增强模式/TUN，请在其规则最前面手动添加等效的拒绝规则（以下为 Clash 写法）：{}",
@@ -3823,14 +3964,51 @@ fn clash_guard_status_and_mode() -> (ClashGuardStatus, Option<String>) {
         };
         return (st, None);
     }
-    st.verge_detected = true;
-    st.verge_dir = Some(dir.to_string_lossy().to_string());
 
+    let runtime = dir.join("clash-verge.yaml");
+    let config = dir.join("config.yaml");
+    let runtime_stamp = file_stamp(&runtime);
+    let config_stamp = file_stamp(&config);
     let scripts: Vec<PathBuf> = verge_script_files(&dir)
         .into_iter()
         .filter(|p| p.is_file())
         .collect();
-    st.total_script_count = scripts.len();
+    let script_stamps: Vec<(PathBuf, Option<FileStamp>)> =
+        scripts.iter().map(|p| (p.clone(), file_stamp(p))).collect();
+    let cache_key = (
+        dir.clone(),
+        profiles_stamp,
+        runtime_stamp,
+        config_stamp,
+        script_stamps,
+    );
+
+    static CLASH_GUARD_CACHE: OnceLock<Mutex<Option<CachedClashGuardStatus>>> = OnceLock::new();
+    let lock = CLASH_GUARD_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = lock.lock() {
+        if let Some(ref c) = *g {
+            if c.key == cache_key {
+                let mut st = c.status.clone();
+                if include_other_clients && st.other_clash_client.is_none() {
+                    st.other_clash_client = detect_other_clash_clients();
+                }
+                return (st, c.bad_mode.clone());
+            }
+        }
+    }
+
+    let mut st = ClashGuardStatus {
+        verge_detected: true,
+        verge_dir: Some(dir.to_string_lossy().to_string()),
+        other_clash_client: if include_other_clients {
+            detect_other_clash_clients()
+        } else {
+            None
+        },
+        total_script_count: scripts.len(),
+        ..Default::default()
+    };
+
     let global = dir.join("profiles").join("Script.js");
     for p in &scripts {
         let content = fs::read_to_string(p).unwrap_or_default();
@@ -3842,15 +4020,17 @@ fn clash_guard_status_and_mode() -> (ClashGuardStatus, Option<String>) {
         }
     }
 
-    let runtime = dir.join("clash-verge.yaml");
+    let guard_rule_count = clash_guard_rules().len();
     let runtime_yaml = fs::read_to_string(&runtime).ok();
     if let Some(ref yaml) = runtime_yaml {
         st.runtime_config_found = true;
-        st.effective = clash_rules_guard_effective(&parse_clash_runtime_rules(yaml));
+        // Only parse the first `guard_rule_count` rules (stops after 8 rules instead of 50,000!).
+        let head = parse_clash_runtime_rules_head(yaml, guard_rule_count);
+        st.effective = clash_rules_guard_effective(&head);
     }
     // The tray mode switch writes Verge's config.yaml (the runtime file can be stale); mihomo's default
     // mode is `rule` when neither file sets it.
-    let mode = fs::read_to_string(dir.join("config.yaml"))
+    let mode = fs::read_to_string(&config)
         .ok()
         .and_then(|y| parse_clash_mode(&y))
         .or_else(|| runtime_yaml.as_deref().and_then(parse_clash_mode))
@@ -3867,7 +4047,7 @@ fn clash_guard_status_and_mode() -> (ClashGuardStatus, Option<String>) {
     } else if st.effective {
         format!(
             "Clash Verge 运行配置已把 {} 条 Claude/Anthropic REJECT 规则置顶 ✓（已注入 {}/{} 个增强脚本，规则模式）。经 Clash（含 DIRECT 规则、TUN）访问这些域名 / IP 段的连接都会被拒绝。",
-            clash_guard_rules().len(),
+            guard_rule_count,
             st.injected_script_count,
             st.total_script_count
         )
@@ -3878,13 +4058,25 @@ fn clash_guard_status_and_mode() -> (ClashGuardStatus, Option<String>) {
     } else {
         "检测到 Clash Verge Rev，但尚未写入 Claude 拦截规则：Claude/Anthropic 流量可能经 Clash 节点或 DIRECT 以错误 IP 出网。".into()
     };
+
+    if let Ok(mut g) = lock.lock() {
+        *g = Some(CachedClashGuardStatus {
+            key: cache_key,
+            status: st.clone(),
+            bad_mode: bad_mode.clone(),
+        });
+    }
     (st, bad_mode)
+}
+
+fn clash_guard_status_and_mode() -> (ClashGuardStatus, Option<String>) {
+    clash_guard_status_and_mode_opt(true)
 }
 
 /// Cheap L3 check for periodic polling. None when Clash Verge Rev is not installed; otherwise
 /// (effective, short reason). Global/direct mode counts as not effective.
 pub fn clash_guard_quick_status() -> Option<(bool, String)> {
-    let (st, bad_mode) = clash_guard_status_and_mode();
+    let (st, bad_mode) = clash_guard_status_and_mode_opt(false);
     if !st.verge_detected {
         return None;
     }
@@ -4709,6 +4901,9 @@ fn ide_bundled_claude_paths() -> Vec<(String, PathBuf)> {
         if !dname.starts_with('.') {
             continue;
         }
+        if !d.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
         let label = match dname.as_str() {
             ".vscode" => "VS Code".to_string(),
             ".vscode-insiders" => "VS Code Insiders".to_string(),
@@ -4760,22 +4955,23 @@ fn ide_bundled_claude_paths() -> Vec<(String, PathBuf)> {
 
 /// Process names listening on TCP 9222 (Chrome DevTools remote debugging).
 pub fn detect_chrome_remote_debugging() -> Option<Vec<String>> {
+    // Fast-path: check loopback port 9222 BEFORE resolving process names (~0.1ms vs 50-200ms lsof)!
+    if !is_port_listening(9222) {
+        return None;
+    }
     let mut names = Vec::new();
-    if let Ok(out) = Command::new("/usr/sbin/lsof")
-        .args(["-nP", "-iTCP:9222", "-sTCP:LISTEN", "-Fc"])
-        .output()
-    {
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            if let Some(c) = line.strip_prefix('c') {
-                let c = c.trim().to_string();
-                if !c.is_empty() && !names.contains(&c) {
-                    names.push(c);
+    if let Some(owners) = sys_fast::listening_tcp_port_owners(false) {
+        if let Some(pids) = owners.get(&9222) {
+            for &pid in pids {
+                if let Some(cmd) = sys_fast::pid_command_line(pid) {
+                    let exe = cmd.split_whitespace().next().unwrap_or("");
+                    let base = exe.rsplit('/').next().unwrap_or(exe).trim().to_string();
+                    if !base.is_empty() && !names.contains(&base) {
+                        names.push(base);
+                    }
                 }
             }
         }
-    }
-    if names.is_empty() && !is_port_listening(9222) {
-        return None;
     }
     Some(names)
 }
@@ -4897,6 +5093,7 @@ pub fn purge_claude_telemetry(state: &AppState) -> usize {
 }
 
 /// Parse `ps -o etime` (`[[dd-]hh:]mm:ss`) into seconds.
+#[allow(dead_code)]
 fn parse_ps_etime(s: &str) -> Option<u64> {
     let s = s.trim();
     let (days, rest) = match s.split_once('-') {
@@ -4932,23 +5129,13 @@ pub fn cleanup_orphan_probe_processes(startup: bool) -> usize {
     let probe_prefix = runtime.join("probe-").to_string_lossy().to_string();
     let inspect_prefix = runtime.join("inspect-").to_string_lossy().to_string();
 
-    let Ok(out) = Command::new("/bin/ps")
-        .args(["-axo", "pid=,etime=,command="])
-        .output()
-    else {
-        return 0;
-    };
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let snap = sys_fast::process_snapshot();
     let mut killed = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let line = line.trim_start();
-        let mut it = line.splitn(2, char::is_whitespace);
-        let Some(pid) = it.next().and_then(|p| p.parse::<u32>().ok()) else {
-            continue;
-        };
-        let rest = it.next().unwrap_or("").trim_start();
-        let mut it2 = rest.splitn(2, char::is_whitespace);
-        let etime = it2.next().unwrap_or("");
-        let command = it2.next().unwrap_or("").trim_start();
+    for (pid, command) in snap.iter() {
         if !bins.iter().any(|b| command.starts_with(b.as_str())) {
             continue;
         }
@@ -4957,24 +5144,15 @@ pub fn cleanup_orphan_probe_processes(startup: bool) -> usize {
         if !(is_probe || (startup && is_inspect)) {
             continue;
         }
-        let age = parse_ps_etime(etime).unwrap_or(0);
+        let age = sys_fast::pid_start_epoch_secs(*pid)
+            .map(|start| now_secs.saturating_sub(start))
+            .unwrap_or(0);
         if startup || age >= ORPHAN_PROBE_MAX_AGE_SECS {
-            let _ = Command::new("/bin/kill").args(["-TERM", &pid.to_string()]).output();
-            killed.push(pid);
+            killed.push(*pid);
         }
     }
     if !killed.is_empty() {
-        std::thread::sleep(Duration::from_millis(300));
-        for pid in &killed {
-            let alive = Command::new("/bin/kill")
-                .args(["-0", &pid.to_string()])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            if alive {
-                let _ = Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).output();
-            }
-        }
+        sys_fast::terminate_pids_gracefully(&killed, Duration::from_millis(300));
     }
 
     // Remove stale probe/inspector config files (contain node credentials).
@@ -5115,79 +5293,96 @@ pub async fn run_full_diagnostics(
         });
     }
 
-    for acc in state
+    // Probe all bound official accounts concurrently (preserving order, never hitting Anthropic API)
+    let official_targets: Vec<(String, u16)> = state
         .accounts
         .iter()
         .filter(|a| a.kind == AccountKind::Official && a.node_id.is_some())
-    {
-        let port = acc.local_port.unwrap_or(0);
-        if port == 0 || !is_port_listening(port) {
-            checks.push(DiagnosticCheck {
-                name: format!("账号 {} (127.0.0.1:{})", acc.name, port),
-                status: CheckStatus::Missing,
-                detail: "端口未监听，无法转发流量。".into(),
-            });
-            continue;
-        }
-        // Avoid synchronized Anthropic API probes across multiple accounts; test single-node API on NodesView
-        let p = probe_http_proxy(port, false).await;
-        if p.ok {
-            let mut risk_notes: Vec<String> = Vec::new();
-            let mut has_risk_warn = false;
-            if let Some(ref agg) = p.ip_report {
-                if let Some(score) = agg.composite_score {
-                    risk_notes.push(format!(
-                        "多源综合分 {score} ({} · {}/{} 源响应)",
-                        agg.verdict_label, agg.responding_providers, agg.total_auto_providers
-                    ));
-                }
-                match agg.ip_type_consensus.as_str() {
-                    "residential" => risk_notes.push("多源一致：家庭住宅IP".to_string()),
-                    "datacenter" => {
-                        risk_notes.push("多源识别：机房IP".to_string());
+        .map(|a| (a.name.clone(), a.local_port.unwrap_or(0)))
+        .collect();
+    let mut probe_handles = Vec::with_capacity(official_targets.len());
+    for (acc_name, port) in official_targets {
+        probe_handles.push(tokio::spawn(async move {
+            if port == 0
+                || tokio::time::timeout(
+                    Duration::from_millis(200),
+                    tokio::net::TcpStream::connect(("127.0.0.1", port)),
+                )
+                .await
+                .is_err_and(|_| true)
+                || !is_port_listening(port)
+            {
+                return DiagnosticCheck {
+                    name: format!("账号 {} (127.0.0.1:{})", acc_name, port),
+                    status: CheckStatus::Missing,
+                    detail: "端口未监听，无法转发流量。".into(),
+                };
+            }
+            // Avoid synchronized Anthropic API probes across multiple accounts; test single-node API on NodesView
+            let p = probe_http_proxy(port, false).await;
+            if p.ok {
+                let mut risk_notes: Vec<String> = Vec::new();
+                let mut has_risk_warn = false;
+                if let Some(ref agg) = p.ip_report {
+                    if let Some(score) = agg.composite_score {
+                        risk_notes.push(format!(
+                            "多源综合分 {score} ({} · {}/{} 源响应)",
+                            agg.verdict_label, agg.responding_providers, agg.total_auto_providers
+                        ));
+                    }
+                    match agg.ip_type_consensus.as_str() {
+                        "residential" => risk_notes.push("多源一致：家庭住宅IP".to_string()),
+                        "datacenter" => {
+                            risk_notes.push("多源识别：机房IP".to_string());
+                            has_risk_warn = true;
+                        }
+                        "mixed" => {
+                            risk_notes.push("⚠️ IP属性多源分歧".to_string());
+                            has_risk_warn = true;
+                        }
+                        _ => {}
+                    }
+                    if agg.verdict != "safe" || agg.has_disagreement || agg.any_dns_leaked {
                         has_risk_warn = true;
                     }
-                    "mixed" => {
-                        risk_notes.push("⚠️ IP属性多源分歧".to_string());
-                        has_risk_warn = true;
+                    if agg.any_dns_leaked {
+                        risk_notes.push("⚠️ 双DNS探针发现受限地区解析器".to_string());
+                    } else if !agg.dns_sources.is_empty() {
+                        risk_notes.push("双DNS无泄露".to_string());
                     }
-                    _ => {}
                 }
-                if agg.verdict != "safe" || agg.has_disagreement || agg.any_dns_leaked {
-                    has_risk_warn = true;
+                let nc_suffix = if risk_notes.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | {}", risk_notes.join(" · "))
+                };
+                DiagnosticCheck {
+                    name: format!("账号 {} (127.0.0.1:{})", acc_name, port),
+                    status: if has_risk_warn {
+                        CheckStatus::Warning
+                    } else {
+                        CheckStatus::Ok
+                    },
+                    detail: format!(
+                        "出口 IP {} ({}/{}){} | Sentry + Datadog 遥测已拦截",
+                        p.exit_ip.unwrap_or_default(),
+                        p.country.unwrap_or_else(|| "?".into()),
+                        p.org.unwrap_or_else(|| "?".into()),
+                        nc_suffix,
+                    ),
                 }
-                if agg.any_dns_leaked {
-                    risk_notes.push("⚠️ 双DNS探针发现受限地区解析器".to_string());
-                } else if !agg.dns_sources.is_empty() {
-                    risk_notes.push("双DNS无泄露".to_string());
+            } else {
+                DiagnosticCheck {
+                    name: format!("账号 {} (127.0.0.1:{})", acc_name, port),
+                    status: CheckStatus::Missing,
+                    detail: p.error.unwrap_or_else(|| "出口探针未通过".into()),
                 }
             }
-            let nc_suffix = if risk_notes.is_empty() {
-                String::new()
-            } else {
-                format!(" | {}", risk_notes.join(" · "))
-            };
-            checks.push(DiagnosticCheck {
-                name: format!("账号 {} (127.0.0.1:{})", acc.name, port),
-                status: if has_risk_warn {
-                    CheckStatus::Warning
-                } else {
-                    CheckStatus::Ok
-                },
-                detail: format!(
-                    "出口 IP {} ({}/{}){} | Sentry + Datadog 遥测已拦截",
-                    p.exit_ip.unwrap_or_default(),
-                    p.country.unwrap_or_else(|| "?".into()),
-                    p.org.unwrap_or_else(|| "?".into()),
-                    nc_suffix,
-                ),
-            });
-        } else {
-            checks.push(DiagnosticCheck {
-                name: format!("账号 {} (127.0.0.1:{})", acc.name, port),
-                status: CheckStatus::Missing,
-                detail: p.error.unwrap_or_else(|| "出口探针未通过".into()),
-            });
+        }));
+    }
+    for h in probe_handles {
+        if let Ok(chk) = h.await {
+            checks.push(chk);
         }
     }
 
