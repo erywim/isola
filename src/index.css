@@ -10,14 +10,21 @@
   --ease-out-quart: cubic-bezier(0.23, 1, 0.32, 1);
 }
 
+html,
 body {
   margin: 0;
   overflow: hidden;
+  overscroll-behavior: none;
   user-select: none;
+  -webkit-user-select: none;
 }
 
+input,
+textarea,
+select,
 .selectable {
   user-select: text;
+  -webkit-user-select: text;
 }
 
 .tabular-nums {

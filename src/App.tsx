@@ -8,6 +8,7 @@ import {
   Power,
   RotateCw,
   ShieldCheck,
+  Sparkles,
   Stethoscope,
   Users,
   X,
@@ -15,22 +16,27 @@ import {
 } from "lucide-react";
 import { api } from "./api";
 import { AccountsView } from "./components/AccountsView";
+import { AntigravityView } from "./components/AntigravityView";
 import { DiagnosticsView } from "./components/DiagnosticsView";
 import { NodesView } from "./components/NodesView";
 import { PreflightView } from "./components/PreflightView";
 import type {
   AccountRuntimeInfo,
   ActionFeedback,
+  AntigravityClashStatus,
   AppState,
   EngineStatus,
   FullDiagnosticReport,
+  GuardHealth,
+  HardwareSlotsOverview,
   MagpieBridgeStatus,
   PendingLoginUrl,
   PreflightReport,
   SecurityGuardReport,
+  ServiceAccountRuntimeInfo,
 } from "./types";
 
-type Tab = "preflight" | "accounts" | "nodes" | "diagnostics";
+type Tab = "preflight" | "claude" | "antigravity" | "nodes" | "diagnostics";
 
 interface Toast {
   id: number;
@@ -40,12 +46,17 @@ interface Toast {
 }
 
 export function App() {
-  const [tab, setTab] = useState<Tab>("accounts");
+  const [tab, setTab] = useState<Tab>("claude");
   const [state, setState] = useState<AppState | null>(null);
   const [preflight, setPreflight] = useState<PreflightReport | null>(null);
   const [engine, setEngine] = useState<EngineStatus | null>(null);
+  const [guardHealth, setGuardHealth] = useState<GuardHealth | null>(null);
   const [runtime, setRuntime] = useState<AccountRuntimeInfo[]>([]);
+  const [serviceRuntime, setServiceRuntime] = useState<ServiceAccountRuntimeInfo[]>([]);
+  const [antigravityStatus, setAntigravityStatus] = useState<AntigravityClashStatus | null>(null);
   const [magpieBridge, setMagpieBridge] = useState<MagpieBridgeStatus | null>(null);
+  const [hardwareSlotsOverview, setHardwareSlotsOverview] =
+    useState<HardwareSlotsOverview | null>(null);
   const [diagnostics, setDiagnostics] = useState<FullDiagnosticReport | null>(null);
   const [securityGuards, setSecurityGuards] = useState<SecurityGuardReport | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
@@ -107,7 +118,7 @@ export function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [st, pf, eng, rt, pl, sg, mb] = await Promise.all([
+      const [st, pf, eng, rt, pl, sg, mb, srt, ags, hw] = await Promise.all([
         api.getState(),
         api.getPreflight(),
         api.getEngineStatus(),
@@ -115,6 +126,9 @@ export function App() {
         api.getPendingLoginUrl(),
         api.getSecurityGuards(),
         api.getMagpieBridgeStatus(),
+        api.getServiceAccountsRuntime(),
+        api.getAntigravityClashStatus(),
+        api.getHardwareSlotsOverview().catch(() => null),
       ]);
       setState(st);
       setPreflight(pf);
@@ -124,6 +138,9 @@ export function App() {
       setPendingLogin(pl);
       setSecurityGuards(sg);
       setMagpieBridge(mb);
+      setServiceRuntime(srt);
+      setAntigravityStatus(ags);
+      if (hw) setHardwareSlotsOverview(hw);
       prevSigninActiveRef.current = !!mb.activeSigninSlot;
       prevBtmDisabledRef.current = !!eng.autostartDisabledBySystem;
     } catch (err) {
@@ -203,7 +220,7 @@ export function App() {
   useEffect(() => {
     void (async () => {
       await refreshAll();
-      // If critical dependencies like sing-box or LuLu are missing, guide user to Preflight first
+      // If critical dependencies like sing-box or built-in kernel guards are missing, guide user to Preflight first
       try {
         const pf = await api.getPreflight();
         if (!pf.allCriticalReady) {
@@ -217,10 +234,14 @@ export function App() {
 
   // Light polling for engine status, Magpie bridge drift/auto-bind & captured AdsPower /login URL
   useEffect(() => {
+    void api.getGuardHealth().then(setGuardHealth).catch(() => {});
     const timer = setInterval(() => {
       void Promise.all([
         api.getEngineStatus().then(setEngine).catch(() => {}),
+        api.getGuardHealth().then(setGuardHealth).catch(() => {}),
         api.getAccountsRuntime().then(setRuntime).catch(() => {}),
+        api.getServiceAccountsRuntime().then(setServiceRuntime).catch(() => {}),
+        api.getAntigravityClashStatus().then(setAntigravityStatus).catch(() => {}),
         api.getPendingLoginUrl().then(setPendingLogin).catch(() => {}),
         api
           .getMagpieBridgeStatus()
@@ -240,6 +261,53 @@ export function App() {
     }, 4000);
     return () => clearInterval(timer);
   }, []);
+
+  // macOS native keyboard shortcuts: Cmd+1..5 switches sidebar tabs, Cmd+R refreshes state cleanly
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      if (showAutostartGate || !engineChecked) return;
+      const target = e.target as HTMLElement | null;
+      const isEditing =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+
+      const key = e.key.toLowerCase();
+      if (key === "r") {
+        e.preventDefault();
+        void refreshAll();
+        return;
+      }
+      if (isEditing) return;
+      const tabOrder: Tab[] = ["preflight", "claude", "antigravity", "nodes", "diagnostics"];
+      const idx = Number(e.key) - 1;
+      if (idx >= 0 && idx < tabOrder.length) {
+        e.preventDefault();
+        const nextTab = tabOrder[idx];
+        setTab(nextTab);
+        if (nextTab === "diagnostics") {
+          void api.getLogs(200).then(setLogs).catch(() => {});
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showAutostartGate, engineChecked, refreshAll]);
+
+  // Poll hardware slot container status gently every 8s while viewing Claude tab
+  useEffect(() => {
+    if (tab !== "claude") return;
+    const timer = setInterval(() => {
+      void api
+        .getHardwareSlotsOverview()
+        .then(setHardwareSlotsOverview)
+        .catch(() => {});
+    }, 8000);
+    return () => clearInterval(timer);
+  }, [tab]);
 
   const handlePreflightAction = async (
     actionId: string,
@@ -267,7 +335,7 @@ export function App() {
             (res.skippedDuplicates > 0
               ? `（跳过 ${res.skippedDuplicates} 个已存在节点）`
               : ""),
-          "前往「IP 节点池」或「账号与 IP 绑定」即可绑定并测试"
+          "前往「IP 节点池」「Claude 配置」或「Antigravity 配置」即可绑定并测试"
         );
       } else {
         showToast(
@@ -365,9 +433,24 @@ export function App() {
   const missingCount =
     preflight?.items.filter((i) => i.status === "missing").length ?? 0;
 
+  const agAccountCount = (state?.serviceAccounts ?? []).filter(
+    (a) => a.provider === "antigravity"
+  ).length;
+  const agDiscoveredLoginCount = antigravityStatus?.discovery?.logins.length ?? 0;
+  const agHasAlert = Boolean(
+    antigravityStatus?.discovery?.needsAdoption ||
+      (antigravityStatus &&
+        antigravityStatus.clashRoutingEnabled &&
+        (!antigravityStatus.runtimeEffective ||
+          antigravityStatus.clashMode !== "rule" ||
+          (antigravityStatus.mihomoGroupNow &&
+            antigravityStatus.mihomoGroupNow !== "Antigravity-Hub")))
+  );
+
   const navItems: {
     id: Tab;
     label: string;
+    section?: string;
     icon: React.FC<{ className?: string }>;
     badge?: string | number;
     hasAlert?: boolean;
@@ -380,19 +463,34 @@ export function App() {
       hasAlert: missingCount > 0,
     },
     {
-      id: "accounts",
-      label: "账号与 IP",
+      id: "claude",
+      label: "Claude 配置",
+      section: "服务配置",
       icon: Users,
       badge:
         state
           ? state.accounts.filter((a) => a.kind === "official").length +
-            (magpieBridge?.accounts.length ?? 0)
+            (magpieBridge?.accounts.length ?? 0) +
+            (state.hardwareSlots?.filter((s) => !s.sourceMagpieDirHash).length ?? 0)
           : undefined,
       hasAlert: Boolean(magpieBridge?.magpieInstalled && magpieBridge.driftCount > 0),
     },
     {
+      id: "antigravity",
+      label: "Antigravity 配置",
+      icon: Sparkles,
+      badge:
+        agAccountCount > 0
+          ? agAccountCount
+          : agDiscoveredLoginCount > 0
+          ? agDiscoveredLoginCount
+          : undefined,
+      hasAlert: agHasAlert,
+    },
+    {
       id: "nodes",
       label: "IP 节点池",
+      section: "公共资源",
       icon: Network,
       badge: state?.nodes.length,
     },
@@ -416,8 +514,9 @@ export function App() {
 
   const tabTitles: Record<Tab, string> = {
     preflight: "环境引导",
-    accounts: "账号与 IP 绑定",
-    nodes: "IP 节点池",
+    claude: "Claude 配置",
+    antigravity: "Antigravity 配置",
+    nodes: "IP 节点池（多平台共用）",
     diagnostics: "体检与日志",
   };
 
@@ -432,8 +531,8 @@ export function App() {
         inert={showAutostartGate || !engineChecked}
       >
         <div>
-          {/* Traffic lights safe spacing + Minimal Brand */}
-          <div className="drag-region pt-10 px-4 pb-5">
+          {/* Traffic lights safe spacing + Minimal Brand (draggable titlebar area) */}
+          <div data-tauri-drag-region="deep" className="drag-region pt-10 px-4 pb-5">
             <div className="flex items-center gap-2.5">
               <div className="w-7 h-7 rounded-lg bg-[#1d1d1f] flex items-center justify-center text-white font-semibold text-[11.5px] tracking-tight">
                 CH
@@ -449,39 +548,45 @@ export function App() {
               const Icon = item.icon;
               const active = tab === item.id;
               return (
-                <button
-                  key={item.id}
-                  onClick={() => {
-                    setTab(item.id);
-                    if (item.id === "diagnostics") {
-                      void api.getLogs(200).then(setLogs).catch(() => {});
-                    }
-                  }}
-                  className={`btn-press w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13px] font-medium ${
-                    active
-                      ? "bg-[#0071e3] text-white"
-                      : "text-[#424245] hover:bg-black/[0.045]"
-                  }`}
-                >
-                  <span className="flex items-center gap-2.5">
-                    <Icon className="w-4 h-4 opacity-90" />
-                    {item.label}
-                  </span>
-                  <span className="flex items-center gap-1.5">
-                    {item.hasAlert && !active && (
-                      <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
-                    )}
-                    {item.badge !== undefined && item.badge !== 0 && (
-                      <span
-                        className={`text-[11px] font-medium tabular-nums ${
-                          active ? "text-white/80" : "text-[#86868b]"
-                        }`}
-                      >
-                        {item.badge}
-                      </span>
-                    )}
-                  </span>
-                </button>
+                <React.Fragment key={item.id}>
+                  {item.section && (
+                    <div className="px-3 pt-3 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-[#86868b]">
+                      {item.section}
+                    </div>
+                  )}
+                  <button
+                    onClick={() => {
+                      setTab(item.id);
+                      if (item.id === "diagnostics") {
+                        void api.getLogs(200).then(setLogs).catch(() => {});
+                      }
+                    }}
+                    className={`btn-press w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13px] font-medium ${
+                      active
+                        ? "bg-[#0071e3] text-white"
+                        : "text-[#424245] hover:bg-black/[0.045]"
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Icon className="w-4 h-4 opacity-90" />
+                      {item.label}
+                    </span>
+                    <span className="flex items-center gap-1.5">
+                      {item.hasAlert && !active && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+                      )}
+                      {item.badge !== undefined && item.badge !== 0 && (
+                        <span
+                          className={`text-[11px] font-medium tabular-nums ${
+                            active ? "text-white/80" : "text-[#86868b]"
+                          }`}
+                        >
+                          {item.badge}
+                        </span>
+                      )}
+                    </span>
+                  </button>
+                </React.Fragment>
               );
             })}
           </nav>
@@ -543,12 +648,15 @@ export function App() {
         aria-hidden={showAutostartGate || !engineChecked}
         inert={showAutostartGate || !engineChecked}
       >
-        {/* Clean Single-Line Sticky Header */}
-        <header className="mac-header drag-region px-7 h-14 border-b border-black/[0.05] shrink-0 flex items-center justify-between">
+        {/* Clean Single-Line Sticky Header (native draggable titlebar + double-click zoom) */}
+        <header
+          data-tauri-drag-region="deep"
+          className="mac-header drag-region px-7 h-14 border-b border-black/[0.05] shrink-0 flex items-center justify-between"
+        >
           <h1 className="text-[17px] font-semibold tracking-[-0.02em] text-[#1d1d1f]">
             {tabTitles[tab]}
           </h1>
-          <div className="no-drag flex items-center gap-2">
+          <div data-tauri-drag-region="false" className="no-drag flex items-center gap-2">
             <button
               onClick={handleRestartApp}
               disabled={restarting}
@@ -560,6 +668,44 @@ export function App() {
             </button>
           </div>
         </header>
+
+        {/* Persistent guard health alert (pf / Clash guard down, or last auto-maintenance warnings) */}
+        {guardHealth &&
+          (!guardHealth.pfOk ||
+            guardHealth.clashOk === false ||
+            guardHealth.warnings.length > 0) && (
+            <div className="px-7 py-2.5 bg-red-50 border-b border-red-200/90 flex items-start justify-between gap-4 shrink-0">
+              <div className="flex items-start gap-2.5 min-w-0 text-[12.5px] text-red-950 leading-relaxed">
+                <XCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <div className="min-w-0 space-y-0.5">
+                  {!guardHealth.pfOk && (
+                    <div>
+                      <span className="font-medium">系统级 pf 断网护栏未生效：</span>
+                      {guardHealth.pfDetail}（已在运行的会话和本机其他程序少了这层兜底）
+                    </div>
+                  )}
+                  {guardHealth.clashOk === false && (
+                    <div>
+                      <span className="font-medium">Clash 拦截规则未生效：</span>
+                      {guardHealth.clashDetail}
+                    </div>
+                  )}
+                  {guardHealth.warnings.map((w, i) => (
+                    <div key={i}>
+                      <span className="font-medium">最近一次自动维护提示：</span>
+                      {w}
+                    </div>
+                  ))}
+                </div>
+              </div>
+              <button
+                onClick={() => setTab("preflight")}
+                className="btn-press shrink-0 inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[12px] font-medium"
+              >
+                去「环境引导」修复
+              </button>
+            </div>
+          )}
 
         {/* Global Live Config Drift Alert (ONLY shown if running sing-box differs from state.json) */}
         {engine?.running && !engine.configInSync && (
@@ -602,11 +748,14 @@ export function App() {
                 await refreshAll();
                 return res;
               }}
-              onGoToAccounts={() => setTab("accounts")}
+              onGoToAccounts={() => setTab("claude")}
+              antigravityNeedsAdoption={Boolean(antigravityStatus?.discovery?.needsAdoption)}
+              antigravityDiscoverySummary={antigravityStatus?.discovery?.summary ?? null}
+              onGoToAntigravity={() => setTab("antigravity")}
             />
           )}
 
-          {tab === "accounts" && state && (
+          {tab === "claude" && state && (
             <AccountsView
               state={state}
               runtime={runtime}
@@ -758,7 +907,7 @@ export function App() {
                   const next = await api.deleteAccount(id);
                   setState(next);
                   await refreshAll();
-                  showToast(true, "已删除该账号配置");
+                  showToast(true, "已删除该账号配置（如有运行中的会话/隔离浏览器，已一并关闭）");
                 } catch (err) {
                   showToast(false, "删除失败", String(err));
                 }
@@ -793,6 +942,294 @@ export function App() {
               onAuditIsolation={async () => {
                 const report = await api.auditMultiAccountIsolation();
                 return report;
+              }}
+              onProbeNode={handleProbeNode}
+              onOpenCheckers={handleOpenCheckers}
+              onAddCheckerSite={handleAddCheckerSite}
+              onToggleCheckerSite={handleToggleCheckerSite}
+              onDeleteCheckerSite={handleDeleteCheckerSite}
+              onCopyText={handleCopyText}
+              onGoToNodes={() => setTab("nodes")}
+              hardwareSlotsOverview={hardwareSlotsOverview}
+              onPrepareHardwareSlotComponent={async (component, downloadProxy) => {
+                try {
+                  const res = await api.prepareHardwareSlotComponent(
+                    component,
+                    downloadProxy
+                  );
+                  showToast(res.ok, res.message, res.detail);
+                  await refreshAll();
+                } catch (err) {
+                  showToast(false, "准备硬件隔离槽组件失败", String(err));
+                }
+              }}
+              onCreateHardwareSlot={async (input) => {
+                try {
+                  const res = await api.createHardwareSlot(input);
+                  showToast(res.ok, res.message, res.detail);
+                  await refreshAll();
+                } catch (err) {
+                  showToast(false, "创建硬件隔离槽失败", String(err));
+                  throw err;
+                }
+              }}
+              onUpgradeMagpieToHardwareSlot={async (dirHash) => {
+                try {
+                  const res = await api.upgradeMagpieAccountToHardwareSlot(
+                    dirHash,
+                    true,
+                    false
+                  );
+                  showToast(res.ok, res.message, res.detail);
+                  await refreshAll();
+                } catch (err) {
+                  showToast(false, "一键升级硬件隔离槽失败", String(err));
+                }
+              }}
+              onSwitchHardwareSlotMode={async (slotId, enabled) => {
+                try {
+                  const res = await api.switchHardwareSlotMode(slotId, enabled);
+                  showToast(res.ok, res.message, res.detail);
+                  await refreshAll();
+                } catch (err) {
+                  showToast(
+                    false,
+                    enabled ? "启用硬件隔离槽失败" : "降级回本机模式失败",
+                    String(err)
+                  );
+                }
+              }}
+              onDowngradeAllHardwareSlots={async () => {
+                try {
+                  const res = await api.downgradeAllHardwareSlots();
+                  showToast(res.ok, res.message, res.detail);
+                  await refreshAll();
+                } catch (err) {
+                  showToast(false, "批量降级回本机模式失败", String(err));
+                }
+              }}
+              onUpdateHardwareSlot={async (input) => {
+                try {
+                  const res = await api.updateHardwareSlot(input);
+                  showToast(res.ok, res.message, res.detail);
+                  await refreshAll();
+                } catch (err) {
+                  showToast(false, "更新硬件隔离槽失败", String(err));
+                  throw err;
+                }
+              }}
+              onRegenerateHardwareSlotFingerprint={async (slotId) => {
+                try {
+                  const res = await api.regenerateHardwareSlotFingerprint(slotId);
+                  showToast(res.ok, res.message, res.detail);
+                  await refreshAll();
+                } catch (err) {
+                  showToast(false, "重新生成硬件指纹失败", String(err));
+                }
+              }}
+              onDeleteHardwareSlot={async (slotId) => {
+                try {
+                  const next = await api.deleteHardwareSlot(slotId);
+                  setState(next);
+                  await refreshAll();
+                  showToast(true, "已彻底删除硬件隔离槽（容器、内网与数据卷已清理）");
+                } catch (err) {
+                  showToast(false, "删除硬件隔离槽失败", String(err));
+                }
+              }}
+              onLaunchHardwareSlotSignin={async (slotId) => {
+                try {
+                  const res = await api.launchHardwareSlotSignin(slotId);
+                  showToast(res.ok, res.message, res.detail);
+                  await refreshAll();
+                } catch (err) {
+                  showToast(false, "启动槽内安全登录终端失败", String(err));
+                }
+              }}
+              onOpenHardwareSlotBrowser={async (slotId, url) => {
+                try {
+                  const res = await api.openHardwareSlotBrowser(slotId, url);
+                  showToast(res.ok, res.message, res.detail);
+                } catch (err) {
+                  showToast(false, "打开硬件槽隔离浏览器失败", String(err));
+                }
+              }}
+              onSelfTestHardwareSlot={async (slotId) => {
+                try {
+                  const report = await api.selfTestHardwareSlot(slotId);
+                  showToast(report.ok, report.summary);
+                  await refreshAll();
+                  return report;
+                } catch (err) {
+                  showToast(false, "硬件隔离槽 5 项实测失败", String(err));
+                  throw err;
+                }
+              }}
+              onSyncHardwareSlotMagpie={async (slotId) => {
+                try {
+                  const res = await api.syncHardwareSlotMagpie(slotId);
+                  showToast(res.ok, res.message, res.detail);
+                  await refreshAll();
+                } catch (err) {
+                  showToast(false, "同步宿主机 Magpie 失败", String(err));
+                }
+              }}
+            />
+          )}
+
+          {tab === "antigravity" && state && (
+            <AntigravityView
+              state={state}
+              engine={engine}
+              antigravityStatus={antigravityStatus}
+              serviceRuntime={serviceRuntime}
+              onStartOrReload={async () => {
+                try {
+                  const eng = await api.startOrReloadEngine();
+                  setEngine(eng);
+                  await refreshAll();
+                  showToast(true, "sing-box 代理引擎已启动", `已监听 ${eng.activePorts.length} 个独立端口`);
+                } catch (err) {
+                  showToast(false, "启动代理引擎失败", String(err));
+                }
+              }}
+              onRefresh={refreshAll}
+              onAdoptExistingSetup={async () => {
+                try {
+                  const res = await api.adoptExistingAntigravitySetup(true, true);
+                  await refreshAll();
+                  showToast(res.ok, res.message, res.detail);
+                } catch (err) {
+                  showToast(false, "接管本机现有 Antigravity 配置失败", String(err));
+                }
+              }}
+              onImportClashNodes={async () => {
+                try {
+                  const res = await api.importClashAntigravityNodes();
+                  await refreshAll();
+                  showToast(res.ok, res.message, res.detail);
+                } catch (err) {
+                  showToast(false, "导入 Clash Antigravity 节点失败", String(err));
+                }
+              }}
+              onCreateAccount={async (input) => {
+                try {
+                  const next = await api.createServiceAccount({
+                    provider: "antigravity",
+                    name: input.name,
+                    note: input.note,
+                    nodeId: input.nodeId,
+                    timezone: input.timezone,
+                    setActive: input.setActive,
+                  });
+                  setState(next);
+                  await refreshAll();
+                  showToast(
+                    true,
+                    `已创建 Antigravity 账号「${input.name}」`,
+                    input.setActive ? "已设为当前激活出口（已同步到内置 sing-box）" : null
+                  );
+                } catch (err) {
+                  showToast(false, "创建 Antigravity 账号失败", String(err));
+                  throw err;
+                }
+              }}
+              onUpdateAccount={async (input) => {
+                try {
+                  const next = await api.updateServiceAccount(input);
+                  setState(next);
+                  await refreshAll();
+                  showToast(
+                    true,
+                    input.terminateChromeOnNodeChange
+                      ? `已关闭旧浏览器并将「${input.name}」切换至新 IP`
+                      : `已更新 Antigravity 账号「${input.name}」（免重启 Clash Verge）`
+                  );
+                } catch (err) {
+                  showToast(false, "更新 Antigravity 账号失败", String(err));
+                  throw err;
+                }
+              }}
+              onDeleteAccount={async (accountId) => {
+                try {
+                  const next = await api.deleteServiceAccount(accountId);
+                  setState(next);
+                  await refreshAll();
+                  showToast(true, "已删除该 Antigravity 账号及隔离浏览器数据");
+                } catch (err) {
+                  showToast(false, "删除账号失败", String(err));
+                }
+              }}
+              onSetActiveAccount={async (accountId) => {
+                try {
+                  const next = await api.setActiveAntigravityAccount(accountId);
+                  setState(next);
+                  await refreshAll();
+                  const target = (next.serviceAccounts ?? []).find((a) => a.id === accountId);
+                  showToast(
+                    true,
+                    target
+                      ? `Antigravity 当前激活已切换至「${target.name}」`
+                      : "已取消激活 Antigravity 账号（严格断网）",
+                    "已热重载 sing-box 固定网关，无需重启 Clash Verge；建议重启 Antigravity / 新开 agy 会话以使用新连接。"
+                  );
+                } catch (err) {
+                  showToast(false, "切换激活账号失败", String(err));
+                }
+              }}
+              onLaunchBrowser={async (accountId, url) => {
+                try {
+                  const res = await api.launchServiceAccountBrowser(accountId, url);
+                  await refreshAll();
+                  showToast(res.ok, res.message, res.detail);
+                } catch (err) {
+                  showToast(false, "启动隔离浏览器失败", String(err));
+                }
+              }}
+              onTerminateBrowser={async (accountId) => {
+                try {
+                  const res = await api.terminateServiceAccountBrowser(accountId);
+                  await refreshAll();
+                  showToast(res.ok, res.message, res.detail);
+                } catch (err) {
+                  showToast(false, "关闭隔离浏览器失败", String(err));
+                }
+              }}
+              onApplyClashRouting={async (extraProcessNames) => {
+                try {
+                  const res = await api.applyAntigravityClashRouting(extraProcessNames);
+                  await refreshAll();
+                  showToast(res.ok, res.message, res.detail);
+                } catch (err) {
+                  showToast(false, "写入 Clash Verge Antigravity 规则失败", String(err));
+                }
+              }}
+              onDisableClashRouting={async () => {
+                try {
+                  const res = await api.disableAntigravityClashRouting();
+                  await refreshAll();
+                  showToast(res.ok, res.message, res.detail);
+                } catch (err) {
+                  showToast(false, "移除 Clash 分流规则失败", String(err));
+                }
+              }}
+              onRestartClashVerge={async () => {
+                try {
+                  const res = await api.restartClashVergeForAntigravity();
+                  await refreshAll();
+                  showToast(res.ok, res.message, res.detail);
+                } catch (err) {
+                  showToast(false, "重启 Clash Verge 失败", String(err));
+                }
+              }}
+              onTestGateway={async (accountId) => {
+                try {
+                  const res = await api.testAntigravityGateway(accountId);
+                  await refreshAll();
+                  showToast(res.ok, res.message, res.detail);
+                } catch (err) {
+                  showToast(false, "实测 Antigravity 通道失败", String(err));
+                }
               }}
               onProbeNode={handleProbeNode}
               onOpenCheckers={handleOpenCheckers}
@@ -852,7 +1289,7 @@ export function App() {
                     `已添加住宅出口 IP「${added?.name ?? input.server}」`,
                     added?.localSocksEnabled && added.localSocksPort
                       ? `本地 SOCKS5 已就绪：socks5://127.0.0.1:${added.localSocksPort}（可直接填入指纹浏览器或绑定 Claude 账号）`
-                      : "可在「账号与 IP」绑定给任意 Claude 账号，或随时一键开放本地 SOCKS5"
+                      : "可在「Claude 配置」或「Antigravity 配置」绑定（不同平台可共用同一 IP），或随时一键开放本地 SOCKS5"
                   );
                 } catch (err) {
                   showToast(false, "添加住宅出口 IP 失败", String(err));
@@ -969,6 +1406,10 @@ export function App() {
       {/* Initial 20ms Status Check Veil (prevents flashing unlocked UI before autostart check resolves) */}
       {!engineChecked && (
         <div className="fixed inset-0 z-50 bg-[#f5f5f7]/90 backdrop-blur-md flex items-center justify-center">
+          <div
+            data-tauri-drag-region="deep"
+            className="drag-region fixed top-0 left-0 right-0 h-11"
+          />
           <div className="flex items-center gap-2.5 text-[13px] text-[#6e6e73]">
             <Loader2 className="w-4 h-4 animate-spin text-[#0071e3]" />
             正在检查开机自启与后台常驻状态...
@@ -985,7 +1426,7 @@ export function App() {
           aria-labelledby="autostart-gate-title"
         >
           {/* Keep macOS window drag bar usable */}
-          <div className="drag-region h-11 shrink-0" />
+          <div data-tauri-drag-region="deep" className="drag-region h-11 shrink-0" />
 
           <div className="flex-1 flex items-center justify-center p-6 -mt-6">
             <div className="w-full max-w-[440px] bg-white rounded-2xl border border-black/[0.08] shadow-[0_24px_64px_rgba(0,0,0,0.12)] p-6 space-y-5">
@@ -1123,11 +1564,12 @@ export function App() {
         </div>
       )}
 
-      {/* Floating Apple-style Toast (top-right with close button) */}
+      {/* Floating Apple-style Toast (below header so titlebar drag & buttons stay unobstructed) */}
       {toast && (
         <div
           role="status"
-          className="no-drag fixed top-4 right-5 z-[60] max-w-md bg-white/95 backdrop-blur-md rounded-2xl pl-4 pr-2.5 py-3 flex items-start gap-2.5 shadow-[0_10px_30px_rgba(0,0,0,0.12)] border border-black/[0.08]"
+          data-tauri-drag-region="false"
+          className="no-drag fixed top-16 right-5 z-[60] max-w-md bg-white/95 backdrop-blur-md rounded-2xl pl-4 pr-2.5 py-3 flex items-start gap-2.5 shadow-[0_10px_30px_rgba(0,0,0,0.12)] border border-black/[0.08]"
         >
           {toast.ok ? (
             <CheckCircle2 className="w-4 h-4 text-emerald-500 mt-0.5 shrink-0" />

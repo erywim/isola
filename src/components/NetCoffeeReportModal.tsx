@@ -464,10 +464,21 @@ export const NetCoffeeReportModal: React.FC<ModalProps> = ({
     setActiveTab("web");
   };
 
-  const handleCloseModal = () => {
+  const handleCloseModal = useCallback(() => {
     void api.embedCloseAllCheckers().catch(() => {});
     onClose();
-  };
+  }, [onClose]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        handleCloseModal();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleCloseModal]);
 
   const statusTone = (ind: string | null) => {
     if (ind === "none") return "bg-emerald-100 text-emerald-800";
@@ -494,7 +505,12 @@ export const NetCoffeeReportModal: React.FC<ModalProps> = ({
   const displayScore = report?.compositeScore ?? nc?.trustScore ?? null;
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/30 backdrop-blur-[3px] flex items-center justify-center p-4">
+    <div
+      className="fixed inset-0 z-50 bg-black/30 backdrop-blur-[3px] flex items-center justify-center p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) handleCloseModal();
+      }}
+    >
       <div
         className={`mac-card rounded-2xl flex flex-col overflow-hidden shadow-2xl border border-black/[0.08] ${
           activeTab === "web"
