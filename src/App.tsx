@@ -1,9 +1,10 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  ChevronRight,
   ExternalLink,
   FolderOpen,
   Loader2,
@@ -36,10 +37,28 @@ import type {
   HardwareSlotsOverview,
   MagpieBridgeStatus,
   PendingLoginUrl,
+  PortBinding,
   PreflightReport,
   SecurityGuardReport,
   ServiceAccountRuntimeInfo,
+  StartupPermissions,
 } from "./types";
+
+function extractPermissions(src: EngineStatus | StartupPermissions): StartupPermissions {
+  return {
+    autostartInstalled: src.autostartInstalled,
+    autostartLoaded: src.autostartLoaded,
+    autostartDisabledBySystem: src.autostartDisabledBySystem,
+    appManagementGranted: src.appManagementGranted,
+    appManagementNeedsRestart: src.appManagementNeedsRestart,
+    appManagementState: src.appManagementState,
+    appBundlePath: src.appBundlePath,
+  };
+}
+
+function statusSignature(val: unknown): string {
+  return JSON.stringify(val, (k, v) => (k === "checkedAt" ? undefined : v));
+}
 
 type Tab = "preflight" | "claude" | "antigravity" | "nodes" | "diagnostics";
 
@@ -50,11 +69,518 @@ interface Toast {
   detail?: string | null;
 }
 
+interface ResolvedPortDestination {
+  tab: Tab;
+  targetId: string;
+  title: string;
+  kindLabel: string;
+  kindTone: "node" | "claude" | "antigravity" | "signin";
+  isNodePrimary: boolean;
+  exitIp?: string | null;
+  exitLocation?: string | null;
+}
+
+function resolvePortDestination(
+  p: PortBinding,
+  state: AppState | null
+): ResolvedPortDestination {
+  const node = state?.nodes.find((n) => n.id === p.nodeId);
+  const exitIp = node?.lastProbe?.exitIp ?? null;
+  const exitLocation =
+    node?.lastProbe?.country
+      ? [node.lastProbe.country, node.lastProbe.city].filter(Boolean).join("/")
+      : null;
+
+  if (p.accountId.startsWith("socks-")) {
+    return {
+      tab: "nodes",
+      targetId: `node:${p.nodeId}`,
+      title: p.nodeName,
+      kindLabel: "IP 节点 · SOCKS5",
+      kindTone: "node",
+      isNodePrimary: true,
+      exitIp,
+      exitLocation,
+    };
+  }
+
+  if (p.accountId === "ag-gateway") {
+    const activeAgId = state?.antigravity?.activeAccountId;
+    return {
+      tab: "antigravity",
+      targetId: activeAgId ? `ag-account:${activeAgId}` : "ag-gateway",
+      title: p.accountName,
+      kindLabel: "Antigravity 网关",
+      kindTone: "antigravity",
+      isNodePrimary: false,
+      exitIp,
+      exitLocation,
+    };
+  }
+
+  if (p.accountId.startsWith("svc-")) {
+    const svcId = p.accountId.slice(4);
+    const sa = state?.serviceAccounts?.find((a) => a.id === svcId);
+    if (sa?.provider === "antigravity" || p.accountName.startsWith("Antigravity")) {
+      return {
+        tab: "antigravity",
+        targetId: `ag-account:${svcId}`,
+        title: sa ? sa.name : p.accountName.replace(/^Antigravity\s*·\s*/, ""),
+        kindLabel: "Antigravity 账号",
+        kindTone: "antigravity",
+        isNodePrimary: false,
+        exitIp,
+        exitLocation,
+      };
+    }
+    return {
+      tab: "nodes",
+      targetId: `node:${p.nodeId}`,
+      title: p.accountName,
+      kindLabel: "IP 节点",
+      kindTone: "node",
+      isNodePrimary: true,
+      exitIp,
+      exitLocation,
+    };
+  }
+
+  if (p.accountId === "magpie-signin") {
+    return {
+      tab: "claude",
+      targetId: "magpie-signin",
+      title: p.accountName,
+      kindLabel: "安全登录通道",
+      kindTone: "signin",
+      isNodePrimary: false,
+      exitIp,
+      exitLocation,
+    };
+  }
+
+  const magpieBinding = state?.magpieBindings?.find((b) => b.id === p.accountId);
+  if (magpieBinding) {
+    return {
+      tab: "claude",
+      targetId: `magpie-binding:${magpieBinding.id}`,
+      title: magpieBinding.label,
+      kindLabel: "Claude 账号",
+      kindTone: "claude",
+      isNodePrimary: false,
+      exitIp,
+      exitLocation,
+    };
+  }
+
+  const officialAcc = state?.accounts.find((a) => a.id === p.accountId);
+  if (officialAcc) {
+    return {
+      tab: "claude",
+      targetId: `claude-account:${officialAcc.id}`,
+      title: officialAcc.name,
+      kindLabel: "Claude 独立账号",
+      kindTone: "claude",
+      isNodePrimary: false,
+      exitIp,
+      exitLocation,
+    };
+  }
+
+  return {
+    tab: "nodes",
+    targetId: `node:${p.nodeId}`,
+    title: p.accountName,
+    kindLabel: "IP 节点",
+    kindTone: "node",
+    isNodePrimary: true,
+    exitIp,
+    exitLocation,
+  };
+}
+
+const SidebarMonitorCard = React.memo<{
+  engine: EngineStatus | null;
+  state: AppState | null;
+  sweepingHealth: boolean;
+  restarting: boolean;
+  onSweepHealthNow: () => void;
+  onRestartApp: () => void;
+  onJumpToResource: (tab: Tab, targetId: string) => void;
+}>(({
+  engine,
+  state,
+  sweepingHealth,
+  restarting,
+  onSweepHealthNow,
+  onRestartApp,
+  onJumpToResource,
+}) => {
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  const [portsOpen, setPortsOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!portsOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (
+        popoverRef.current?.contains(target) ||
+        triggerRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setPortsOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPortsOpen(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [portsOpen]);
+
+  useEffect(() => {
+    if (engine?.monitorLastSweepAt) {
+      setNowSec(Math.floor(Date.now() / 1000));
+    }
+  }, [engine?.monitorLastSweepAt]);
+
+  useEffect(() => {
+    let timer: number | null = null;
+    const start = () => {
+      if (timer !== null || document.hidden) return;
+      timer = window.setInterval(() => {
+        if (!document.hidden) {
+          setNowSec(Math.floor(Date.now() / 1000));
+        }
+      }, 5000);
+    };
+    const stop = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        stop();
+      } else {
+        setNowSec(Math.floor(Date.now() / 1000));
+        start();
+      }
+    };
+    start();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
+
+  const unhealthyCount = (engine?.activePorts ?? []).filter(
+    (p) => p.health === "unhealthy"
+  ).length;
+  const checkingCount = (engine?.activePorts ?? []).filter(
+    (p) => p.health === "checking"
+  ).length;
+  const clashDetourBad = Boolean(
+    engine?.clashDetour?.checked && !engine.clashDetour.ok
+  );
+  const hasChannelIssue = Boolean(
+    engine?.running && (unhealthyCount > 0 || clashDetourBad)
+  );
+  const sweepAgo = engine?.monitorLastSweepAt
+    ? Math.max(0, nowSec - engine.monitorLastSweepAt)
+    : null;
+  const sweepText =
+    sweepAgo === null
+      ? "实时巡检启动中"
+      : sweepAgo < 10
+      ? "刚刚巡检"
+      : sweepAgo < 60
+      ? `${sweepAgo}s 前巡检`
+      : `${Math.floor(sweepAgo / 60)}m 前巡检`;
+
+  const activePorts = engine?.activePorts ?? [];
+  const listeningCount = activePorts.filter((p) => p.listening).length;
+  const totalPortCount = activePorts.length;
+  const sortedPorts = [...activePorts].sort((a, b) => {
+    const rank = (p: PortBinding) =>
+      !p.listening || p.health === "unhealthy" ? 0 : p.health === "checking" ? 1 : 2;
+    return rank(a) - rank(b) || a.port - b.port;
+  });
+
+  return (
+    <div className="relative p-3 m-2.5 rounded-xl bg-white/75 border border-black/[0.05] space-y-2">
+      <div className="flex items-center justify-between gap-1 text-[11.5px]">
+        <span
+          className={`inline-flex items-center gap-1.5 min-w-0 truncate ${
+            hasChannelIssue
+              ? "text-rose-700 font-medium"
+              : engine?.running && (!engine.configInSync || checkingCount > 0)
+              ? "text-amber-700 font-medium"
+              : "text-[#515154]"
+          }`}
+        >
+          <span
+            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+              !engine
+                ? "bg-[#0071e3]/60 animate-pulse"
+                : !engine.running
+                ? "bg-slate-300"
+                : hasChannelIssue
+                ? "bg-rose-500 animate-pulse"
+                : !engine.configInSync || checkingCount > 0
+                ? "bg-amber-500"
+                : "bg-emerald-500"
+            }`}
+          />
+          <span className="truncate">
+            {!engine
+              ? "正在同步引擎..."
+              : !engine.running
+              ? "引擎已停止"
+              : hasChannelIssue
+              ? "代理通道掉线"
+              : !engine.configInSync
+              ? "配置待同步"
+              : checkingCount > 0
+              ? "心跳检测中"
+              : "实时监控正常"}
+          </span>
+        </span>
+        <button
+          ref={triggerRef}
+          type="button"
+          disabled={!engine}
+          onClick={() => setPortsOpen((v) => !v)}
+          aria-expanded={portsOpen}
+          aria-haspopup="dialog"
+          title="点击查看当前监听端口明细，并快速跳转到对应账号或 IP 节点"
+          className={`btn-press shrink-0 inline-flex items-center gap-0.5 px-1.5 py-0.5 -mr-1 rounded-md font-mono text-[11px] tabular-nums disabled:opacity-50 ${
+            portsOpen
+              ? "bg-[#0071e3]/12 text-[#0071e3] font-medium"
+              : unhealthyCount > 0 || (totalPortCount > 0 && listeningCount < totalPortCount)
+              ? "text-rose-600 hover:bg-rose-50 font-medium"
+              : "text-[#6e6e73] hover:bg-black/[0.06] hover:text-[#1d1d1f]"
+          }`}
+        >
+          <span>
+            {!engine
+              ? "…"
+              : totalPortCount > listeningCount
+              ? `${listeningCount}/${totalPortCount} 端口`
+              : `${listeningCount} 端口`}
+          </span>
+          {engine && (
+            <ChevronRight
+              className={`w-3 h-3 opacity-70 transition-transform ${
+                portsOpen ? "rotate-180" : ""
+              }`}
+            />
+          )}
+        </button>
+      </div>
+
+      {portsOpen && engine && (
+        <div
+          ref={popoverRef}
+          role="dialog"
+          aria-label="活跃代理端口明细"
+          className="modal-enter fixed left-[220px] bottom-2.5 z-40 w-[408px] max-w-[calc(100vw-236px)] rounded-2xl bg-white/95 backdrop-blur-xl border border-black/[0.09] shadow-[0_18px_50px_rgba(0,0,0,0.16)] overflow-hidden"
+        >
+          <div className="px-4 py-3 border-b border-black/[0.06] flex items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="text-[13px] font-semibold text-[#1d1d1f]">
+                  代理端口明细
+                </span>
+                <span className="px-1.5 py-0.5 rounded-md bg-black/[0.05] font-mono text-[10.5px] font-medium text-[#515154] tabular-nums">
+                  {listeningCount}/{totalPortCount} 监听中
+                </span>
+              </div>
+              <div className="text-[11px] text-[#86868b] mt-0.5">
+                点击任意端口直接跳转到对应账号或 IP 节点
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setPortsOpen(false)}
+              className="btn-press p-1 rounded-lg hover:bg-black/[0.06] text-[#86868b] hover:text-[#1d1d1f]"
+              aria-label="关闭端口明细"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {sortedPorts.length === 0 ? (
+            <div className="px-4 py-7 text-center text-[12.5px] text-[#86868b]">
+              当前没有配置中的代理端口（绑定账号或开放 SOCKS5 后会显示在这里）
+            </div>
+          ) : (
+            <div className="max-h-[360px] overflow-y-auto divide-y divide-black/[0.05]">
+              {sortedPorts.map((p) => {
+                const dest = resolvePortDestination(p, state);
+                const isBad = !p.listening || p.health === "unhealthy";
+                const isChecking = p.listening && p.health === "checking";
+                const toneBadgeClass =
+                  dest.kindTone === "node"
+                    ? "bg-emerald-500/12 text-emerald-700"
+                    : dest.kindTone === "antigravity"
+                    ? "bg-violet-500/12 text-violet-700"
+                    : dest.kindTone === "signin"
+                    ? "bg-indigo-500/12 text-indigo-700"
+                    : "bg-[#0071e3]/10 text-[#0071e3]";
+
+                return (
+                  <div
+                    key={`${p.accountId}-${p.port}`}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => {
+                      setPortsOpen(false);
+                      onJumpToResource(dest.tab, dest.targetId);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setPortsOpen(false);
+                        onJumpToResource(dest.tab, dest.targetId);
+                      }
+                    }}
+                    className="group w-full text-left px-4 py-2.5 hover:bg-[#0071e3]/[0.045] transition-colors cursor-pointer flex items-start justify-between gap-3"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                            isBad
+                              ? "bg-rose-500 animate-pulse"
+                              : isChecking
+                              ? "bg-amber-400"
+                              : "bg-emerald-500"
+                          }`}
+                        />
+                        <span className="font-mono text-[11.5px] font-semibold text-[#1d1d1f] bg-black/[0.045] px-1.5 py-0.5 rounded tabular-nums">
+                          :{p.port}
+                        </span>
+                        <span className="text-[12.5px] font-medium text-[#1d1d1f] truncate max-w-[190px]">
+                          {dest.title}
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 ${toneBadgeClass}`}
+                        >
+                          {dest.kindLabel}
+                        </span>
+                      </div>
+
+                      <div className="pl-3 flex items-center gap-2 flex-wrap text-[11px] text-[#86868b] tabular-nums">
+                        <span
+                          className={
+                            isBad
+                              ? "text-rose-600 font-medium"
+                              : isChecking
+                              ? "text-amber-700"
+                              : "text-emerald-700"
+                          }
+                        >
+                          {!p.listening
+                            ? "未监听"
+                            : p.health === "unhealthy"
+                            ? "通道异常"
+                            : isChecking
+                            ? "检测中"
+                            : p.latencyMs
+                            ? `在线 ${p.latencyMs}ms`
+                            : "在线"}
+                        </span>
+
+                        {!dest.isNodePrimary ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setPortsOpen(false);
+                              onJumpToResource("nodes", `node:${p.nodeId}`);
+                            }}
+                            className="btn-press inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-black/[0.04] hover:bg-[#0071e3]/10 text-[#515154] hover:text-[#0071e3] text-[10.5px] font-medium"
+                            title={`跳转到出口 IP 节点「${p.nodeName}」`}
+                          >
+                            <Network className="w-2.5 h-2.5" />
+                            <span>{p.nodeName}</span>
+                            {dest.exitIp && (
+                              <span className="font-mono opacity-75">· {dest.exitIp}</span>
+                            )}
+                          </button>
+                        ) : (
+                          (dest.exitIp || dest.exitLocation) && (
+                            <span className="font-mono text-[#6e6e73]">
+                              {[dest.exitIp, dest.exitLocation].filter(Boolean).join(" · ")}
+                            </span>
+                          )
+                        )}
+                      </div>
+
+                      {isBad && p.healthDetail && (
+                        <div className="pl-3 text-[11px] text-rose-600 leading-snug line-clamp-2">
+                          {p.healthDetail}
+                        </div>
+                      )}
+                    </div>
+
+                    <ChevronRight className="w-3.5 h-3.5 text-[#a1a1a6] group-hover:text-[#0071e3] group-hover:translate-x-0.5 transition-all shrink-0 mt-1" />
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+      <div className="text-[11px] text-[#86868b] leading-tight">
+        {clashDetourBad
+          ? `Clash 节点「${engine?.clashDetour?.leafProxy ?? "当前"}」已离线`
+          : unhealthyCount > 0
+          ? `${unhealthyCount} 个代理端口心跳失败`
+          : `每 ${engine?.monitorIntervalSecs ?? 30}s 巡检 · ${sweepText}`}
+      </div>
+      <div className="grid grid-cols-2 gap-1.5">
+        <button
+          onClick={onSweepHealthNow}
+          disabled={sweepingHealth}
+          className="btn-press flex items-center justify-center gap-1 py-1.5 rounded-lg bg-black/[0.04] hover:bg-black/[0.08] text-[11.5px] font-medium text-[#424245] disabled:opacity-50"
+          title="立即向全部活跃代理端口发送端到端心跳检测（关闭界面也在后台每 30 秒持续监控）"
+        >
+          {sweepingHealth ? (
+            <Loader2 className="w-3 h-3 animate-spin" />
+          ) : (
+            <Activity className="w-3 h-3 text-[#0071e3]" />
+          )}
+          {sweepingHealth ? "巡检中" : "立即巡检"}
+        </button>
+        <button
+          onClick={onRestartApp}
+          disabled={restarting}
+          className="btn-press flex items-center justify-center gap-1 py-1.5 rounded-lg bg-black/[0.04] hover:bg-black/[0.08] text-[11.5px] font-medium text-[#424245] disabled:opacity-50"
+          title="重启管理界面（后台 sing-box 保持运行不中断）"
+        >
+          <RotateCw className={`w-3 h-3 ${restarting ? "animate-spin" : ""}`} />
+          {restarting ? "重启中" : "重启应用"}
+        </button>
+      </div>
+    </div>
+  );
+});
+
 export function App() {
   const [tab, setTab] = useState<Tab>("claude");
   const [state, setState] = useState<AppState | null>(null);
   const [preflight, setPreflight] = useState<PreflightReport | null>(null);
   const [engine, setEngine] = useState<EngineStatus | null>(null);
+  const [startupPerms, setStartupPerms] = useState<StartupPermissions | null>(null);
   const [guardHealth, setGuardHealth] = useState<GuardHealth | null>(null);
   const [runtime, setRuntime] = useState<AccountRuntimeInfo[]>([]);
   const [serviceRuntime, setServiceRuntime] = useState<ServiceAccountRuntimeInfo[]>([]);
@@ -71,16 +597,292 @@ export function App() {
   const [syncReloading, setSyncReloading] = useState(false);
   const [switchingClashDetour, setSwitchingClashDetour] = useState(false);
   const [sweepingHealth, setSweepingHealth] = useState(false);
-  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   const [engineChecked, setEngineChecked] = useState(false);
   const [gateBusy, setGateBusy] = useState(false);
+  const [focusRequest, setFocusRequest] = useState<{
+    tab: Tab;
+    targetId: string;
+    nonce: number;
+  } | null>(null);
   const [gateError, setGateError] = useState<string | null>(null);
   const prevSigninActiveRef = useRef(false);
   const prevBtmDisabledRef = useRef(false);
   const autoReenablingRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
+  const sigMapRef = useRef<Record<string, string>>({});
+  const tabRef = useRef<Tab>(tab);
+  tabRef.current = tab;
 
-  const handleRestartApp = async () => {
+  const commitIfChanged = useCallback(
+    <T,>(key: string, setter: (value: T) => void, value: T, exact = false) => {
+      const nextSig = exact ? JSON.stringify(value) : statusSignature(value);
+      if (sigMapRef.current[key] === nextSig) return false;
+      sigMapRef.current[key] = nextSig;
+      setter(value);
+      return true;
+    },
+    []
+  );
+
+  const commitState = useCallback(
+    (st: AppState) => commitIfChanged("state", setState, st, true),
+    [commitIfChanged]
+  );
+  const commitStartupPerms = useCallback(
+    (perms: StartupPermissions) =>
+      commitIfChanged("startupPerms", setStartupPerms, perms, true),
+    [commitIfChanged]
+  );
+  const commitEngine = useCallback(
+    (eng: EngineStatus) => {
+      commitIfChanged("engine", setEngine, eng);
+      commitStartupPerms(extractPermissions(eng));
+    },
+    [commitIfChanged, commitStartupPerms]
+  );
+  const commitPreflight = useCallback(
+    (pf: PreflightReport) => commitIfChanged("preflight", setPreflight, pf),
+    [commitIfChanged]
+  );
+  const commitGuardHealth = useCallback(
+    (gh: GuardHealth) => commitIfChanged("guardHealth", setGuardHealth, gh),
+    [commitIfChanged]
+  );
+  const commitRuntime = useCallback(
+    (rt: AccountRuntimeInfo[]) => commitIfChanged("runtime", setRuntime, rt, true),
+    [commitIfChanged]
+  );
+  const commitServiceRuntime = useCallback(
+    (srt: ServiceAccountRuntimeInfo[]) =>
+      commitIfChanged("serviceRuntime", setServiceRuntime, srt, true),
+    [commitIfChanged]
+  );
+  const commitAntigravityStatus = useCallback(
+    (ag: AntigravityClashStatus) =>
+      commitIfChanged("antigravityStatus", setAntigravityStatus, ag),
+    [commitIfChanged]
+  );
+  const commitMagpieBridge = useCallback(
+    (mb: MagpieBridgeStatus) => commitIfChanged("magpieBridge", setMagpieBridge, mb),
+    [commitIfChanged]
+  );
+  const commitHardwareSlotsOverview = useCallback(
+    (hw: HardwareSlotsOverview) =>
+      commitIfChanged("hardwareSlotsOverview", setHardwareSlotsOverview, hw),
+    [commitIfChanged]
+  );
+  const commitSecurityGuards = useCallback(
+    (sg: SecurityGuardReport) => commitIfChanged("securityGuards", setSecurityGuards, sg),
+    [commitIfChanged]
+  );
+  const commitLogs = useCallback(
+    (lines: string[]) => commitIfChanged("logs", setLogs, lines, true),
+    [commitIfChanged]
+  );
+  const commitPendingLogin = useCallback(
+    (pl: PendingLoginUrl | null) =>
+      commitIfChanged("pendingLogin", setPendingLogin, pl, true),
+    [commitIfChanged]
+  );
+
+  const dismissToast = useCallback(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToast(null);
+  }, []);
+
+  const showToast = useCallback((ok: boolean, message: string, detail?: string | null) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    const id = Date.now();
+    setToast({ id, ok, message, detail });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast((prev) => (prev?.id === id ? null : prev));
+      toastTimerRef.current = null;
+    }, 5200);
+  }, []);
+
+  const hydrateSecondaryData = useCallback(
+    async (isInitialBoot = false) => {
+      const [engRes, pfRes, rtRes, plRes, sgRes, mbRes, srtRes, agRes, hwRes, ghRes] =
+        await Promise.allSettled([
+          api.getEngineStatus(),
+          api.getPreflight(),
+          api.getAccountsRuntime(),
+          api.getPendingLoginUrl(),
+          api.getSecurityGuards(),
+          api.getMagpieBridgeStatus(),
+          api.getServiceAccountsRuntime(),
+          api.getAntigravityClashStatus(),
+          api.getHardwareSlotsOverview(),
+          api.getGuardHealth(),
+        ]);
+      if (engRes.status === "fulfilled") {
+        commitEngine(engRes.value);
+        setEngineChecked(true);
+        prevBtmDisabledRef.current = !!engRes.value.autostartDisabledBySystem;
+      }
+      if (pfRes.status === "fulfilled") {
+        commitPreflight(pfRes.value);
+        if (isInitialBoot && !pfRes.value.allCriticalReady) {
+          setTab("preflight");
+        }
+      }
+      if (rtRes.status === "fulfilled") commitRuntime(rtRes.value);
+      if (plRes.status === "fulfilled") commitPendingLogin(plRes.value);
+      if (sgRes.status === "fulfilled") commitSecurityGuards(sgRes.value);
+      if (mbRes.status === "fulfilled") {
+        commitMagpieBridge(mbRes.value);
+        prevSigninActiveRef.current = !!mbRes.value.activeSigninSlot;
+      }
+      if (srtRes.status === "fulfilled") commitServiceRuntime(srtRes.value);
+      if (agRes.status === "fulfilled") commitAntigravityStatus(agRes.value);
+      if (hwRes.status === "fulfilled" && hwRes.value) {
+        commitHardwareSlotsOverview(hwRes.value);
+      }
+      if (ghRes.status === "fulfilled") commitGuardHealth(ghRes.value);
+    },
+    [
+      commitAntigravityStatus,
+      commitEngine,
+      commitGuardHealth,
+      commitHardwareSlotsOverview,
+      commitMagpieBridge,
+      commitPendingLogin,
+      commitPreflight,
+      commitRuntime,
+      commitSecurityGuards,
+      commitServiceRuntime,
+    ]
+  );
+
+  const refreshAll = useCallback(async () => {
+    try {
+      const st = await api.getState();
+      commitState(st);
+      await hydrateSecondaryData(false);
+    } catch (err) {
+      setEngineChecked(true);
+      showToast(false, "加载状态失败", String(err));
+    }
+  }, [commitState, hydrateSecondaryData, showToast]);
+
+  // Targeted domain refreshers avoid hammering unrelated backend subsystems on every mutation.
+  const refreshEngineAndState = useCallback(async () => {
+    const [stRes, engRes, ghRes] = await Promise.allSettled([
+      api.getState(),
+      api.getEngineStatus(),
+      api.getGuardHealth(),
+    ]);
+    if (stRes.status === "fulfilled") commitState(stRes.value);
+    if (engRes.status === "fulfilled") commitEngine(engRes.value);
+    if (ghRes.status === "fulfilled") commitGuardHealth(ghRes.value);
+  }, [commitEngine, commitGuardHealth, commitState]);
+
+  const refreshClaudeDomain = useCallback(
+    async (includeState = true) => {
+      const [stRes, engRes, rtRes, mbRes, hwRes] = await Promise.allSettled([
+        includeState ? api.getState() : Promise.resolve(null),
+        api.getEngineStatus(),
+        api.getAccountsRuntime(),
+        api.getMagpieBridgeStatus(),
+        api.getHardwareSlotsOverview(),
+      ]);
+      if (stRes.status === "fulfilled" && stRes.value) commitState(stRes.value);
+      if (engRes.status === "fulfilled") commitEngine(engRes.value);
+      if (rtRes.status === "fulfilled") commitRuntime(rtRes.value);
+      if (mbRes.status === "fulfilled") {
+        commitMagpieBridge(mbRes.value);
+        prevSigninActiveRef.current = !!mbRes.value.activeSigninSlot;
+      }
+      if (hwRes.status === "fulfilled" && hwRes.value) {
+        commitHardwareSlotsOverview(hwRes.value);
+      }
+    },
+    [
+      commitEngine,
+      commitHardwareSlotsOverview,
+      commitMagpieBridge,
+      commitRuntime,
+      commitState,
+    ]
+  );
+
+  const refreshHardwareDomain = useCallback(
+    async (includeState = true) => {
+      const [stRes, engRes, hwRes, mbRes] = await Promise.allSettled([
+        includeState ? api.getState() : Promise.resolve(null),
+        api.getEngineStatus(),
+        api.getHardwareSlotsOverview(),
+        api.getMagpieBridgeStatus(),
+      ]);
+      if (stRes.status === "fulfilled" && stRes.value) commitState(stRes.value);
+      if (engRes.status === "fulfilled") commitEngine(engRes.value);
+      if (hwRes.status === "fulfilled" && hwRes.value) {
+        commitHardwareSlotsOverview(hwRes.value);
+      }
+      if (mbRes.status === "fulfilled") commitMagpieBridge(mbRes.value);
+    },
+    [commitEngine, commitHardwareSlotsOverview, commitMagpieBridge, commitState]
+  );
+
+  const refreshAntigravityDomain = useCallback(
+    async (includeState = true) => {
+      const [stRes, engRes, srtRes, agRes] = await Promise.allSettled([
+        includeState ? api.getState() : Promise.resolve(null),
+        api.getEngineStatus(),
+        api.getServiceAccountsRuntime(),
+        api.getAntigravityClashStatus(),
+      ]);
+      if (stRes.status === "fulfilled" && stRes.value) commitState(stRes.value);
+      if (engRes.status === "fulfilled") commitEngine(engRes.value);
+      if (srtRes.status === "fulfilled") commitServiceRuntime(srtRes.value);
+      if (agRes.status === "fulfilled") commitAntigravityStatus(agRes.value);
+    },
+    [commitAntigravityStatus, commitEngine, commitServiceRuntime, commitState]
+  );
+
+  const refreshPreflightPoll = useCallback(async () => {
+    const [pfRes, engRes, ghRes] = await Promise.allSettled([
+      api.getPreflight(),
+      api.getEngineStatus(),
+      api.getGuardHealth(),
+    ]);
+    if (pfRes.status === "fulfilled") commitPreflight(pfRes.value);
+    if (engRes.status === "fulfilled") commitEngine(engRes.value);
+    if (ghRes.status === "fulfilled") commitGuardHealth(ghRes.value);
+  }, [commitEngine, commitGuardHealth, commitPreflight]);
+
+  const refreshPreflightDomain = useCallback(async () => {
+    const [stRes, pfRes, engRes, ghRes, sgRes] = await Promise.allSettled([
+      api.getState(),
+      api.getPreflight(),
+      api.getEngineStatus(),
+      api.getGuardHealth(),
+      api.getSecurityGuards(),
+    ]);
+    if (stRes.status === "fulfilled") commitState(stRes.value);
+    if (pfRes.status === "fulfilled") commitPreflight(pfRes.value);
+    if (engRes.status === "fulfilled") commitEngine(engRes.value);
+    if (ghRes.status === "fulfilled") commitGuardHealth(ghRes.value);
+    if (sgRes.status === "fulfilled") commitSecurityGuards(sgRes.value);
+  }, [commitEngine, commitGuardHealth, commitPreflight, commitSecurityGuards, commitState]);
+
+  const refreshDiagnosticsDomain = useCallback(async () => {
+    const [sgRes, pfRes, ghRes] = await Promise.allSettled([
+      api.getSecurityGuards(),
+      api.getPreflight(),
+      api.getGuardHealth(),
+    ]);
+    if (sgRes.status === "fulfilled") commitSecurityGuards(sgRes.value);
+    if (pfRes.status === "fulfilled") commitPreflight(pfRes.value);
+    if (ghRes.status === "fulfilled") commitGuardHealth(ghRes.value);
+  }, [commitGuardHealth, commitPreflight, commitSecurityGuards]);
+
+  const handleRestartApp = useCallback(async () => {
     setRestarting(true);
     try {
       await api.restartApp();
@@ -88,41 +890,43 @@ export function App() {
       setRestarting(false);
       showToast(false, "重启应用失败", String(err));
     }
-  };
+  }, [showToast]);
 
-  const handleSyncReloadEngine = async () => {
+  const handleSyncReloadEngine = useCallback(async () => {
     setSyncReloading(true);
     try {
       const eng = await api.startOrReloadEngine();
-      setEngine(eng);
-      await refreshAll();
+      commitEngine(eng);
+      await refreshEngineAndState();
       showToast(true, "已同步配置并重载后台 sing-box 引擎");
     } catch (err) {
       showToast(false, "同步重载引擎失败", String(err));
     } finally {
       setSyncReloading(false);
     }
-  };
+  }, [commitEngine, refreshEngineAndState, showToast]);
 
-  const handleSwitchClashDetour = async (preferredProxy?: string | null) => {
-    setSwitchingClashDetour(true);
-    try {
-      const res = await api.switchClashDetourNode(preferredProxy);
-      await refreshAll();
-      showToast(res.ok, res.message, res.detail);
-    } catch (err) {
-      showToast(false, "切换 Clash 跳板节点失败", String(err));
-    } finally {
-      setSwitchingClashDetour(false);
-    }
-  };
+  const handleSwitchClashDetour = useCallback(
+    async (preferredProxy?: string | null) => {
+      setSwitchingClashDetour(true);
+      try {
+        const res = await api.switchClashDetourNode(preferredProxy);
+        await refreshEngineAndState();
+        showToast(res.ok, res.message, res.detail);
+      } catch (err) {
+        showToast(false, "切换 Clash 跳板节点失败", String(err));
+      } finally {
+        setSwitchingClashDetour(false);
+      }
+    },
+    [refreshEngineAndState, showToast]
+  );
 
-  const handleSweepHealthNow = async () => {
+  const handleSweepHealthNow = useCallback(async () => {
     setSweepingHealth(true);
     try {
       const eng = await api.triggerLiveHealthSweep();
-      setEngine(eng);
-      setNowSec(Math.floor(Date.now() / 1000));
+      commitEngine(eng);
       const bad = eng.activePorts.filter((p) => p.health === "unhealthy");
       if (bad.length > 0) {
         showToast(
@@ -145,70 +949,17 @@ export function App() {
     } finally {
       setSweepingHealth(false);
     }
-  };
+  }, [commitEngine, showToast]);
 
-  const dismissToast = useCallback(() => {
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = null;
-    }
-    setToast(null);
-  }, []);
+  const appManagementGranted = Boolean(startupPerms?.appManagementGranted);
+  const appManagementNeedsRestart = Boolean(startupPerms?.appManagementNeedsRestart);
+  const autostartInstalled = Boolean(startupPerms?.autostartInstalled);
+  const autostartLoaded = Boolean(startupPerms?.autostartLoaded);
+  const autostartDisabledBySystem = Boolean(startupPerms?.autostartDisabledBySystem);
 
-  const showToast = useCallback((ok: boolean, message: string, detail?: string | null) => {
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current);
-    }
-    const id = Date.now();
-    setToast({ id, ok, message, detail });
-    toastTimerRef.current = window.setTimeout(() => {
-      setToast((prev) => (prev?.id === id ? null : prev));
-      toastTimerRef.current = null;
-    }, 5200);
-  }, []);
-
-  const refreshAll = useCallback(async () => {
-    try {
-      const [st, pf, eng, rt, pl, sg, mb, srt, ags, hw] = await Promise.all([
-        api.getState(),
-        api.getPreflight(),
-        api.getEngineStatus(),
-        api.getAccountsRuntime(),
-        api.getPendingLoginUrl(),
-        api.getSecurityGuards(),
-        api.getMagpieBridgeStatus(),
-        api.getServiceAccountsRuntime(),
-        api.getAntigravityClashStatus(),
-        api.getHardwareSlotsOverview().catch(() => null),
-      ]);
-      setState(st);
-      setPreflight(pf);
-      setEngine(eng);
-      setEngineChecked(true);
-      setRuntime(rt);
-      setPendingLogin(pl);
-      setSecurityGuards(sg);
-      setMagpieBridge(mb);
-      setServiceRuntime(srt);
-      setAntigravityStatus(ags);
-      if (hw) setHardwareSlotsOverview(hw);
-      prevSigninActiveRef.current = !!mb.activeSigninSlot;
-      prevBtmDisabledRef.current = !!eng.autostartDisabledBySystem;
-    } catch (err) {
-      setEngineChecked(true);
-      showToast(false, "加载状态失败", String(err));
-    }
-  }, [showToast]);
-
-  const appManagementReady = Boolean(
-    engine && engine.appManagementGranted && !engine.appManagementNeedsRestart
-  );
-  const autostartReady = Boolean(
-    engine &&
-      engine.autostartInstalled &&
-      engine.autostartLoaded &&
-      !engine.autostartDisabledBySystem
-  );
+  const appManagementReady = appManagementGranted && !appManagementNeedsRestart;
+  const autostartReady =
+    autostartInstalled && autostartLoaded && !autostartDisabledBySystem;
   const showPermissionGate = engineChecked && (!appManagementReady || !autostartReady);
 
   const handleOpenAppManagementFromGate = useCallback(async () => {
@@ -217,14 +968,14 @@ export function App() {
     try {
       const res = await api.openMacosAppManagement();
       showToast(res.ok, res.message, res.detail);
-      const eng = await api.getEngineStatus();
-      setEngine(eng);
+      const perms = await api.getStartupPermissions();
+      commitStartupPerms(perms);
     } catch (err) {
       setGateError(String(err));
     } finally {
       setGateBusy(false);
     }
-  }, [showToast]);
+  }, [commitStartupPerms, showToast]);
 
   const handleRevealAppFromGate = useCallback(async () => {
     try {
@@ -240,7 +991,9 @@ export function App() {
     setGateError(null);
     try {
       const res = await api.setSingboxAutostart(true);
-      await refreshAll();
+      const perms = await api.getStartupPermissions();
+      commitStartupPerms(perms);
+      void refreshAll();
       if (res.ok) {
         showToast(true, res.message, res.detail);
       } else {
@@ -251,121 +1004,364 @@ export function App() {
     } finally {
       setGateBusy(false);
     }
-  }, [refreshAll, showToast]);
+  }, [commitStartupPerms, refreshAll, showToast]);
 
   // While the mandatory permission gate is blocking the app:
   // 1) Hide any native child checker webview so nothing sits above the mask.
-  // 2) Poll every 1.5s to detect App Management toggle (prompting restart if needed)
-  //    and macOS Login Items toggle (auto-registering & unlocking once both are ready).
+  // 2) Poll lightweight permission status every 1.5s (non-overlapping, paused when hidden,
+  //    off main thread, zero Clash/Docker calls) to detect App Management & Login Items toggles.
   useEffect(() => {
     if (!showPermissionGate) return;
     void api.embedHideCheckerView().catch(() => {});
-    const timer = setInterval(() => {
-      void api
-        .getEngineStatus()
-        .then(async (eng) => {
-          const wasDisabled = prevBtmDisabledRef.current;
-          prevBtmDisabledRef.current = eng.autostartDisabledBySystem;
-          setEngine(eng);
-          const appMgmtOk = eng.appManagementGranted && !eng.appManagementNeedsRestart;
-          const autostartOk =
-            eng.autostartInstalled &&
-            eng.autostartLoaded &&
-            !eng.autostartDisabledBySystem;
-          if (appMgmtOk && autostartOk) {
-            setGateError(null);
-            await refreshAll();
-            return;
-          }
-          // User just turned the Login Items switch ON in macOS System Settings -> auto-bootstrap!
-          if (
-            appMgmtOk &&
-            wasDisabled &&
-            !eng.autostartDisabledBySystem &&
-            eng.autostartInstalled &&
-            !eng.autostartLoaded &&
-            !autoReenablingRef.current
-          ) {
-            autoReenablingRef.current = true;
-            try {
-              await api.setSingboxAutostart(true);
-              await refreshAll();
-            } catch {
-              // ignore; user can click verify button
-            } finally {
-              autoReenablingRef.current = false;
-            }
-          }
-        })
-        .catch(() => {});
-    }, 1500);
-    return () => clearInterval(timer);
-  }, [showPermissionGate, refreshAll]);
+    let cancelled = false;
+    let timer: number | null = null;
 
-  useEffect(() => {
-    void (async () => {
-      await refreshAll();
-      // If critical dependencies like sing-box or built-in kernel guards are missing, guide user to Preflight first
+    const pollOnce = async () => {
       try {
-        const pf = await api.getPreflight();
-        if (!pf.allCriticalReady) {
-          setTab("preflight");
+        const perms = await api.getStartupPermissions();
+        if (cancelled) return;
+        const wasDisabled = prevBtmDisabledRef.current;
+        prevBtmDisabledRef.current = perms.autostartDisabledBySystem;
+        commitStartupPerms(perms);
+        const appMgmtOk = perms.appManagementGranted && !perms.appManagementNeedsRestart;
+        const autostartOk =
+          perms.autostartInstalled &&
+          perms.autostartLoaded &&
+          !perms.autostartDisabledBySystem;
+        if (appMgmtOk && autostartOk) {
+          setGateError(null);
+          await refreshAll();
+          return;
+        }
+        // User just turned the Login Items switch ON in macOS System Settings -> auto-bootstrap!
+        if (
+          appMgmtOk &&
+          wasDisabled &&
+          !perms.autostartDisabledBySystem &&
+          perms.autostartInstalled &&
+          !perms.autostartLoaded &&
+          !autoReenablingRef.current
+        ) {
+          autoReenablingRef.current = true;
+          try {
+            await api.setSingboxAutostart(true);
+            await refreshAll();
+          } catch {
+            // ignore; user can click verify button
+          } finally {
+            autoReenablingRef.current = false;
+          }
         }
       } catch {
-        // ignore
+        // ignore transient poll errors
       }
-    })();
-  }, [refreshAll]);
+    };
+
+    const schedule = () => {
+      if (cancelled || document.hidden) return;
+      timer = window.setTimeout(async () => {
+        if (cancelled || document.hidden) return;
+        await pollOnce();
+        if (!cancelled && !document.hidden) schedule();
+      }, 1500);
+    };
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (timer !== null) {
+          window.clearTimeout(timer);
+          timer = null;
+        }
+      } else if (!cancelled && timer === null) {
+        void pollOnce().finally(() => {
+          if (!cancelled && !document.hidden && timer === null) schedule();
+        });
+      }
+    };
+
+    schedule();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [showPermissionGate, commitStartupPerms, refreshAll]);
+
+  // Fast two-phase bootstrap:
+  // Phase 1 (~15-30ms): fetch persisted state + lightweight permission check, render real UI,
+  // then reveal the initially hidden native window so there is ZERO blank white screen on launch/restart.
+  // Phase 2: hydrate all heavier live inspections in parallel on Tokio worker threads.
+  useEffect(() => {
+    let revealed = false;
+    let rafFallbackTimer: number | null = null;
+    const revealNow = () => {
+      if (revealed) return;
+      revealed = true;
+      if (rafFallbackTimer !== null) {
+        window.clearTimeout(rafFallbackTimer);
+        rafFallbackTimer = null;
+      }
+      void api.revealMainWindow().catch(() => {});
+    };
+    const revealAfterPaint = () => {
+      if (revealed) return;
+      // On macOS, a hidden WKWebView (`visible: false`) may throttle/defer rAF; arm a short
+      // direct timer so the window still reveals immediately after React commits.
+      if (rafFallbackTimer === null) {
+        rafFallbackTimer = window.setTimeout(revealNow, 45);
+      }
+      requestAnimationFrame(() => {
+        requestAnimationFrame(revealNow);
+      });
+    };
+    const revealFallbackTimer = window.setTimeout(revealNow, 180);
+
+    void Promise.all([api.getState(), api.getStartupPermissions()])
+      .then(([st, perms]) => {
+        commitState(st);
+        commitStartupPerms(perms);
+        prevBtmDisabledRef.current = !!perms.autostartDisabledBySystem;
+        setEngineChecked(true);
+      })
+      .catch((err) => {
+        setEngineChecked(true);
+        showToast(false, "加载状态失败", String(err));
+      })
+      .finally(() => {
+        window.clearTimeout(revealFallbackTimer);
+        revealAfterPaint();
+      });
+
+    void hydrateSecondaryData(true);
+
+    return () => {
+      window.clearTimeout(revealFallbackTimer);
+      if (rafFallbackTimer !== null) {
+        window.clearTimeout(rafFallbackTimer);
+      }
+    };
+  }, [commitStartupPerms, commitState, hydrateSecondaryData, showToast]);
 
   // Subscribe to instant push updates from the 24/7 background heartbeat monitor
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     void listen<EngineStatus>("proxy-health-updated", (ev) => {
-      if (ev.payload) {
-        setEngine(ev.payload);
-        setNowSec(Math.floor(Date.now() / 1000));
+      if (!disposed && ev.payload) {
+        commitEngine(ev.payload);
       }
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) fn();
+      else unlisten = fn;
     });
-    const clock = setInterval(() => {
-      setNowSec(Math.floor(Date.now() / 1000));
-    }, 5000);
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
-      clearInterval(clock);
     };
-  }, []);
+  }, [commitEngine]);
 
-  // Light polling for engine status, Magpie bridge drift/auto-bind & captured AdsPower /login URL
+  const switchTab = useCallback(
+    (nextTab: Tab) => {
+      setTab(nextTab);
+      if (nextTab === "diagnostics") {
+        void Promise.allSettled([api.getLogs(200), api.getSecurityGuards()]).then(
+          ([logsRes, sgRes]) => {
+            if (logsRes.status === "fulfilled") commitLogs(logsRes.value);
+            if (sgRes.status === "fulfilled") commitSecurityGuards(sgRes.value);
+          }
+        );
+      } else if (nextTab === "preflight") {
+        void refreshPreflightPoll();
+      } else if (nextTab === "claude") {
+        void Promise.allSettled([
+          api.getAccountsRuntime(),
+          api.getMagpieBridgeStatus(),
+          api.getHardwareSlotsOverview(),
+        ]).then(([rtRes, mbRes, hwRes]) => {
+          if (rtRes.status === "fulfilled") commitRuntime(rtRes.value);
+          if (mbRes.status === "fulfilled") {
+            commitMagpieBridge(mbRes.value);
+            prevSigninActiveRef.current = !!mbRes.value.activeSigninSlot;
+          }
+          if (hwRes.status === "fulfilled" && hwRes.value) {
+            commitHardwareSlotsOverview(hwRes.value);
+          }
+        });
+      } else if (nextTab === "antigravity") {
+        void Promise.allSettled([
+          api.getServiceAccountsRuntime(),
+          api.getAntigravityClashStatus(),
+        ]).then(([srtRes, agRes]) => {
+          if (srtRes.status === "fulfilled") commitServiceRuntime(srtRes.value);
+          if (agRes.status === "fulfilled") commitAntigravityStatus(agRes.value);
+        });
+      }
+    },
+    [
+      commitAntigravityStatus,
+      commitHardwareSlotsOverview,
+      commitLogs,
+      commitMagpieBridge,
+      commitRuntime,
+      commitSecurityGuards,
+      commitServiceRuntime,
+      refreshPreflightPoll,
+    ]
+  );
+
+  const handleJumpToResource = useCallback(
+    (targetTab: Tab, targetId: string) => {
+      switchTab(targetTab);
+      setFocusRequest({ tab: targetTab, targetId, nonce: Date.now() });
+    },
+    [switchTab]
+  );
+
+  const focusNodeRequest = useMemo(() => {
+    if (focusRequest?.tab === "nodes" && focusRequest.targetId.startsWith("node:")) {
+      return { nodeId: focusRequest.targetId.slice(5), nonce: focusRequest.nonce };
+    }
+    return null;
+  }, [focusRequest]);
+
   useEffect(() => {
-    void api.getGuardHealth().then(setGuardHealth).catch(() => {});
-    const timer = setInterval(() => {
-      void Promise.all([
-        api.getEngineStatus().then(setEngine).catch(() => {}),
-        api.getGuardHealth().then(setGuardHealth).catch(() => {}),
-        api.getAccountsRuntime().then(setRuntime).catch(() => {}),
-        api.getServiceAccountsRuntime().then(setServiceRuntime).catch(() => {}),
-        api.getAntigravityClashStatus().then(setAntigravityStatus).catch(() => {}),
-        api.getPendingLoginUrl().then(setPendingLogin).catch(() => {}),
-        api
-          .getMagpieBridgeStatus()
-          .then((mb) => {
-            const wasActive = prevSigninActiveRef.current;
-            const nowActive = !!mb.activeSigninSlot;
-            prevSigninActiveRef.current = nowActive;
-            setMagpieBridge(mb);
-            if (wasActive && !nowActive) {
-              // Sign-in slot completed or expired -> refresh state & engine ports immediately
-              void api.getState().then(setState).catch(() => {});
-              void api.getEngineStatus().then(setEngine).catch(() => {});
-            }
-          })
-          .catch(() => {}),
-      ]);
-    }, 4000);
-    return () => clearInterval(timer);
-  }, []);
+    if (!focusRequest || tab !== focusRequest.tab) return;
+    let cancelled = false;
+    let attempts = 0;
+    let retryTimer: number | null = null;
+
+    const tryLocate = () => {
+      if (cancelled) return;
+      const escaped =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(focusRequest.targetId)
+          : focusRequest.targetId.replace(/["\\]/g, "\\$&");
+      const el = document.querySelector<HTMLElement>(`[data-focus-target="${escaped}"]`);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        el.classList.remove("focus-flash");
+        void el.offsetWidth;
+        el.classList.add("focus-flash");
+        window.setTimeout(() => {
+          el.classList.remove("focus-flash");
+        }, 1850);
+        setFocusRequest((cur) => (cur?.nonce === focusRequest.nonce ? null : cur));
+        return;
+      }
+      attempts += 1;
+      if (attempts < 16) {
+        retryTimer = window.setTimeout(tryLocate, 80);
+      } else {
+        setFocusRequest((cur) => (cur?.nonce === focusRequest.nonce ? null : cur));
+      }
+    };
+
+    const rafId = requestAnimationFrame(tryLocate);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafId);
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+    };
+  }, [focusRequest, tab, state, magpieBridge]);
+
+  // Adaptive, visibility-aware, tab-scoped 4s background poller with single batched commit
+  // and equality-checked setters (zero React re-renders when state is unchanged!).
+  useEffect(() => {
+    if (showPermissionGate) return;
+    let cancelled = false;
+    let timer: number | null = null;
+
+    const pollOnce = async () => {
+      const currentTab = tabRef.current;
+      const pollClaude = currentTab === "claude" || prevSigninActiveRef.current;
+      const pollAntigravity = currentTab === "antigravity";
+
+      const [engRes, ghRes, plRes, rtRes, mbRes, srtRes, agRes] =
+        await Promise.allSettled([
+          api.getEngineStatus(),
+          api.getGuardHealth(),
+          api.getPendingLoginUrl(),
+          pollClaude ? api.getAccountsRuntime() : Promise.resolve(null),
+          pollClaude ? api.getMagpieBridgeStatus() : Promise.resolve(null),
+          pollAntigravity ? api.getServiceAccountsRuntime() : Promise.resolve(null),
+          pollAntigravity ? api.getAntigravityClashStatus() : Promise.resolve(null),
+        ]);
+
+      if (cancelled) return;
+
+      let signinTransitioned = false;
+      if (engRes.status === "fulfilled") commitEngine(engRes.value);
+      if (ghRes.status === "fulfilled") commitGuardHealth(ghRes.value);
+      if (plRes.status === "fulfilled") commitPendingLogin(plRes.value);
+      if (rtRes.status === "fulfilled" && rtRes.value) commitRuntime(rtRes.value);
+      if (srtRes.status === "fulfilled" && srtRes.value) {
+        commitServiceRuntime(srtRes.value);
+      }
+      if (agRes.status === "fulfilled" && agRes.value) {
+        commitAntigravityStatus(agRes.value);
+      }
+      if (mbRes.status === "fulfilled" && mbRes.value) {
+        const wasActive = prevSigninActiveRef.current;
+        const nowActive = !!mbRes.value.activeSigninSlot;
+        prevSigninActiveRef.current = nowActive;
+        commitMagpieBridge(mbRes.value);
+        signinTransitioned = wasActive && !nowActive;
+      }
+
+      if (signinTransitioned) {
+        // Sign-in slot completed or expired -> refresh state & engine ports immediately
+        const [stRes, nextEngRes] = await Promise.allSettled([
+          api.getState(),
+          api.getEngineStatus(),
+        ]);
+        if (!cancelled) {
+          if (stRes.status === "fulfilled") commitState(stRes.value);
+          if (nextEngRes.status === "fulfilled") commitEngine(nextEngRes.value);
+        }
+      }
+    };
+
+    const schedule = () => {
+      if (cancelled || document.hidden) return;
+      timer = window.setTimeout(async () => {
+        if (cancelled || document.hidden) return;
+        await pollOnce();
+        if (!cancelled && !document.hidden) schedule();
+      }, 4000);
+    };
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (timer !== null) {
+          window.clearTimeout(timer);
+          timer = null;
+        }
+      } else if (!cancelled && timer === null) {
+        void pollOnce().finally(() => {
+          if (!cancelled && !document.hidden && timer === null) schedule();
+        });
+      }
+    };
+
+    schedule();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [
+    showPermissionGate,
+    commitAntigravityStatus,
+    commitEngine,
+    commitGuardHealth,
+    commitMagpieBridge,
+    commitPendingLogin,
+    commitRuntime,
+    commitServiceRuntime,
+    commitState,
+  ]);
 
   // macOS native keyboard shortcuts: Cmd+1..5 switches sidebar tabs, Cmd+R refreshes state cleanly
   useEffect(() => {
@@ -391,46 +1387,76 @@ export function App() {
       const idx = Number(e.key) - 1;
       if (idx >= 0 && idx < tabOrder.length) {
         e.preventDefault();
-        const nextTab = tabOrder[idx];
-        setTab(nextTab);
-        if (nextTab === "diagnostics") {
-          void api.getLogs(200).then(setLogs).catch(() => {});
-        }
+        switchTab(tabOrder[idx]);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [showPermissionGate, engineChecked, refreshAll]);
+  }, [showPermissionGate, engineChecked, refreshAll, switchTab]);
 
-  // Poll hardware slot container status gently every 8s while viewing Claude tab
+  // Poll hardware slot container status gently every 8s while viewing Claude tab (paused when hidden or gated)
   useEffect(() => {
-    if (tab !== "claude") return;
-    const timer = setInterval(() => {
-      void api
-        .getHardwareSlotsOverview()
-        .then(setHardwareSlotsOverview)
-        .catch(() => {});
-    }, 8000);
-    return () => clearInterval(timer);
-  }, [tab]);
+    if (tab !== "claude" || showPermissionGate) return;
+    let cancelled = false;
+    let timer: number | null = null;
 
-  const handlePreflightAction = async (
-    actionId: string,
-    downloadProxy?: string
-  ): Promise<ActionFeedback> => {
-    try {
-      const res = await api.executePreflightAction(actionId, downloadProxy);
-      showToast(res.ok, res.message, res.detail);
-      await refreshAll();
-      return res;
-    } catch (err) {
-      const msg = String(err);
-      showToast(false, "操作未完成", msg);
-      return { ok: false, message: msg, detail: null };
-    }
-  };
+    const pollOnce = async () => {
+      try {
+        const hw = await api.getHardwareSlotsOverview();
+        if (!cancelled && hw) commitHardwareSlotsOverview(hw);
+      } catch {
+        // ignore transient errors
+      }
+    };
 
-  const handleImportLegacy = async () => {
+    const schedule = () => {
+      if (cancelled || document.hidden) return;
+      timer = window.setTimeout(async () => {
+        if (cancelled || document.hidden) return;
+        await pollOnce();
+        if (!cancelled && !document.hidden) schedule();
+      }, 8000);
+    };
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (timer !== null) {
+          window.clearTimeout(timer);
+          timer = null;
+        }
+      } else if (!cancelled && timer === null) {
+        void pollOnce().finally(() => {
+          if (!cancelled && !document.hidden && timer === null) schedule();
+        });
+      }
+    };
+
+    schedule();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [tab, showPermissionGate, commitHardwareSlotsOverview]);
+
+  const handlePreflightAction = useCallback(
+    async (actionId: string, downloadProxy?: string): Promise<ActionFeedback> => {
+      try {
+        const res = await api.executePreflightAction(actionId, downloadProxy);
+        showToast(res.ok, res.message, res.detail);
+        await refreshPreflightDomain();
+        return res;
+      } catch (err) {
+        const msg = String(err);
+        showToast(false, "操作未完成", msg);
+        return { ok: false, message: msg, detail: null };
+      }
+    },
+    [refreshPreflightDomain, showToast]
+  );
+
+  const handleImportLegacy = useCallback(async () => {
     try {
       const res = await api.importLegacyNodes();
       if (res.imported.length > 0) {
@@ -448,92 +1474,928 @@ export function App() {
           `全部 ${res.skippedDuplicates} 个旧节点已在节点池中，未重复导入`
         );
       }
-      await refreshAll();
+      await refreshPreflightDomain();
     } catch (err) {
       showToast(false, "导入旧节点失败", String(err));
     }
-  };
+  }, [refreshPreflightDomain, showToast]);
 
-  const handleCopyText = (text: string, label: string) => {
-    void navigator.clipboard.writeText(text);
-    showToast(true, `已复制${label}`, text);
-  };
+  const handleCopyText = useCallback(
+    (text: string, label: string) => {
+      void navigator.clipboard.writeText(text);
+      showToast(true, `已复制${label}`, text);
+    },
+    [showToast]
+  );
 
-  const handleProbeNode = async (nodeId: string) => {
-    try {
-      const res = await api.probeNode(nodeId);
-      await refreshAll();
-      if (res.ok) {
-        const agg = res.ipReport;
-        const bits: string[] = [];
-        if (agg?.compositeScore !== null && agg?.compositeScore !== undefined) {
-          bits.push(`多源综合 ${agg.compositeScore} 分 (${agg.verdictLabel.split(" · ")[0]})`);
+  const handleProbeNode = useCallback(
+    async (nodeId: string) => {
+      try {
+        const res = await api.probeNode(nodeId);
+        await refreshEngineAndState();
+        if (res.ok) {
+          const agg = res.ipReport;
+          const bits: string[] = [];
+          if (agg?.compositeScore !== null && agg?.compositeScore !== undefined) {
+            bits.push(`多源综合 ${agg.compositeScore} 分 (${agg.verdictLabel.split(" · ")[0]})`);
+          }
+          if (agg?.ipTypeConsensus === "residential") bits.push("家庭住宅IP");
+          else if (agg?.ipTypeConsensus === "datacenter") bits.push("机房IP");
+          else if (agg?.ipTypeConsensus === "mixed") bits.push("⚠️ 属性存在分歧");
+          if (agg?.anyDnsLeaked) bits.push("⚠️ DNS 泄露");
+          else if (agg && agg.dnsSources.length > 0) bits.push("双DNS无泄露");
+          showToast(
+            true,
+            `多源并发检测完成 · 出口 ${res.exitIp ?? "-"}`,
+            [
+              `Anthropic API 401 (${res.apiLatencyMs ?? 0}ms)`,
+              ...bits,
+              "遥测拦截生效",
+            ].join(" · ")
+          );
+        } else {
+          showToast(false, "节点探测未通过", res.error);
         }
-        if (agg?.ipTypeConsensus === "residential") bits.push("家庭住宅IP");
-        else if (agg?.ipTypeConsensus === "datacenter") bits.push("机房IP");
-        else if (agg?.ipTypeConsensus === "mixed") bits.push("⚠️ 属性存在分歧");
-        if (agg?.anyDnsLeaked) bits.push("⚠️ DNS 泄露");
-        else if (agg && agg.dnsSources.length > 0) bits.push("双DNS无泄露");
+      } catch (err) {
+        showToast(false, "节点探测失败", String(err));
+      }
+    },
+    [refreshEngineAndState, showToast]
+  );
+
+  const handleOpenCheckers = useCallback(
+    async (nodeId: string, urls?: string[]) => {
+      try {
+        const res = await api.openNodeCheckerBrowsers(nodeId, urls);
+        await refreshEngineAndState();
+        showToast(res.ok, res.message, res.detail);
+      } catch (err) {
+        showToast(false, "打开隔离复核网页失败", String(err));
+      }
+    },
+    [refreshEngineAndState, showToast]
+  );
+
+  const handleAddCheckerSite = useCallback(
+    async (name: string, url: string, requiresHumanVerification: boolean) => {
+      try {
+        const next = await api.addCheckerSite(name, url, requiresHumanVerification);
+        commitState(next);
+        showToast(true, `已添加自定义检测站「${name}」`, url);
+      } catch (err) {
+        showToast(false, "添加检测站失败", String(err));
+        throw err;
+      }
+    },
+    [commitState, showToast]
+  );
+
+  const handleToggleCheckerSite = useCallback(
+    async (siteId: string, enabled: boolean) => {
+      try {
+        const next = await api.toggleCheckerSite(siteId, enabled);
+        commitState(next);
+      } catch (err) {
+        showToast(false, "切换状态失败", String(err));
+      }
+    },
+    [commitState, showToast]
+  );
+
+  const handleDeleteCheckerSite = useCallback(
+    async (siteId: string) => {
+      try {
+        const next = await api.deleteCheckerSite(siteId);
+        commitState(next);
+        showToast(true, "已移除自定义检测站");
+      } catch (err) {
+        showToast(false, "移除检测站失败", String(err));
+      }
+    },
+    [commitState, showToast]
+  );
+
+  // Stable navigation & domain handlers for memoized tab views
+  const goToClaude = useCallback(() => switchTab("claude"), [switchTab]);
+  const goToAntigravity = useCallback(() => switchTab("antigravity"), [switchTab]);
+  const goToNodes = useCallback(() => switchTab("nodes"), [switchTab]);
+
+  const handleQuickSetupNode = useCallback(
+    async (rawLink: string, useClash?: boolean, clashPort?: number | null) => {
+      const res = await api.quickSetupFirstNode(rawLink, useClash, clashPort);
+      showToast(res.ok, res.message, res.detail);
+      await refreshPreflightDomain();
+      return res;
+    },
+    [refreshPreflightDomain, showToast]
+  );
+
+  const handleHardenMagpieBridge = useCallback(async () => {
+    try {
+      const res = await api.hardenMagpieBridge();
+      showToast(res.ok, res.message, res.detail);
+      await refreshClaudeDomain();
+    } catch (err) {
+      showToast(false, "加固 Magpie 协同防护失败", String(err));
+    }
+  }, [refreshClaudeDomain, showToast]);
+
+  const handleSyncMagpieProxies = useCallback(async () => {
+    try {
+      const res = await api.syncMagpieProxies();
+      showToast(res.ok, res.message, res.detail);
+      await refreshClaudeDomain(false);
+    } catch (err) {
+      showToast(false, "同步代理端口到 Magpie 失败", String(err));
+    }
+  }, [refreshClaudeDomain, showToast]);
+
+  const handleSetMagpieAutoGuard = useCallback(
+    async (enabled: boolean) => {
+      try {
+        const res = await api.setMagpieAutoGuard(enabled);
+        showToast(res.ok, res.message, res.detail);
+        await refreshClaudeDomain();
+      } catch (err) {
+        showToast(false, "切换防漂移自动守护失败", String(err));
+      }
+    },
+    [refreshClaudeDomain, showToast]
+  );
+
+  const handleBindMagpieAccount = useCallback(
+    async (input: {
+      dirHash: string;
+      nodeId: string | null;
+      timezone: string | null;
+      terminateRunningOnNodeChange?: boolean;
+    }) => {
+      try {
+        const mb = await api.bindMagpieAccount(input);
+        commitMagpieBridge(mb);
+        await refreshClaudeDomain();
         showToast(
           true,
-          `多源并发检测完成 · 出口 ${res.exitIp ?? "-"}`,
-          [
-            `Anthropic API 401 (${res.apiLatencyMs ?? 0}ms)`,
-            ...bits,
-            "遥测拦截生效",
-          ].join(" · ")
+          input.terminateRunningOnNodeChange
+            ? "已安全关闭旧会话并切换 Magpie 账号 IP"
+            : input.nodeId
+            ? "已更新 Magpie 账号独享 IP 绑定（垫片已强锁）"
+            : "已解绑该 Magpie 账号 IP（垫片将拒绝启动防泄露）"
         );
-      } else {
-        showToast(false, "节点探测未通过", res.error);
+      } catch (err) {
+        showToast(false, "绑定 Magpie 账号 IP 失败", String(err));
+        throw err;
       }
-    } catch (err) {
-      showToast(false, "节点探测失败", String(err));
-    }
-  };
+    },
+    [commitMagpieBridge, refreshClaudeDomain, showToast]
+  );
 
-  const handleOpenCheckers = async (nodeId: string, urls?: string[]) => {
+  const handleStartMagpieSafeSignin = useCallback(
+    async (
+      nodeId: string,
+      browserMode: Parameters<typeof api.startMagpieSafeSignin>[1],
+      timezone: string | null
+    ) => {
+      try {
+        const res = await api.startMagpieSafeSignin(nodeId, browserMode, timezone);
+        showToast(res.ok, res.message, res.detail);
+        await refreshClaudeDomain();
+      } catch (err) {
+        showToast(false, "启动 Magpie 安全登录失败", String(err));
+        throw err;
+      }
+    },
+    [refreshClaudeDomain, showToast]
+  );
+
+  const handleCancelMagpieSignin = useCallback(async () => {
     try {
-      const res = await api.openNodeCheckerBrowsers(nodeId, urls);
-      await refreshAll();
+      const mb = await api.cancelMagpieSignin();
+      commitMagpieBridge(mb);
+      await refreshClaudeDomain();
+      showToast(true, "已关闭 Magpie 临时登录通道");
+    } catch (err) {
+      showToast(false, "取消登录通道失败", String(err));
+    }
+  }, [commitMagpieBridge, refreshClaudeDomain, showToast]);
+
+  const handleTerminateMagpieBindingSessions = useCallback(
+    async (bindingId: string) => {
+      try {
+        const res = await api.terminateMagpieBindingSessions(bindingId);
+        showToast(res.ok, res.message, res.detail);
+        await refreshClaudeDomain(false);
+      } catch (err) {
+        showToast(false, "关闭 Magpie 后台 Claude 会话失败", String(err));
+      }
+    },
+    [refreshClaudeDomain, showToast]
+  );
+
+  const handleDismissPendingLogin = useCallback(async () => {
+    await api.dismissPendingLoginUrl();
+    commitPendingLogin(null);
+  }, [commitPendingLogin]);
+
+  const handleStartOrReloadClaude = useCallback(async () => {
+    try {
+      const eng = await api.startOrReloadEngine();
+      commitEngine(eng);
+      await refreshClaudeDomain(false);
+      const detail =
+        eng.autoReassignedNotes.length > 0
+          ? eng.autoReassignedNotes.join("；")
+          : `已监听 ${eng.activePorts.length} 个独立端口`;
+      showToast(true, "sing-box 多账号代理引擎已启动", detail);
+    } catch (err) {
+      showToast(false, "启动代理引擎失败", String(err));
+    }
+  }, [commitEngine, refreshClaudeDomain, showToast]);
+
+  const handleOpenLoginItems = useCallback(async () => {
+    try {
+      const res = await api.openMacosLoginItems();
+      showToast(res.ok, res.message, res.detail);
+      await refreshPreflightPoll();
+    } catch (err) {
+      showToast(false, "打开系统登录项设置失败", String(err));
+    }
+  }, [refreshPreflightPoll, showToast]);
+
+  const handleCreateAccount = useCallback(
+    async (input: Parameters<typeof api.createAccount>[0]) => {
+      try {
+        const next = await api.createAccount(input);
+        commitState(next);
+        await refreshClaudeDomain(false);
+        showToast(
+          true,
+          `已创建账号「${input.name}」`,
+          `专属命令 claude-${input.alias.toLowerCase()} 已生成`
+        );
+      } catch (err) {
+        showToast(false, "创建账号失败", String(err));
+        throw err;
+      }
+    },
+    [commitState, refreshClaudeDomain, showToast]
+  );
+
+  const handleUpdateAccount = useCallback(
+    async (input: Parameters<typeof api.updateAccount>[0]) => {
+      try {
+        const next = await api.updateAccount(input);
+        commitState(next);
+        await refreshClaudeDomain(false);
+        showToast(
+          true,
+          input.terminateRunningOnNodeChange
+            ? `已安全关闭旧会话并将「${input.name}」切换到新 IP`
+            : `已更新账号「${input.name}」`
+        );
+      } catch (err) {
+        showToast(false, "更新账号失败", String(err));
+        throw err;
+      }
+    },
+    [commitState, refreshClaudeDomain, showToast]
+  );
+
+  const handleTerminateSessions = useCallback(
+    async (id: string) => {
+      try {
+        const res = await api.terminateAccountSessions(id);
+        showToast(res.ok, res.message, res.detail);
+        await refreshClaudeDomain(false);
+      } catch (err) {
+        showToast(false, "关闭旧会话失败", String(err));
+      }
+    },
+    [refreshClaudeDomain, showToast]
+  );
+
+  const handleDeleteAccount = useCallback(
+    async (id: string) => {
+      try {
+        const next = await api.deleteAccount(id);
+        commitState(next);
+        await refreshClaudeDomain(false);
+        showToast(true, "已删除该账号配置（如有运行中的会话/隔离浏览器，已一并关闭）");
+      } catch (err) {
+        showToast(false, "删除失败", String(err));
+      }
+    },
+    [commitState, refreshClaudeDomain, showToast]
+  );
+
+  const handleSetDefaultAccount = useCallback(
+    async (id: string) => {
+      try {
+        const next = await api.setDefaultAccount(id);
+        commitState(next);
+        const target = next.accounts.find((a) => a.id === id);
+        showToast(true, `默认 claude 已切换至「${target?.name ?? id}」`);
+      } catch (err) {
+        showToast(false, "切换默认账号失败", String(err));
+      }
+    },
+    [commitState, showToast]
+  );
+
+  const handleLaunchAccountTerminal = useCallback(
+    async (id: string, forLogin: boolean) => {
+      try {
+        const res = await api.launchAccountTerminal(id, forLogin);
+        showToast(res.ok, res.message, res.detail);
+        await refreshClaudeDomain(false);
+      } catch (err) {
+        showToast(false, "启动终端失败", String(err));
+      }
+    },
+    [refreshClaudeDomain, showToast]
+  );
+
+  const handleLaunchAccountBrowser = useCallback(
+    async (id: string) => {
+      try {
+        const res = await api.launchAccountBrowser(id);
+        showToast(res.ok, res.message, res.detail);
+      } catch (err) {
+        showToast(false, "启动浏览器失败", String(err));
+      }
+    },
+    [showToast]
+  );
+
+  const handleAuditIsolation = useCallback(async () => {
+    return api.auditMultiAccountIsolation();
+  }, []);
+
+  const handlePrepareHardwareSlotComponent = useCallback(
+    async (
+      component: Parameters<typeof api.prepareHardwareSlotComponent>[0],
+      downloadMode: Parameters<typeof api.prepareHardwareSlotComponent>[1],
+      downloadProxy?: string | null
+    ) => {
+      try {
+        const res = await api.prepareHardwareSlotComponent(
+          component,
+          downloadMode,
+          downloadProxy
+        );
+        showToast(res.ok, res.message, res.detail);
+        await refreshHardwareDomain(false);
+      } catch (err) {
+        showToast(false, "准备硬件隔离槽组件失败", String(err));
+      }
+    },
+    [refreshHardwareDomain, showToast]
+  );
+
+  const handleCreateHardwareSlot = useCallback(
+    async (input: Parameters<typeof api.createHardwareSlot>[0]) => {
+      try {
+        const res = await api.createHardwareSlot(input);
+        showToast(res.ok, res.message, res.detail);
+        await refreshHardwareDomain();
+      } catch (err) {
+        showToast(false, "创建硬件隔离槽失败", String(err));
+        throw err;
+      }
+    },
+    [refreshHardwareDomain, showToast]
+  );
+
+  const handleUpgradeMagpieToHardwareSlot = useCallback(
+    async (dirHash: string) => {
+      try {
+        const res = await api.upgradeMagpieAccountToHardwareSlot(dirHash, true, false);
+        showToast(res.ok, res.message, res.detail);
+        await refreshHardwareDomain();
+      } catch (err) {
+        showToast(false, "一键升级硬件隔离槽失败", String(err));
+      }
+    },
+    [refreshHardwareDomain, showToast]
+  );
+
+  const handleSwitchHardwareSlotMode = useCallback(
+    async (slotId: string, enabled: boolean) => {
+      try {
+        const res = await api.switchHardwareSlotMode(slotId, enabled);
+        showToast(res.ok, res.message, res.detail);
+        await refreshHardwareDomain();
+      } catch (err) {
+        showToast(
+          false,
+          enabled ? "启用硬件隔离槽失败" : "降级回本机模式失败",
+          String(err)
+        );
+      }
+    },
+    [refreshHardwareDomain, showToast]
+  );
+
+  const handleDowngradeAllHardwareSlots = useCallback(async () => {
+    try {
+      const res = await api.downgradeAllHardwareSlots();
+      showToast(res.ok, res.message, res.detail);
+      await refreshHardwareDomain();
+    } catch (err) {
+      showToast(false, "批量降级回本机模式失败", String(err));
+    }
+  }, [refreshHardwareDomain, showToast]);
+
+  const handleUpdateHardwareSlot = useCallback(
+    async (input: Parameters<typeof api.updateHardwareSlot>[0]) => {
+      try {
+        const res = await api.updateHardwareSlot(input);
+        showToast(res.ok, res.message, res.detail);
+        await refreshHardwareDomain();
+      } catch (err) {
+        showToast(false, "更新硬件隔离槽失败", String(err));
+        throw err;
+      }
+    },
+    [refreshHardwareDomain, showToast]
+  );
+
+  const handleRegenerateHardwareSlotFingerprint = useCallback(
+    async (slotId: string) => {
+      try {
+        const res = await api.regenerateHardwareSlotFingerprint(slotId);
+        showToast(res.ok, res.message, res.detail);
+        await refreshHardwareDomain();
+      } catch (err) {
+        showToast(false, "重新生成硬件指纹失败", String(err));
+      }
+    },
+    [refreshHardwareDomain, showToast]
+  );
+
+  const handleDeleteHardwareSlot = useCallback(
+    async (slotId: string) => {
+      try {
+        const next = await api.deleteHardwareSlot(slotId);
+        commitState(next);
+        await refreshHardwareDomain(false);
+        showToast(true, "已彻底删除硬件隔离槽（容器、内网与数据卷已清理）");
+      } catch (err) {
+        showToast(false, "删除硬件隔离槽失败", String(err));
+      }
+    },
+    [commitState, refreshHardwareDomain, showToast]
+  );
+
+  const handleStartHardwareSlotSignin = useCallback(
+    async (slotId: string) => api.startHardwareSlotSignin(slotId),
+    []
+  );
+
+  const handleSubmitHardwareSlotSignin = useCallback(
+    async (slotId: string, callbackInput: string) => {
+      const res = await api.submitHardwareSlotSignin(slotId, callbackInput);
+      if (res.ok) {
+        showToast(true, res.message, res.detail);
+        await refreshHardwareDomain(false);
+      }
+      return res;
+    },
+    [refreshHardwareDomain, showToast]
+  );
+
+  const handleCancelHardwareSlotSignin = useCallback(async (slotId: string) => {
+    try {
+      await api.cancelHardwareSlotSignin(slotId);
+    } catch {
+      // ignore cleanup errors
+    }
+  }, []);
+
+  const handleLaunchHardwareSlotSignin = useCallback(
+    async (slotId: string) => {
+      try {
+        const res = await api.launchHardwareSlotSignin(slotId);
+        showToast(res.ok, res.message, res.detail);
+        await refreshHardwareDomain(false);
+      } catch (err) {
+        showToast(false, "启动槽内安全登录终端失败", String(err));
+      }
+    },
+    [refreshHardwareDomain, showToast]
+  );
+
+  const handleOpenHardwareSlotBrowser = useCallback(
+    async (slotId: string, url?: string | null) => {
+      try {
+        const res = await api.openHardwareSlotBrowser(slotId, url);
+        showToast(res.ok, res.message, res.detail);
+      } catch (err) {
+        showToast(false, "打开硬件槽隔离浏览器失败", String(err));
+      }
+    },
+    [showToast]
+  );
+
+  const handleSelfTestHardwareSlot = useCallback(
+    async (slotId: string) => {
+      try {
+        const report = await api.selfTestHardwareSlot(slotId);
+        showToast(report.ok, report.summary);
+        await refreshHardwareDomain(false);
+        return report;
+      } catch (err) {
+        showToast(false, "硬件隔离槽 5 项实测失败", String(err));
+        throw err;
+      }
+    },
+    [refreshHardwareDomain, showToast]
+  );
+
+  const handleSyncHardwareSlotMagpie = useCallback(
+    async (slotId: string) => {
+      try {
+        const res = await api.syncHardwareSlotMagpie(slotId);
+        showToast(res.ok, res.message, res.detail);
+        await refreshHardwareDomain(false);
+      } catch (err) {
+        showToast(false, "同步宿主机 Magpie 失败", String(err));
+      }
+    },
+    [refreshHardwareDomain, showToast]
+  );
+
+  // Antigravity domain handlers
+  const handleStartOrReloadAntigravity = useCallback(async () => {
+    try {
+      const eng = await api.startOrReloadEngine();
+      commitEngine(eng);
+      await refreshAntigravityDomain(false);
+      showToast(true, "sing-box 代理引擎已启动", `已监听 ${eng.activePorts.length} 个独立端口`);
+    } catch (err) {
+      showToast(false, "启动代理引擎失败", String(err));
+    }
+  }, [commitEngine, refreshAntigravityDomain, showToast]);
+
+  const handleAdoptExistingAntigravity = useCallback(async () => {
+    try {
+      const res = await api.adoptExistingAntigravitySetup(true, true);
+      await refreshAntigravityDomain();
       showToast(res.ok, res.message, res.detail);
     } catch (err) {
-      showToast(false, "打开隔离复核网页失败", String(err));
+      showToast(false, "接管本机现有 Antigravity 配置失败", String(err));
     }
-  };
+  }, [refreshAntigravityDomain, showToast]);
 
-  const handleAddCheckerSite = async (
-    name: string,
-    url: string,
-    requiresHumanVerification: boolean
-  ) => {
+  const handleImportClashAntigravityNodes = useCallback(async () => {
     try {
-      const next = await api.addCheckerSite(name, url, requiresHumanVerification);
-      setState(next);
-      showToast(true, `已添加自定义检测站「${name}」`, url);
+      const res = await api.importClashAntigravityNodes();
+      await refreshAntigravityDomain();
+      showToast(res.ok, res.message, res.detail);
     } catch (err) {
-      showToast(false, "添加检测站失败", String(err));
-      throw err;
+      showToast(false, "导入 Clash Antigravity 节点失败", String(err));
     }
-  };
+  }, [refreshAntigravityDomain, showToast]);
 
-  const handleToggleCheckerSite = async (siteId: string, enabled: boolean) => {
-    try {
-      const next = await api.toggleCheckerSite(siteId, enabled);
-      setState(next);
-    } catch (err) {
-      showToast(false, "切换状态失败", String(err));
-    }
-  };
+  const handleCreateAntigravityAccount = useCallback(
+    async (input: {
+      name: string;
+      note: string | null;
+      nodeId: string | null;
+      timezone: string | null;
+      setActive: boolean;
+    }) => {
+      try {
+        const next = await api.createServiceAccount({
+          provider: "antigravity",
+          name: input.name,
+          note: input.note,
+          nodeId: input.nodeId,
+          timezone: input.timezone,
+          setActive: input.setActive,
+        });
+        commitState(next);
+        await refreshAntigravityDomain(false);
+        showToast(
+          true,
+          `已创建 Antigravity 账号「${input.name}」`,
+          input.setActive ? "已设为当前激活出口（已同步到内置 sing-box）" : null
+        );
+      } catch (err) {
+        showToast(false, "创建 Antigravity 账号失败", String(err));
+        throw err;
+      }
+    },
+    [commitState, refreshAntigravityDomain, showToast]
+  );
 
-  const handleDeleteCheckerSite = async (siteId: string) => {
+  const handleUpdateAntigravityAccount = useCallback(
+    async (input: Parameters<typeof api.updateServiceAccount>[0]) => {
+      try {
+        const next = await api.updateServiceAccount(input);
+        commitState(next);
+        await refreshAntigravityDomain(false);
+        showToast(
+          true,
+          input.terminateChromeOnNodeChange
+            ? `已关闭旧浏览器并将「${input.name}」切换至新 IP`
+            : `已更新 Antigravity 账号「${input.name}」（免重启 Clash Verge）`
+        );
+      } catch (err) {
+        showToast(false, "更新 Antigravity 账号失败", String(err));
+        throw err;
+      }
+    },
+    [commitState, refreshAntigravityDomain, showToast]
+  );
+
+  const handleDeleteAntigravityAccount = useCallback(
+    async (accountId: string) => {
+      try {
+        const next = await api.deleteServiceAccount(accountId);
+        commitState(next);
+        await refreshAntigravityDomain(false);
+        showToast(true, "已删除该 Antigravity 账号及隔离浏览器数据");
+      } catch (err) {
+        showToast(false, "删除账号失败", String(err));
+      }
+    },
+    [commitState, refreshAntigravityDomain, showToast]
+  );
+
+  const handleSetActiveAntigravityAccount = useCallback(
+    async (accountId: string | null) => {
+      try {
+        const next = await api.setActiveAntigravityAccount(accountId);
+        commitState(next);
+        await refreshAntigravityDomain(false);
+        const target = (next.serviceAccounts ?? []).find((a) => a.id === accountId);
+        showToast(
+          true,
+          target
+            ? `Antigravity 当前激活已切换至「${target.name}」`
+            : "已取消激活 Antigravity 账号（严格断网）",
+          "已热重载 sing-box 固定网关，无需重启 Clash Verge；建议重启 Antigravity / 新开 agy 会话以使用新连接。"
+        );
+      } catch (err) {
+        showToast(false, "切换激活账号失败", String(err));
+      }
+    },
+    [commitState, refreshAntigravityDomain, showToast]
+  );
+
+  const handleLaunchAntigravityBrowser = useCallback(
+    async (accountId: string, url?: string | null) => {
+      try {
+        const res = await api.launchServiceAccountBrowser(accountId, url);
+        await refreshAntigravityDomain(false);
+        showToast(res.ok, res.message, res.detail);
+      } catch (err) {
+        showToast(false, "启动隔离浏览器失败", String(err));
+      }
+    },
+    [refreshAntigravityDomain, showToast]
+  );
+
+  const handleTerminateAntigravityBrowser = useCallback(
+    async (accountId: string) => {
+      try {
+        const res = await api.terminateServiceAccountBrowser(accountId);
+        await refreshAntigravityDomain(false);
+        showToast(res.ok, res.message, res.detail);
+      } catch (err) {
+        showToast(false, "关闭隔离浏览器失败", String(err));
+      }
+    },
+    [refreshAntigravityDomain, showToast]
+  );
+
+  const handleApplyAntigravityClashRouting = useCallback(
+    async (extraProcessNames?: string[] | null) => {
+      try {
+        const res = await api.applyAntigravityClashRouting(extraProcessNames);
+        await refreshAntigravityDomain();
+        showToast(res.ok, res.message, res.detail);
+      } catch (err) {
+        showToast(false, "写入 Clash Verge Antigravity 规则失败", String(err));
+      }
+    },
+    [refreshAntigravityDomain, showToast]
+  );
+
+  const handleDisableAntigravityClashRouting = useCallback(async () => {
     try {
-      const next = await api.deleteCheckerSite(siteId);
-      setState(next);
-      showToast(true, "已移除自定义检测站");
+      const res = await api.disableAntigravityClashRouting();
+      await refreshAntigravityDomain();
+      showToast(res.ok, res.message, res.detail);
     } catch (err) {
-      showToast(false, "移除检测站失败", String(err));
+      showToast(false, "移除 Clash 分流规则失败", String(err));
     }
-  };
+  }, [refreshAntigravityDomain, showToast]);
+
+  const handleRestartClashVergeForAntigravity = useCallback(async () => {
+    try {
+      const res = await api.restartClashVergeForAntigravity();
+      await refreshAntigravityDomain(false);
+      showToast(res.ok, res.message, res.detail);
+    } catch (err) {
+      showToast(false, "重启 Clash Verge 失败", String(err));
+    }
+  }, [refreshAntigravityDomain, showToast]);
+
+  const handleTestAntigravityGateway = useCallback(
+    async (accountId?: string | null) => {
+      try {
+        const res = await api.testAntigravityGateway(accountId);
+        await refreshAntigravityDomain(false);
+        showToast(res.ok, res.message, res.detail);
+      } catch (err) {
+        showToast(false, "实测 Antigravity 通道失败", String(err));
+      }
+    },
+    [refreshAntigravityDomain, showToast]
+  );
+
+  // Nodes domain handlers
+  const handleImportNodesBatch = useCallback(
+    async (
+      rawText: string,
+      options?: Parameters<typeof api.importNodesBatch>[1]
+    ) => {
+      try {
+        const res = await api.importNodesBatch(rawText, options);
+        await refreshEngineAndState();
+        if (res.imported.length > 0 && res.errors.length === 0) {
+          const socksNodes = res.imported.filter(
+            (n) => n.localSocksEnabled && n.localSocksPort
+          );
+          showToast(
+            true,
+            `成功导入 ${res.imported.length} 个代理节点`,
+            socksNodes.length > 0
+              ? `本地 SOCKS5 已开放：${socksNodes
+                  .map((n) => `127.0.0.1:${n.localSocksPort}`)
+                  .join("、")}`
+              : null
+          );
+        } else if (res.imported.length > 0) {
+          showToast(
+            true,
+            `导入 ${res.imported.length} 个节点，${res.errors.length} 行失败`,
+            res.errors.join("；")
+          );
+        } else {
+          showToast(false, "链接解析失败", res.errors.join("；"));
+        }
+      } catch (err) {
+        showToast(false, "导入节点失败", String(err));
+      }
+    },
+    [refreshEngineAndState, showToast]
+  );
+
+  const handleAddResidentialNode = useCallback(
+    async (input: Parameters<typeof api.addResidentialNode>[0]) => {
+      try {
+        const next = await api.addResidentialNode(input);
+        commitState(next);
+        await refreshEngineAndState();
+        const added = next.nodes[next.nodes.length - 1];
+        showToast(
+          true,
+          `已添加住宅出口 IP「${added?.name ?? input.server}」`,
+          added?.localSocksEnabled && added.localSocksPort
+            ? `本地 SOCKS5 已就绪：socks5://127.0.0.1:${added.localSocksPort}（可直接填入指纹浏览器或绑定 Claude 账号）`
+            : "可在「Claude 配置」或「Antigravity 配置」绑定（不同平台可共用同一 IP），或随时一键开放本地 SOCKS5"
+        );
+      } catch (err) {
+        showToast(false, "添加住宅出口 IP 失败", String(err));
+        throw err;
+      }
+    },
+    [commitState, refreshEngineAndState, showToast]
+  );
+
+  const handleToggleNodeLocalSocks = useCallback(
+    async (nodeId: string, enabled: boolean, customPort?: number | null) => {
+      try {
+        const next = await api.toggleNodeLocalSocks(nodeId, enabled, customPort);
+        commitState(next);
+        const eng = await api.getEngineStatus();
+        commitEngine(eng);
+        const target = next.nodes.find((n) => n.id === nodeId);
+        if (enabled && target?.localSocksPort) {
+          const binding = eng.activePorts.find((p) => p.accountId === `socks-${nodeId}`);
+          if (binding?.health === "unhealthy") {
+            showToast(
+              false,
+              `本地 SOCKS5 127.0.0.1:${target.localSocksPort} 已监听，但端到端连通失败！`,
+              binding.healthDetail ?? "请先排查上游住宅 IP 或 Clash 跳板节点后再填入指纹浏览器"
+            );
+          } else {
+            showToast(
+              true,
+              `已开放并实测通过：127.0.0.1:${target.localSocksPort}`,
+              "指纹浏览器选择 SOCKS5，主机 127.0.0.1，账密留空即可使用"
+            );
+          }
+        } else {
+          showToast(true, "已关闭该节点的本地 SOCKS5 端口");
+        }
+      } catch (err) {
+        showToast(false, "切换本地 SOCKS5 端口失败", String(err));
+      }
+    },
+    [commitEngine, commitState, showToast]
+  );
+
+  const handleTestNodeLocalSocks = useCallback(
+    async (nodeId: string) => {
+      try {
+        const res = await api.testNodeLocalSocks(nodeId);
+        await refreshEngineAndState();
+        showToast(res.ok, res.message, res.detail);
+      } catch (err) {
+        showToast(false, "实测本地 SOCKS5 失败", String(err));
+      }
+    },
+    [refreshEngineAndState, showToast]
+  );
+
+  const handleUpdateNode = useCallback(
+    async (input: Parameters<typeof api.updateNode>[0]) => {
+      try {
+        const next = await api.updateNode(input);
+        commitState(next);
+        await refreshEngineAndState();
+        showToast(true, `已更新节点「${input.name}」`);
+      } catch (err) {
+        showToast(false, "更新节点失败", String(err));
+      }
+    },
+    [commitState, refreshEngineAndState, showToast]
+  );
+
+  const handleDeleteNode = useCallback(
+    async (nodeId: string) => {
+      try {
+        const next = await api.deleteNode(nodeId);
+        commitState(next);
+        await refreshEngineAndState();
+        showToast(true, "已删除节点");
+      } catch (err) {
+        showToast(false, "删除节点失败", String(err));
+      }
+    },
+    [commitState, refreshEngineAndState, showToast]
+  );
+
+  // Diagnostics domain handlers (stable refs prevent infinite effect loops!)
+  const handleRunDiagnostics = useCallback(async () => {
+    try {
+      const report = await api.runDiagnostics();
+      setDiagnostics(report);
+      showToast(
+        report.failed === 0,
+        `体检完成：${report.passed} 通过 / ${report.warned} 提醒 / ${report.failed} 失败`
+      );
+    } catch (err) {
+      showToast(false, "体检执行失败", String(err));
+    }
+  }, [showToast]);
+
+  const handleRefreshGuards = useCallback(async () => {
+    const sg = await api.getSecurityGuards();
+    commitSecurityGuards(sg);
+  }, [commitSecurityGuards]);
+
+  const handleIsolateShellProxies = useCallback(async () => {
+    try {
+      const res = await api.isolateShellProxies();
+      showToast(res.ok, res.message, res.detail);
+      await refreshDiagnosticsDomain();
+    } catch (err) {
+      showToast(false, "隔离 Shell 代理失败", String(err));
+    }
+  }, [refreshDiagnosticsDomain, showToast]);
+
+  const handleRemoveAccountMcp = useCallback(
+    async (accountId: string, serverName: string) => {
+      try {
+        const res = await api.removeAccountMcp(accountId, serverName);
+        showToast(res.ok, res.message, res.detail);
+        await refreshDiagnosticsDomain();
+      } catch (err) {
+        showToast(false, "移除 MCP 失败", String(err));
+      }
+    },
+    [refreshDiagnosticsDomain, showToast]
+  );
+
+  const handleRefreshLogs = useCallback(async () => {
+    const lines = await api.getLogs(250);
+    commitLogs(lines);
+  }, [commitLogs]);
 
   const missingCount =
     preflight?.items.filter((i) => i.status === "missing").length ?? 0;
@@ -666,12 +2528,7 @@ export function App() {
                     </div>
                   )}
                   <button
-                    onClick={() => {
-                      setTab(item.id);
-                      if (item.id === "diagnostics") {
-                        void api.getLogs(200).then(setLogs).catch(() => {});
-                      }
-                    }}
+                    onClick={() => switchTab(item.id)}
                     className={`btn-press w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13px] font-medium ${
                       active
                         ? "bg-[#0071e3] text-white"
@@ -703,102 +2560,16 @@ export function App() {
           </nav>
         </div>
 
-        {/* Calm Bottom Status & 24/7 Live Monitor */}
-        {(() => {
-          const unhealthyCount = (engine?.activePorts ?? []).filter(
-            (p) => p.health === "unhealthy"
-          ).length;
-          const checkingCount = (engine?.activePorts ?? []).filter(
-            (p) => p.health === "checking"
-          ).length;
-          const clashDetourBad = Boolean(
-            engine?.clashDetour?.checked && !engine.clashDetour.ok
-          );
-          const hasChannelIssue = Boolean(
-            engine?.running && (unhealthyCount > 0 || clashDetourBad)
-          );
-          const sweepAgo = engine?.monitorLastSweepAt
-            ? Math.max(0, nowSec - engine.monitorLastSweepAt)
-            : null;
-          const sweepText =
-            sweepAgo === null
-              ? "实时巡检启动中"
-              : sweepAgo < 10
-              ? "刚刚巡检"
-              : sweepAgo < 60
-              ? `${sweepAgo}s 前巡检`
-              : `${Math.floor(sweepAgo / 60)}m 前巡检`;
-          return (
-            <div className="p-3 m-2.5 rounded-xl bg-white/75 border border-black/[0.05] space-y-2">
-              <div className="flex items-center justify-between text-[11.5px]">
-                <span
-                  className={`inline-flex items-center gap-1.5 ${
-                    hasChannelIssue
-                      ? "text-rose-700 font-medium"
-                      : engine?.running && (!engine.configInSync || checkingCount > 0)
-                      ? "text-amber-700 font-medium"
-                      : "text-[#515154]"
-                  }`}
-                >
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full ${
-                      !engine?.running
-                        ? "bg-slate-300"
-                        : hasChannelIssue
-                        ? "bg-rose-500 animate-pulse"
-                        : !engine.configInSync || checkingCount > 0
-                        ? "bg-amber-500"
-                        : "bg-emerald-500"
-                    }`}
-                  />
-                  {!engine?.running
-                    ? "引擎已停止"
-                    : hasChannelIssue
-                    ? "代理通道掉线"
-                    : !engine.configInSync
-                    ? "配置待同步"
-                    : checkingCount > 0
-                    ? "心跳检测中"
-                    : "实时监控正常"}
-                </span>
-                <span className="font-mono text-[11px] text-[#86868b] tabular-nums">
-                  {engine?.activePorts.filter((p) => p.listening).length ?? 0} 端口
-                </span>
-              </div>
-              <div className="text-[11px] text-[#86868b] leading-tight">
-                {clashDetourBad
-                  ? `Clash 节点「${engine?.clashDetour?.leafProxy ?? "当前"}」已离线`
-                  : unhealthyCount > 0
-                  ? `${unhealthyCount} 个代理端口心跳失败`
-                  : `每 ${engine?.monitorIntervalSecs ?? 30}s 巡检 · ${sweepText}`}
-              </div>
-              <div className="grid grid-cols-2 gap-1.5">
-                <button
-                  onClick={() => void handleSweepHealthNow()}
-                  disabled={sweepingHealth}
-                  className="btn-press flex items-center justify-center gap-1 py-1.5 rounded-lg bg-black/[0.04] hover:bg-black/[0.08] text-[11.5px] font-medium text-[#424245] disabled:opacity-50"
-                  title="立即向全部活跃代理端口发送端到端心跳检测（关闭界面也在后台每 30 秒持续监控）"
-                >
-                  {sweepingHealth ? (
-                    <Loader2 className="w-3 h-3 animate-spin" />
-                  ) : (
-                    <Activity className="w-3 h-3 text-[#0071e3]" />
-                  )}
-                  {sweepingHealth ? "巡检中" : "立即巡检"}
-                </button>
-                <button
-                  onClick={handleRestartApp}
-                  disabled={restarting}
-                  className="btn-press flex items-center justify-center gap-1 py-1.5 rounded-lg bg-black/[0.04] hover:bg-black/[0.08] text-[11.5px] font-medium text-[#424245] disabled:opacity-50"
-                  title="重启管理界面（后台 sing-box 保持运行不中断）"
-                >
-                  <RotateCw className={`w-3 h-3 ${restarting ? "animate-spin" : ""}`} />
-                  {restarting ? "重启中" : "重启应用"}
-                </button>
-              </div>
-            </div>
-          );
-        })()}
+        {/* Calm Bottom Status & 24/7 Live Monitor (isolated clock component) */}
+        <SidebarMonitorCard
+          engine={engine}
+          state={state}
+          sweepingHealth={sweepingHealth}
+          restarting={restarting}
+          onSweepHealthNow={handleSweepHealthNow}
+          onRestartApp={handleRestartApp}
+          onJumpToResource={handleJumpToResource}
+        />
       </aside>
 
       {/* Main Content Area */}
@@ -970,19 +2741,15 @@ export function App() {
               state={state}
               engine={engine}
               preflight={preflight}
-              onRefresh={refreshAll}
+              onRefresh={refreshPreflightDomain}
+              onPollRefresh={refreshPreflightPoll}
               onRunAction={handlePreflightAction}
               onImportLegacy={handleImportLegacy}
-              onQuickSetupNode={async (rawLink, useClash, clashPort) => {
-                const res = await api.quickSetupFirstNode(rawLink, useClash, clashPort);
-                showToast(res.ok, res.message, res.detail);
-                await refreshAll();
-                return res;
-              }}
-              onGoToAccounts={() => setTab("claude")}
+              onQuickSetupNode={handleQuickSetupNode}
+              onGoToAccounts={goToClaude}
               antigravityNeedsAdoption={Boolean(antigravityStatus?.discovery?.needsAdoption)}
               antigravityDiscoverySummary={antigravityStatus?.discovery?.summary ?? null}
-              onGoToAntigravity={() => setTab("antigravity")}
+              onGoToAntigravity={goToAntigravity}
             />
           )}
 
@@ -996,315 +2763,47 @@ export function App() {
               legacyAvailable={preflight?.legacyImportAvailable ?? false}
               onImportLegacy={handleImportLegacy}
               pendingLogin={pendingLogin}
-              onHardenMagpieBridge={async () => {
-                try {
-                  const res = await api.hardenMagpieBridge();
-                  showToast(res.ok, res.message, res.detail);
-                  await refreshAll();
-                } catch (err) {
-                  showToast(false, "加固 Magpie 协同防护失败", String(err));
-                }
-              }}
-              onSyncMagpieProxies={async () => {
-                try {
-                  const res = await api.syncMagpieProxies();
-                  showToast(res.ok, res.message, res.detail);
-                  await refreshAll();
-                } catch (err) {
-                  showToast(false, "同步代理端口到 Magpie 失败", String(err));
-                }
-              }}
-              onSetMagpieAutoGuard={async (enabled) => {
-                try {
-                  const res = await api.setMagpieAutoGuard(enabled);
-                  showToast(res.ok, res.message, res.detail);
-                  await refreshAll();
-                } catch (err) {
-                  showToast(false, "切换防漂移自动守护失败", String(err));
-                }
-              }}
-              onBindMagpieAccount={async (input) => {
-                try {
-                  const mb = await api.bindMagpieAccount(input);
-                  setMagpieBridge(mb);
-                  await refreshAll();
-                  showToast(
-                    true,
-                    input.terminateRunningOnNodeChange
-                      ? "已安全关闭旧会话并切换 Magpie 账号 IP"
-                      : input.nodeId
-                      ? "已更新 Magpie 账号独享 IP 绑定（垫片已强锁）"
-                      : "已解绑该 Magpie 账号 IP（垫片将拒绝启动防泄露）"
-                  );
-                } catch (err) {
-                  showToast(false, "绑定 Magpie 账号 IP 失败", String(err));
-                  throw err;
-                }
-              }}
-              onStartMagpieSafeSignin={async (nodeId, browserMode, timezone) => {
-                try {
-                  const res = await api.startMagpieSafeSignin(nodeId, browserMode, timezone);
-                  showToast(res.ok, res.message, res.detail);
-                  await refreshAll();
-                } catch (err) {
-                  showToast(false, "启动 Magpie 安全登录失败", String(err));
-                  throw err;
-                }
-              }}
-              onCancelMagpieSignin={async () => {
-                try {
-                  const mb = await api.cancelMagpieSignin();
-                  setMagpieBridge(mb);
-                  await refreshAll();
-                  showToast(true, "已关闭 Magpie 临时登录通道");
-                } catch (err) {
-                  showToast(false, "取消登录通道失败", String(err));
-                }
-              }}
-              onTerminateMagpieBindingSessions={async (bindingId) => {
-                try {
-                  const res = await api.terminateMagpieBindingSessions(bindingId);
-                  showToast(res.ok, res.message, res.detail);
-                  await refreshAll();
-                } catch (err) {
-                  showToast(false, "关闭 Magpie 后台 Claude 会话失败", String(err));
-                }
-              }}
-              onDismissPendingLogin={async () => {
-                await api.dismissPendingLoginUrl();
-                setPendingLogin(null);
-              }}
-              onStartOrReload={async () => {
-                try {
-                  const eng = await api.startOrReloadEngine();
-                  setEngine(eng);
-                  await refreshAll();
-                  const detail =
-                    eng.autoReassignedNotes.length > 0
-                      ? eng.autoReassignedNotes.join("；")
-                      : `已监听 ${eng.activePorts.length} 个独立端口`;
-                  showToast(true, "sing-box 多账号代理引擎已启动", detail);
-                } catch (err) {
-                  showToast(false, "启动代理引擎失败", String(err));
-                }
-              }}
-              onOpenLoginItems={async () => {
-                try {
-                  const res = await api.openMacosLoginItems();
-                  showToast(res.ok, res.message, res.detail);
-                  await refreshAll();
-                } catch (err) {
-                  showToast(false, "打开系统登录项设置失败", String(err));
-                }
-              }}
-              onCreateAccount={async (input) => {
-                try {
-                  const next = await api.createAccount(input);
-                  setState(next);
-                  await refreshAll();
-                  showToast(true, `已创建账号「${input.name}」`, `专属命令 claude-${input.alias.toLowerCase()} 已生成`);
-                } catch (err) {
-                  showToast(false, "创建账号失败", String(err));
-                  throw err;
-                }
-              }}
-              onUpdateAccount={async (input) => {
-                try {
-                  const next = await api.updateAccount(input);
-                  setState(next);
-                  await refreshAll();
-                  showToast(
-                    true,
-                    input.terminateRunningOnNodeChange
-                      ? `已安全关闭旧会话并将「${input.name}」切换到新 IP`
-                      : `已更新账号「${input.name}」`
-                  );
-                } catch (err) {
-                  showToast(false, "更新账号失败", String(err));
-                  throw err;
-                }
-              }}
-              onTerminateSessions={async (id) => {
-                try {
-                  const res = await api.terminateAccountSessions(id);
-                  showToast(res.ok, res.message, res.detail);
-                  await refreshAll();
-                } catch (err) {
-                  showToast(false, "关闭旧会话失败", String(err));
-                }
-              }}
-              onDeleteAccount={async (id) => {
-                try {
-                  const next = await api.deleteAccount(id);
-                  setState(next);
-                  await refreshAll();
-                  showToast(true, "已删除该账号配置（如有运行中的会话/隔离浏览器，已一并关闭）");
-                } catch (err) {
-                  showToast(false, "删除失败", String(err));
-                }
-              }}
-              onSetDefault={async (id) => {
-                try {
-                  const next = await api.setDefaultAccount(id);
-                  setState(next);
-                  const target = next.accounts.find((a) => a.id === id);
-                  showToast(true, `默认 claude 已切换至「${target?.name ?? id}」`);
-                } catch (err) {
-                  showToast(false, "切换默认账号失败", String(err));
-                }
-              }}
-              onLaunchTerminal={async (id, forLogin) => {
-                try {
-                  const res = await api.launchAccountTerminal(id, forLogin);
-                  showToast(res.ok, res.message, res.detail);
-                  await refreshAll();
-                } catch (err) {
-                  showToast(false, "启动终端失败", String(err));
-                }
-              }}
-              onLaunchBrowser={async (id) => {
-                try {
-                  const res = await api.launchAccountBrowser(id);
-                  showToast(res.ok, res.message, res.detail);
-                } catch (err) {
-                  showToast(false, "启动浏览器失败", String(err));
-                }
-              }}
-              onAuditIsolation={async () => {
-                const report = await api.auditMultiAccountIsolation();
-                return report;
-              }}
+              onHardenMagpieBridge={handleHardenMagpieBridge}
+              onSyncMagpieProxies={handleSyncMagpieProxies}
+              onSetMagpieAutoGuard={handleSetMagpieAutoGuard}
+              onBindMagpieAccount={handleBindMagpieAccount}
+              onStartMagpieSafeSignin={handleStartMagpieSafeSignin}
+              onCancelMagpieSignin={handleCancelMagpieSignin}
+              onTerminateMagpieBindingSessions={handleTerminateMagpieBindingSessions}
+              onDismissPendingLogin={handleDismissPendingLogin}
+              onStartOrReload={handleStartOrReloadClaude}
+              onOpenLoginItems={handleOpenLoginItems}
+              onCreateAccount={handleCreateAccount}
+              onUpdateAccount={handleUpdateAccount}
+              onTerminateSessions={handleTerminateSessions}
+              onDeleteAccount={handleDeleteAccount}
+              onSetDefault={handleSetDefaultAccount}
+              onLaunchTerminal={handleLaunchAccountTerminal}
+              onLaunchBrowser={handleLaunchAccountBrowser}
+              onAuditIsolation={handleAuditIsolation}
               onProbeNode={handleProbeNode}
               onOpenCheckers={handleOpenCheckers}
               onAddCheckerSite={handleAddCheckerSite}
               onToggleCheckerSite={handleToggleCheckerSite}
               onDeleteCheckerSite={handleDeleteCheckerSite}
               onCopyText={handleCopyText}
-              onGoToNodes={() => setTab("nodes")}
+              onGoToNodes={goToNodes}
               hardwareSlotsOverview={hardwareSlotsOverview}
-              onPrepareHardwareSlotComponent={async (component, downloadProxy) => {
-                try {
-                  const res = await api.prepareHardwareSlotComponent(
-                    component,
-                    downloadProxy
-                  );
-                  showToast(res.ok, res.message, res.detail);
-                  await refreshAll();
-                } catch (err) {
-                  showToast(false, "准备硬件隔离槽组件失败", String(err));
-                }
-              }}
-              onCreateHardwareSlot={async (input) => {
-                try {
-                  const res = await api.createHardwareSlot(input);
-                  showToast(res.ok, res.message, res.detail);
-                  await refreshAll();
-                } catch (err) {
-                  showToast(false, "创建硬件隔离槽失败", String(err));
-                  throw err;
-                }
-              }}
-              onUpgradeMagpieToHardwareSlot={async (dirHash) => {
-                try {
-                  const res = await api.upgradeMagpieAccountToHardwareSlot(
-                    dirHash,
-                    true,
-                    false
-                  );
-                  showToast(res.ok, res.message, res.detail);
-                  await refreshAll();
-                } catch (err) {
-                  showToast(false, "一键升级硬件隔离槽失败", String(err));
-                }
-              }}
-              onSwitchHardwareSlotMode={async (slotId, enabled) => {
-                try {
-                  const res = await api.switchHardwareSlotMode(slotId, enabled);
-                  showToast(res.ok, res.message, res.detail);
-                  await refreshAll();
-                } catch (err) {
-                  showToast(
-                    false,
-                    enabled ? "启用硬件隔离槽失败" : "降级回本机模式失败",
-                    String(err)
-                  );
-                }
-              }}
-              onDowngradeAllHardwareSlots={async () => {
-                try {
-                  const res = await api.downgradeAllHardwareSlots();
-                  showToast(res.ok, res.message, res.detail);
-                  await refreshAll();
-                } catch (err) {
-                  showToast(false, "批量降级回本机模式失败", String(err));
-                }
-              }}
-              onUpdateHardwareSlot={async (input) => {
-                try {
-                  const res = await api.updateHardwareSlot(input);
-                  showToast(res.ok, res.message, res.detail);
-                  await refreshAll();
-                } catch (err) {
-                  showToast(false, "更新硬件隔离槽失败", String(err));
-                  throw err;
-                }
-              }}
-              onRegenerateHardwareSlotFingerprint={async (slotId) => {
-                try {
-                  const res = await api.regenerateHardwareSlotFingerprint(slotId);
-                  showToast(res.ok, res.message, res.detail);
-                  await refreshAll();
-                } catch (err) {
-                  showToast(false, "重新生成硬件指纹失败", String(err));
-                }
-              }}
-              onDeleteHardwareSlot={async (slotId) => {
-                try {
-                  const next = await api.deleteHardwareSlot(slotId);
-                  setState(next);
-                  await refreshAll();
-                  showToast(true, "已彻底删除硬件隔离槽（容器、内网与数据卷已清理）");
-                } catch (err) {
-                  showToast(false, "删除硬件隔离槽失败", String(err));
-                }
-              }}
-              onLaunchHardwareSlotSignin={async (slotId) => {
-                try {
-                  const res = await api.launchHardwareSlotSignin(slotId);
-                  showToast(res.ok, res.message, res.detail);
-                  await refreshAll();
-                } catch (err) {
-                  showToast(false, "启动槽内安全登录终端失败", String(err));
-                }
-              }}
-              onOpenHardwareSlotBrowser={async (slotId, url) => {
-                try {
-                  const res = await api.openHardwareSlotBrowser(slotId, url);
-                  showToast(res.ok, res.message, res.detail);
-                } catch (err) {
-                  showToast(false, "打开硬件槽隔离浏览器失败", String(err));
-                }
-              }}
-              onSelfTestHardwareSlot={async (slotId) => {
-                try {
-                  const report = await api.selfTestHardwareSlot(slotId);
-                  showToast(report.ok, report.summary);
-                  await refreshAll();
-                  return report;
-                } catch (err) {
-                  showToast(false, "硬件隔离槽 5 项实测失败", String(err));
-                  throw err;
-                }
-              }}
-              onSyncHardwareSlotMagpie={async (slotId) => {
-                try {
-                  const res = await api.syncHardwareSlotMagpie(slotId);
-                  showToast(res.ok, res.message, res.detail);
-                  await refreshAll();
-                } catch (err) {
-                  showToast(false, "同步宿主机 Magpie 失败", String(err));
-                }
-              }}
+              onPrepareHardwareSlotComponent={handlePrepareHardwareSlotComponent}
+              onCreateHardwareSlot={handleCreateHardwareSlot}
+              onUpgradeMagpieToHardwareSlot={handleUpgradeMagpieToHardwareSlot}
+              onSwitchHardwareSlotMode={handleSwitchHardwareSlotMode}
+              onDowngradeAllHardwareSlots={handleDowngradeAllHardwareSlots}
+              onUpdateHardwareSlot={handleUpdateHardwareSlot}
+              onRegenerateHardwareSlotFingerprint={handleRegenerateHardwareSlotFingerprint}
+              onDeleteHardwareSlot={handleDeleteHardwareSlot}
+              onStartHardwareSlotSignin={handleStartHardwareSlotSignin}
+              onSubmitHardwareSlotSignin={handleSubmitHardwareSlotSignin}
+              onCancelHardwareSlotSignin={handleCancelHardwareSlotSignin}
+              onLaunchHardwareSlotSignin={handleLaunchHardwareSlotSignin}
+              onOpenHardwareSlotBrowser={handleOpenHardwareSlotBrowser}
+              onSelfTestHardwareSlot={handleSelfTestHardwareSlot}
+              onSyncHardwareSlotMagpie={handleSyncHardwareSlotMagpie}
             />
           )}
 
@@ -1314,161 +2813,27 @@ export function App() {
               engine={engine}
               antigravityStatus={antigravityStatus}
               serviceRuntime={serviceRuntime}
-              onStartOrReload={async () => {
-                try {
-                  const eng = await api.startOrReloadEngine();
-                  setEngine(eng);
-                  await refreshAll();
-                  showToast(true, "sing-box 代理引擎已启动", `已监听 ${eng.activePorts.length} 个独立端口`);
-                } catch (err) {
-                  showToast(false, "启动代理引擎失败", String(err));
-                }
-              }}
-              onRefresh={refreshAll}
-              onAdoptExistingSetup={async () => {
-                try {
-                  const res = await api.adoptExistingAntigravitySetup(true, true);
-                  await refreshAll();
-                  showToast(res.ok, res.message, res.detail);
-                } catch (err) {
-                  showToast(false, "接管本机现有 Antigravity 配置失败", String(err));
-                }
-              }}
-              onImportClashNodes={async () => {
-                try {
-                  const res = await api.importClashAntigravityNodes();
-                  await refreshAll();
-                  showToast(res.ok, res.message, res.detail);
-                } catch (err) {
-                  showToast(false, "导入 Clash Antigravity 节点失败", String(err));
-                }
-              }}
-              onCreateAccount={async (input) => {
-                try {
-                  const next = await api.createServiceAccount({
-                    provider: "antigravity",
-                    name: input.name,
-                    note: input.note,
-                    nodeId: input.nodeId,
-                    timezone: input.timezone,
-                    setActive: input.setActive,
-                  });
-                  setState(next);
-                  await refreshAll();
-                  showToast(
-                    true,
-                    `已创建 Antigravity 账号「${input.name}」`,
-                    input.setActive ? "已设为当前激活出口（已同步到内置 sing-box）" : null
-                  );
-                } catch (err) {
-                  showToast(false, "创建 Antigravity 账号失败", String(err));
-                  throw err;
-                }
-              }}
-              onUpdateAccount={async (input) => {
-                try {
-                  const next = await api.updateServiceAccount(input);
-                  setState(next);
-                  await refreshAll();
-                  showToast(
-                    true,
-                    input.terminateChromeOnNodeChange
-                      ? `已关闭旧浏览器并将「${input.name}」切换至新 IP`
-                      : `已更新 Antigravity 账号「${input.name}」（免重启 Clash Verge）`
-                  );
-                } catch (err) {
-                  showToast(false, "更新 Antigravity 账号失败", String(err));
-                  throw err;
-                }
-              }}
-              onDeleteAccount={async (accountId) => {
-                try {
-                  const next = await api.deleteServiceAccount(accountId);
-                  setState(next);
-                  await refreshAll();
-                  showToast(true, "已删除该 Antigravity 账号及隔离浏览器数据");
-                } catch (err) {
-                  showToast(false, "删除账号失败", String(err));
-                }
-              }}
-              onSetActiveAccount={async (accountId) => {
-                try {
-                  const next = await api.setActiveAntigravityAccount(accountId);
-                  setState(next);
-                  await refreshAll();
-                  const target = (next.serviceAccounts ?? []).find((a) => a.id === accountId);
-                  showToast(
-                    true,
-                    target
-                      ? `Antigravity 当前激活已切换至「${target.name}」`
-                      : "已取消激活 Antigravity 账号（严格断网）",
-                    "已热重载 sing-box 固定网关，无需重启 Clash Verge；建议重启 Antigravity / 新开 agy 会话以使用新连接。"
-                  );
-                } catch (err) {
-                  showToast(false, "切换激活账号失败", String(err));
-                }
-              }}
-              onLaunchBrowser={async (accountId, url) => {
-                try {
-                  const res = await api.launchServiceAccountBrowser(accountId, url);
-                  await refreshAll();
-                  showToast(res.ok, res.message, res.detail);
-                } catch (err) {
-                  showToast(false, "启动隔离浏览器失败", String(err));
-                }
-              }}
-              onTerminateBrowser={async (accountId) => {
-                try {
-                  const res = await api.terminateServiceAccountBrowser(accountId);
-                  await refreshAll();
-                  showToast(res.ok, res.message, res.detail);
-                } catch (err) {
-                  showToast(false, "关闭隔离浏览器失败", String(err));
-                }
-              }}
-              onApplyClashRouting={async (extraProcessNames) => {
-                try {
-                  const res = await api.applyAntigravityClashRouting(extraProcessNames);
-                  await refreshAll();
-                  showToast(res.ok, res.message, res.detail);
-                } catch (err) {
-                  showToast(false, "写入 Clash Verge Antigravity 规则失败", String(err));
-                }
-              }}
-              onDisableClashRouting={async () => {
-                try {
-                  const res = await api.disableAntigravityClashRouting();
-                  await refreshAll();
-                  showToast(res.ok, res.message, res.detail);
-                } catch (err) {
-                  showToast(false, "移除 Clash 分流规则失败", String(err));
-                }
-              }}
-              onRestartClashVerge={async () => {
-                try {
-                  const res = await api.restartClashVergeForAntigravity();
-                  await refreshAll();
-                  showToast(res.ok, res.message, res.detail);
-                } catch (err) {
-                  showToast(false, "重启 Clash Verge 失败", String(err));
-                }
-              }}
-              onTestGateway={async (accountId) => {
-                try {
-                  const res = await api.testAntigravityGateway(accountId);
-                  await refreshAll();
-                  showToast(res.ok, res.message, res.detail);
-                } catch (err) {
-                  showToast(false, "实测 Antigravity 通道失败", String(err));
-                }
-              }}
+              onStartOrReload={handleStartOrReloadAntigravity}
+              onRefresh={refreshAntigravityDomain}
+              onAdoptExistingSetup={handleAdoptExistingAntigravity}
+              onImportClashNodes={handleImportClashAntigravityNodes}
+              onCreateAccount={handleCreateAntigravityAccount}
+              onUpdateAccount={handleUpdateAntigravityAccount}
+              onDeleteAccount={handleDeleteAntigravityAccount}
+              onSetActiveAccount={handleSetActiveAntigravityAccount}
+              onLaunchBrowser={handleLaunchAntigravityBrowser}
+              onTerminateBrowser={handleTerminateAntigravityBrowser}
+              onApplyClashRouting={handleApplyAntigravityClashRouting}
+              onDisableClashRouting={handleDisableAntigravityClashRouting}
+              onRestartClashVerge={handleRestartClashVergeForAntigravity}
+              onTestGateway={handleTestAntigravityGateway}
               onProbeNode={handleProbeNode}
               onOpenCheckers={handleOpenCheckers}
               onAddCheckerSite={handleAddCheckerSite}
               onToggleCheckerSite={handleToggleCheckerSite}
               onDeleteCheckerSite={handleDeleteCheckerSite}
               onCopyText={handleCopyText}
-              onGoToNodes={() => setTab("nodes")}
+              onGoToNodes={goToNodes}
             />
           )}
 
@@ -1479,96 +2844,12 @@ export function App() {
               detectedClashPort={preflight?.clashPort ?? null}
               clashDetected={preflight?.clashDetected ?? false}
               legacyAvailable={preflight?.legacyImportAvailable ?? false}
-              onImportBatch={async (rawText, options) => {
-                try {
-                  const res = await api.importNodesBatch(rawText, options);
-                  await refreshAll();
-                  if (res.imported.length > 0 && res.errors.length === 0) {
-                    const socksNodes = res.imported.filter(
-                      (n) => n.localSocksEnabled && n.localSocksPort
-                    );
-                    showToast(
-                      true,
-                      `成功导入 ${res.imported.length} 个代理节点`,
-                      socksNodes.length > 0
-                        ? `本地 SOCKS5 已开放：${socksNodes
-                            .map((n) => `127.0.0.1:${n.localSocksPort}`)
-                            .join("、")}`
-                        : null
-                    );
-                  } else if (res.imported.length > 0) {
-                    showToast(
-                      true,
-                      `导入 ${res.imported.length} 个节点，${res.errors.length} 行失败`,
-                      res.errors.join("；")
-                    );
-                  } else {
-                    showToast(false, "链接解析失败", res.errors.join("；"));
-                  }
-                } catch (err) {
-                  showToast(false, "导入节点失败", String(err));
-                }
-              }}
-              onAddResidentialNode={async (input) => {
-                try {
-                  const next = await api.addResidentialNode(input);
-                  setState(next);
-                  await refreshAll();
-                  const added = next.nodes[next.nodes.length - 1];
-                  showToast(
-                    true,
-                    `已添加住宅出口 IP「${added?.name ?? input.server}」`,
-                    added?.localSocksEnabled && added.localSocksPort
-                      ? `本地 SOCKS5 已就绪：socks5://127.0.0.1:${added.localSocksPort}（可直接填入指纹浏览器或绑定 Claude 账号）`
-                      : "可在「Claude 配置」或「Antigravity 配置」绑定（不同平台可共用同一 IP），或随时一键开放本地 SOCKS5"
-                  );
-                } catch (err) {
-                  showToast(false, "添加住宅出口 IP 失败", String(err));
-                  throw err;
-                }
-              }}
-              onToggleNodeLocalSocks={async (nodeId, enabled, customPort) => {
-                try {
-                  const next = await api.toggleNodeLocalSocks(nodeId, enabled, customPort);
-                  setState(next);
-                  const [eng] = await Promise.all([api.getEngineStatus(), refreshAll()]);
-                  setEngine(eng);
-                  const target = next.nodes.find((n) => n.id === nodeId);
-                  if (enabled && target?.localSocksPort) {
-                    const binding = eng.activePorts.find(
-                      (p) => p.accountId === `socks-${nodeId}`
-                    );
-                    if (binding?.health === "unhealthy") {
-                      showToast(
-                        false,
-                        `本地 SOCKS5 127.0.0.1:${target.localSocksPort} 已监听，但端到端连通失败！`,
-                        binding.healthDetail ?? "请先排查上游住宅 IP 或 Clash 跳板节点后再填入指纹浏览器"
-                      );
-                    } else {
-                      showToast(
-                        true,
-                        `已开放并实测通过：127.0.0.1:${target.localSocksPort}`,
-                        "指纹浏览器选择 SOCKS5，主机 127.0.0.1，账密留空即可使用"
-                      );
-                    }
-                  } else {
-                    showToast(true, "已关闭该节点的本地 SOCKS5 端口");
-                  }
-                } catch (err) {
-                  showToast(false, "切换本地 SOCKS5 端口失败", String(err));
-                }
-              }}
+              onImportBatch={handleImportNodesBatch}
+              onAddResidentialNode={handleAddResidentialNode}
+              onToggleNodeLocalSocks={handleToggleNodeLocalSocks}
               onSwitchClashDetour={handleSwitchClashDetour}
               switchingClashDetour={switchingClashDetour}
-              onTestNodeLocalSocks={async (nodeId) => {
-                try {
-                  const res = await api.testNodeLocalSocks(nodeId);
-                  await refreshAll();
-                  showToast(res.ok, res.message, res.detail);
-                } catch (err) {
-                  showToast(false, "实测本地 SOCKS5 失败", String(err));
-                }
-              }}
+              onTestNodeLocalSocks={handleTestNodeLocalSocks}
               onCopyText={handleCopyText}
               onImportLegacy={handleImportLegacy}
               onProbeNode={handleProbeNode}
@@ -1576,26 +2857,9 @@ export function App() {
               onAddCheckerSite={handleAddCheckerSite}
               onToggleCheckerSite={handleToggleCheckerSite}
               onDeleteCheckerSite={handleDeleteCheckerSite}
-              onUpdateNode={async (input) => {
-                try {
-                  const next = await api.updateNode(input);
-                  setState(next);
-                  await refreshAll();
-                  showToast(true, `已更新节点「${input.name}」`);
-                } catch (err) {
-                  showToast(false, "更新节点失败", String(err));
-                }
-              }}
-              onDeleteNode={async (nodeId) => {
-                try {
-                  const next = await api.deleteNode(nodeId);
-                  setState(next);
-                  await refreshAll();
-                  showToast(true, "已删除节点");
-                } catch (err) {
-                  showToast(false, "删除节点失败", String(err));
-                }
-              }}
+              onUpdateNode={handleUpdateNode}
+              onDeleteNode={handleDeleteNode}
+              focusNodeRequest={focusNodeRequest}
             />
           )}
 
@@ -1604,44 +2868,11 @@ export function App() {
               diagnostics={diagnostics}
               securityGuards={securityGuards}
               logs={logs}
-              onRunDiagnostics={async () => {
-                try {
-                  const report = await api.runDiagnostics();
-                  setDiagnostics(report);
-                  showToast(
-                    report.failed === 0,
-                    `体检完成：${report.passed} 通过 / ${report.warned} 提醒 / ${report.failed} 失败`
-                  );
-                } catch (err) {
-                  showToast(false, "体检执行失败", String(err));
-                }
-              }}
-              onRefreshGuards={async () => {
-                const sg = await api.getSecurityGuards();
-                setSecurityGuards(sg);
-              }}
-              onIsolateShellProxies={async () => {
-                try {
-                  const res = await api.isolateShellProxies();
-                  showToast(res.ok, res.message, res.detail);
-                  await refreshAll();
-                } catch (err) {
-                  showToast(false, "隔离 Shell 代理失败", String(err));
-                }
-              }}
-              onRemoveAccountMcp={async (accountId, serverName) => {
-                try {
-                  const res = await api.removeAccountMcp(accountId, serverName);
-                  showToast(res.ok, res.message, res.detail);
-                  await refreshAll();
-                } catch (err) {
-                  showToast(false, "移除 MCP 失败", String(err));
-                }
-              }}
-              onRefreshLogs={async () => {
-                const lines = await api.getLogs(250);
-                setLogs(lines);
-              }}
+              onRunDiagnostics={handleRunDiagnostics}
+              onRefreshGuards={handleRefreshGuards}
+              onIsolateShellProxies={handleIsolateShellProxies}
+              onRemoveAccountMcp={handleRemoveAccountMcp}
+              onRefreshLogs={handleRefreshLogs}
             />
           )}
           </div>
@@ -1650,13 +2881,19 @@ export function App() {
 
       {/* Initial Status Check Veil (prevents flashing unlocked UI before system permission checks resolve) */}
       {!engineChecked && (
-        <div className="fixed inset-0 z-50 bg-[#f5f5f7]/90 backdrop-blur-md flex items-center justify-center">
+        <div className="fixed inset-0 z-50 bg-[#f5f5f7]/95 backdrop-blur-md flex flex-col items-center justify-center gap-3">
           <div
             data-tauri-drag-region="deep"
             className="drag-region fixed top-0 left-0 right-0 h-11"
           />
-          <div className="flex items-center gap-2.5 text-[13px] text-[#6e6e73]">
-            <Loader2 className="w-4 h-4 animate-spin text-[#0071e3]" />
+          <img
+            src={isolaIcon}
+            alt="Isola"
+            draggable={false}
+            className="w-11 h-11 rounded-[11px] shadow-[0_4px_14px_rgba(0,0,0,0.16)] select-none"
+          />
+          <div className="flex items-center gap-2 text-[13px] text-[#6e6e73]">
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0071e3]" />
             正在检查系统权限与后台常驻状态...
           </div>
         </div>
@@ -1680,12 +2917,12 @@ export function App() {
                   <div className="flex items-start gap-3.5">
                     <div
                       className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 ${
-                        engine?.appManagementNeedsRestart
+                        appManagementNeedsRestart
                           ? "bg-emerald-50 text-emerald-600"
                           : "bg-amber-50 text-amber-600"
                       }`}
                     >
-                      {engine?.appManagementNeedsRestart ? (
+                      {appManagementNeedsRestart ? (
                         <CheckCircle2 className="w-5 h-5" />
                       ) : (
                         <ShieldAlert className="w-5 h-5" />
@@ -1696,7 +2933,7 @@ export function App() {
                         id="permission-gate-title"
                         className="text-[16px] font-semibold tracking-[-0.02em] text-[#1d1d1f]"
                       >
-                        {engine?.appManagementNeedsRestart
+                        {appManagementNeedsRestart
                           ? "「App 管理」权限已开启，请重启生效"
                           : "请先授予「App 管理」权限以继续"}
                       </h2>
@@ -1712,12 +2949,12 @@ export function App() {
                       <span className="text-[#424245]">1. macOS「App 管理」权限</span>
                       <span
                         className={
-                          engine?.appManagementNeedsRestart
+                          appManagementNeedsRestart
                             ? "text-emerald-700 font-medium"
                             : "text-amber-700 font-medium"
                         }
                       >
-                        {engine?.appManagementNeedsRestart ? "已开启 · 需重启生效" : "未授权（必需）"}
+                        {appManagementNeedsRestart ? "已开启 · 需重启生效" : "未授权（必需）"}
                       </span>
                     </div>
                     <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
@@ -1726,21 +2963,21 @@ export function App() {
                         className={
                           autostartReady
                             ? "text-emerald-700 font-medium"
-                            : engine?.autostartDisabledBySystem
+                            : autostartDisabledBySystem
                             ? "text-amber-700 font-medium"
                             : "text-[#86868b]"
                         }
                       >
                         {autostartReady
                           ? "已授权生效"
-                          : engine?.autostartDisabledBySystem
+                          : autostartDisabledBySystem
                           ? "系统设置中已关闭"
                           : "待开启"}
                       </span>
                     </div>
                   </div>
 
-                  {engine?.appManagementNeedsRestart ? (
+                  {appManagementNeedsRestart ? (
                     <div className="rounded-xl px-3.5 py-2.5 bg-emerald-50/90 border border-emerald-200/80 text-[12px] text-emerald-900 leading-relaxed space-y-1">
                       <div className="font-medium">系统已记录授权，最后一步：</div>
                       <div>
@@ -1769,7 +3006,7 @@ export function App() {
                   )}
 
                   <div className="space-y-2">
-                    {engine?.appManagementNeedsRestart ? (
+                    {appManagementNeedsRestart ? (
                       <button
                         onClick={() => void handleRestartApp()}
                         disabled={restarting}
@@ -1817,7 +3054,7 @@ export function App() {
                     <div className="flex items-center justify-center gap-1.5 pt-1 text-[11.5px] text-[#86868b]">
                       <Loader2 className="w-3 h-3 animate-spin" />
                       <span>
-                        {engine?.appManagementNeedsRestart
+                        {appManagementNeedsRestart
                           ? "重启 Isola 后将自动检测权限并进入主界面"
                           : "正在持续检测授权状态，开启并重启后自动解锁"}
                       </span>
@@ -1829,7 +3066,7 @@ export function App() {
                   <div className="flex items-start gap-3.5">
                     <div
                       className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 ${
-                        engine?.autostartDisabledBySystem
+                        autostartDisabledBySystem
                           ? "bg-amber-50 text-amber-600"
                           : "bg-[#0071e3]/10 text-[#0071e3]"
                       }`}
@@ -1841,7 +3078,7 @@ export function App() {
                         id="permission-gate-title"
                         className="text-[16px] font-semibold tracking-[-0.02em] text-[#1d1d1f]"
                       >
-                        {engine?.autostartDisabledBySystem
+                        {autostartDisabledBySystem
                           ? "请在系统设置中允许后台自启"
                           : "开启开机自启权限以继续"}
                       </h2>
@@ -1861,35 +3098,35 @@ export function App() {
                       <span className="text-[#424245]">2. macOS 开机自启配置</span>
                       <span
                         className={
-                          engine?.autostartInstalled
+                          autostartInstalled
                             ? "text-emerald-700 font-medium"
                             : "text-[#86868b]"
                         }
                       >
-                        {engine?.autostartInstalled ? "已写入" : "待开启"}
+                        {autostartInstalled ? "已写入" : "待开启"}
                       </span>
                     </div>
                     <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
                       <span className="text-[#424245]">3. 后台常驻权限与运行状态</span>
                       <span
                         className={
-                          engine?.autostartDisabledBySystem
+                          autostartDisabledBySystem
                             ? "text-amber-700 font-medium"
-                            : engine?.autostartLoaded
+                            : autostartLoaded
                             ? "text-emerald-700 font-medium"
                             : "text-[#86868b]"
                         }
                       >
-                        {engine?.autostartDisabledBySystem
+                        {autostartDisabledBySystem
                           ? "系统设置中已关闭"
-                          : engine?.autostartLoaded
+                          : autostartLoaded
                           ? "已授权生效"
                           : "未启动"}
                       </span>
                     </div>
                   </div>
 
-                  {engine?.autostartDisabledBySystem && (
+                  {autostartDisabledBySystem && (
                     <div className="rounded-xl px-3.5 py-2.5 bg-amber-50/90 border border-amber-200/80 text-[12px] text-amber-900 leading-relaxed space-y-1">
                       <div className="font-medium">开启方法（设置好后本窗口会自动解锁）：</div>
                       <div>
@@ -1906,7 +3143,7 @@ export function App() {
                   )}
 
                   <div className="space-y-2">
-                    {engine?.autostartDisabledBySystem ? (
+                    {autostartDisabledBySystem ? (
                       <>
                         <button
                           onClick={async () => {
