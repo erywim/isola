@@ -153,7 +153,20 @@ rm -rf /Applications/Isola.app
 
 ---
 
-## Disclaimer & License
+## Disclaimer
 
-- **Disclaimer**: Isola is a local proxy orchestration and environment isolation utility intended for legitimate software engineering, network isolation, and privacy workflows. Users are solely responsible for complying with applicable laws and the Terms of Service of any third-party AI platforms they access.
-- **License**: Licensed under the [MIT License](./LICENSE). External third-party binaries downloaded at runtime (`sing-box`, etc.) remain subject to their respective upstream licenses.
+Please read the following terms carefully before using, building, modifying, or redistributing this project. By using Isola, you acknowledge that you understand and accept all associated risks:
+
+1. **Purpose & Lawful Use**: Isola is strictly a local proxy orchestration, multi-environment development isolation, and network diagnostics utility. It **does not provide, sell, or bundle any proxy nodes, VPN services, accounts, or anti-detection/bypass services**. It is intended solely for lawful software engineering, research, testing, and environment isolation. You are solely responsible for complying with all applicable local laws and regulations.
+2. **Third-Party Terms & Account Risk**: You are responsible for reviewing and complying with the Terms of Service (ToS) and Acceptable Use Policies (AUP) of Anthropic (Claude / Claude Code), Google (Antigravity), OpenAI, and your proxy providers. Isola **makes no guarantee** that using it will prevent risk-control challenges, CAPTCHAs, rate limits, account suspensions, or subscription terminations; all consequences arising from account usage, proxy quality, misconfiguration, or provider policy changes remain solely your responsibility.
+3. **No Absolute Security Warranty ("AS IS")**: Although Isola implements L1–L4 fail-closed guards to reduce direct-leak and cross-account risks, the software is provided **"AS IS"**, without warranty of any kind, express or implied (including without limitation merchantability, fitness for a particular purpose, zero-leak guarantees, or uninterrupted operation).
+4. **System Modification & Low-Level API Risks**: When you explicitly enable guards or grant administrator / App Management permissions, Isola modifies the system and user paths documented above (such as `pf` anchors, LaunchAgents/LaunchDaemons, `~/.zshrc`, CLI shims, Clash Verge `Script.js`, and managed app launchers) and invokes low-level or private macOS interfaces (such as `sandbox-exec`, `libproc`, and `TCC` status checks). macOS upgrades, target app self-updates, or manual system changes may cause incompatibilities, blocked connectivity, or configuration conflicts. Back up critical configurations before use and review the **Complete Uninstall & Revert** instructions above.
+5. **Local Privacy, External Services & Third-Party Components**: Isola itself contains **no analytics, telemetry, or cloud phone-home**. All node configurations and traffic statistics stay local on your Mac. When you explicitly trigger component downloads or IP purity/latency probes, Isola sends requests to the respective upstream release hosts or third-party checker services, whose availability, accuracy, rate limits, and privacy policies are governed solely by their operators. External binaries downloaded on demand (such as `sing-box`, Chrome, or Docker) remain governed by their own upstream licenses or EULAs.
+6. **No Affiliation & Trademarks**: Isola is an independent open-source project and is **not affiliated with, endorsed by, sponsored by, or officially connected to** Anthropic, Claude, Google, Antigravity, OpenAI, SagerNet (`sing-box`), Clash Verge / Mihomo, Docker, Magpie, AdsPower, or any third-party IP checker website. All product names, logos, and trademarks mentioned belong to their respective owners and are used strictly for compatibility description.
+7. **Limitation of Liability**: To the maximum extent permitted by applicable law, in no event shall the authors or contributors be liable for any direct, indirect, incidental, special, exemplary, or consequential damages (including but not limited to data loss, account bans, network outages, proxy bandwidth costs, or business interruption) arising out of the use of or inability to use this software.
+
+---
+
+## License
+
+Licensed under the [MIT License](./LICENSE). External third-party binaries downloaded at runtime (such as GPLv3-licensed `sing-box`) are not included in this repository or release bundles and remain subject to their respective upstream licenses.
