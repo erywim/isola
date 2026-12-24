@@ -675,7 +675,7 @@ pub fn inspect_magpie_bridge_status(state: &AppState) -> MagpieBridgeStatus {
         }
         if prov.exists && !prov.enabled {
             drift_items.push(
-                "Magpie 的 Claude Code 供应商当前为关闭状态，导致终端与 Orca 的 /model 列表不显示官方 Claude 模型".to_string(),
+                "Magpie 的 Claude Code 供应商当前为关闭状态，导致终端与 IDE / 第三方客户端的 /model 列表不显示官方 Claude 模型".to_string(),
             );
         }
     }

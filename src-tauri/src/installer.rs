@@ -1024,7 +1024,7 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
             id: "shim".into(),
             title: "7. 多账号透明垫片 (~/.local/bin/claude)".into(),
             status: CheckStatus::Ok,
-            detail: "已接管 claude 命令：支持 Magpie 防泄漏共存、Orca 默认切换、/usr/bin/open 内核拦断及 claude-<别名> 并行多开。".into(),
+            detail: "已接管 claude 命令：支持 Magpie 防泄漏共存、默认账号一键切换、/usr/bin/open 内核拦断及 claude-<别名> 并行多开。".into(),
             action_id: None,
             action_label: None,
             secondary_action_id: if backup_exists {
@@ -1049,7 +1049,7 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
                 "当前由旧版脚本垫片 (~/claude-proxy/bin/claude-shim) 接管（试用新软件期间可先保持不动，直接用 claude-<别名> 测试；确认无误后再点一键切换，支持随时回退）".to_string()
             }
             (Some(_), Some(target)) => {
-                format!("当前直连官方程序（{}），未经过多账号隔离垫片；启用后 Orca 与裸敲 claude 将自动走防漏隔离", target.display())
+                format!("当前直连官方程序（{}），未经过多账号隔离垫片；启用后 IDE / 第三方客户端与终端裸敲 claude 将自动走防漏隔离", target.display())
             }
             (Some(_), None) => {
                 "当前 ~/.local/bin/claude 为普通可执行文件而非垫片；启用后将自动备份原文件并切换为防漏统一垫片".to_string()
@@ -2515,7 +2515,7 @@ pub fn install_global_shim(state: &AppState) -> Result<ActionFeedback, String> {
     Ok(ActionFeedback {
         ok: true,
         message: "已原子启用多账号透明垫片 (~/.local/bin/claude)".into(),
-        detail: Some("原有链接已自动备份，可随时一键回退；Orca 与终端现在均由本软件统一调度。".into()),
+        detail: Some("原有链接已自动备份，可随时一键回退；IDE / 第三方客户端与终端现在均由本软件统一调度。".into()),
     })
 }
 
@@ -5498,6 +5498,7 @@ mod tests {
     use crate::models::{default_checker_sites, AppState};
 
     #[test]
+    #[ignore = "requires local macOS host environment (LuLu / installed apps)"]
     fn live_firewall_and_preflight_smoke() {
         let fw = inspect_firewall_live_status();
         // If LuLu rules.plist exists on this Mac, parser must succeed without panicking

@@ -4047,6 +4047,7 @@ delete: []
     }
 
     #[test]
+    #[ignore = "requires local macOS host environment (~/.gemini / Clash Verge)"]
     fn live_machine_antigravity_discovery_smoke() {
         let st = crate::storage::load_state().unwrap_or_else(|_| default_state());
         let status = inspect_antigravity_clash_status(&st);

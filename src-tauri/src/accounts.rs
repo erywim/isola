@@ -2564,7 +2564,7 @@ apply_common_antitelemetry
 if [[ "$PROFILE_KIND" == "magpie" ]]; then
   # Frontend Magpie sessions only talk to loopback Magpie (ANTHROPIC_BASE_URL pinned below,
   # all external egress sinkholed to 127.0.0.1:9 + LuLu *:* Block). Do NOT reject normal
-  # frontend CLI flags such as --setting-sources=user,project,local passed by Orca / IDEs
+  # frontend CLI flags such as --setting-sources=user,project,local passed by IDEs / frontends
   # when invoking Magpie models; Claude official account backends are strictly isolated above.
 
   magpie_url="$(read_magpie_url)"
@@ -2849,7 +2849,7 @@ mod tests {
         }
 
         // 6. Frontend Magpie mode MUST NOT falsely block normal CLI flags like --setting-sources=user,project,local
-        //    passed by Orca / IDE integrations for Magpie models (it should reach the loopback Magpie check instead).
+        //    passed by IDE / third-party integrations for Magpie models (it should reach the loopback Magpie check instead).
         fs::create_dir_all(fake_hub.join("runtime/profiles")).unwrap();
         fs::write(
             fake_hub.join("runtime/profiles/magpie.sh"),

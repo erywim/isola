@@ -1,7 +1,7 @@
 //! Advanced Opt-In Docker Hardware Isolation Slots (Coexisting Seamlessly with Local Mode).
 //!
 //! Architecture (100% open-source, zero closed-source kernel dependencies):
-//!   Host Foreground (`claude` CLI / Orca / IDE — runs local Skills, Files, Git, MCP natively)
+//!   Host Foreground (`claude` CLI / IDE / third-party frontends — runs local Skills, Files, Git, MCP natively)
 //!     -> Host Magpie (`/model`, Routing Groups, Antigravity, DeepSeek, etc.)
 //!       -> `remote-magpie` over loopback `127.0.0.1:13425+`
 //!         -> `cph-egress-<alias>` (minimal Linux `sing-box`, zero-direct proxy + reverse forward)

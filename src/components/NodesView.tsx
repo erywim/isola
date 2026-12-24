@@ -921,7 +921,7 @@ export const NodesView: React.FC<Props> = React.memo(({
                     />
                     <div>
                       <div className="text-[12.5px] font-medium text-[#1d1d1f]">
-                        用本地 Clash 跳板握手出口 IP（Homeport 省钱模式）
+                        用本地 Clash 跳板握手出口 IP（加密链式转发）
                       </div>
                       <p className="text-[11.5px] text-[#86868b] mt-0.5">
                         {clashDetected
@@ -2143,7 +2143,7 @@ export const NodesView: React.FC<Props> = React.memo(({
                   <div>
                     <div className="text-[13px] font-medium text-[#1d1d1f]">
                       {editing.protocol === "http" || editing.protocol === "socks"
-                        ? "经本地 Clash 跳板握手（Homeport 模式）"
+                        ? "经本地 Clash 跳板握手（加密链式转发）"
                         : "启用本地 Clash 跳板兜底"}
                     </div>
                     <p className="text-[11.5px] text-[#6e6e73] mt-0.5">
