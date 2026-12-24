@@ -1844,7 +1844,7 @@ pub fn build_launch_agent_plist_xml(bin: &Path, cfg_path: &Path, sb_path: &Path)
   <string>Background</string>
   <key>AssociatedBundleIdentifiers</key>
   <array>
-    <string>local.claude-proxy-hub.manager</string>
+    <string>{bundle_id}</string>
   </array>
 </dict>
 </plist>
@@ -1852,7 +1852,8 @@ pub fn build_launch_agent_plist_xml(bin: &Path, cfg_path: &Path, sb_path: &Path)
         xml_escape_plist(SANDBOX_EXEC_BIN),
         xml_escape_plist(&sb_path.to_string_lossy()),
         xml_escape_plist(&bin.to_string_lossy()),
-        xml_escape_plist(&cfg_path.to_string_lossy())
+        xml_escape_plist(&cfg_path.to_string_lossy()),
+        bundle_id = xml_escape_plist(crate::guard_spec::APP_BUNDLE_ID),
     )
 }
 

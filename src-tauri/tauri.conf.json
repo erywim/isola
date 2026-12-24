@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Isola",
   "version": "0.1.0",
-  "identifier": "local.claude-proxy-hub.manager",
+  "identifier": "io.github.erywim.isola",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
@@ -33,9 +33,9 @@
   "bundle": {
     "active": true,
     "targets": ["app"],
-    "resources": [
-      "resources/sing-box"
-    ],
+    "macOS": {
+      "minimumSystemVersion": "13.0"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

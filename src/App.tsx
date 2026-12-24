@@ -19,8 +19,8 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import isolaIcon from "./assets/isola-icon.png";
 import { api, type ClashAutoSwitchEvent, type NotificationClickTarget } from "./api";
+const ISOLA_ICON_SRC = "/isola-icon.png";
 import { AccountsView } from "./components/AccountsView";
 import { AntigravityView } from "./components/AntigravityView";
 import { DiagnosticsView } from "./components/DiagnosticsView";
@@ -2650,7 +2650,7 @@ export function App() {
           <div data-tauri-drag-region="deep" className="drag-region pt-10 px-4 pb-5">
             <div className="flex items-center gap-2.5">
               <img
-                src={isolaIcon}
+                src={ISOLA_ICON_SRC}
                 alt="Isola"
                 draggable={false}
                 className="w-7 h-7 rounded-[7px] shadow-[0_1px_3px_rgba(0,0,0,0.22)] shrink-0 select-none pointer-events-none"
@@ -3039,7 +3039,7 @@ export function App() {
             className="drag-region fixed top-0 left-0 right-0 h-11"
           />
           <img
-            src={isolaIcon}
+            src={ISOLA_ICON_SRC}
             alt="Isola"
             draggable={false}
             className="w-11 h-11 rounded-[11px] shadow-[0_4px_14px_rgba(0,0,0,0.16)] select-none"

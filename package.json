@@ -1,7 +1,13 @@
 {
-  "name": "claude-proxy-hub",
-  "private": true,
+  "name": "isola",
   "version": "0.1.0",
+  "description": "Isola — macOS Multi-Platform AI Proxy & Account Isolation Manager",
+  "license": "MIT",
+  "homepage": "https://github.com/erywim/isola",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/erywim/isola.git"
+  },
   "type": "module",
   "scripts": {
     "dev": "vite",

@@ -2,7 +2,10 @@
 name = "claude-proxy-hub"
 version = "0.1.0"
 description = "Isola — macOS Multi-Platform AI Proxy & Account Isolation Manager"
-authors = ["Isola"]
+authors = ["erywim"]
+license = "MIT"
+repository = "https://github.com/erywim/isola"
+homepage = "https://github.com/erywim/isola"
 edition = "2021"
 
 [lib]

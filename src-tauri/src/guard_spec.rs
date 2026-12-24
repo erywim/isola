@@ -18,6 +18,9 @@
 //!
 //! The shim (bash, generated in accounts.rs) hardcodes the same values; keep them in sync.
 
+/// macOS Bundle Identifier (must match `tauri.conf.json` `identifier`).
+pub const APP_BUNDLE_ID: &str = "io.github.erywim.isola";
+
 /// Root-owned directory holding the pf guard script, anchor rules and status file.
 pub const PF_GUARD_DIR: &str = "/Library/Application Support/ClaudeProxyHubGuard";
 /// Root-owned, world-readable status file rewritten by the guard daemon every run.
