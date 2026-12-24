@@ -20,7 +20,7 @@ import {
   XCircle,
 } from "lucide-react";
 import isolaIcon from "./assets/isola-icon.png";
-import { api } from "./api";
+import { api, type NotificationClickTarget } from "./api";
 import { AccountsView } from "./components/AccountsView";
 import { AntigravityView } from "./components/AntigravityView";
 import { DiagnosticsView } from "./components/DiagnosticsView";
@@ -604,11 +604,14 @@ export function App() {
     targetId: string;
     nonce: number;
   } | null>(null);
+  const [clashBannerFlash, setClashBannerFlash] = useState(false);
   const [gateError, setGateError] = useState<string | null>(null);
   const prevSigninActiveRef = useRef(false);
   const prevBtmDisabledRef = useRef(false);
   const autoReenablingRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
+  const clashBannerFlashTimerRef = useRef<number | null>(null);
+  const lastNotificationNonceRef = useRef(0);
   const sigMapRef = useRef<Record<string, string>>({});
   const tabRef = useRef<Tab>(tab);
   tabRef.current = tab;
@@ -727,7 +730,11 @@ export function App() {
       }
       if (pfRes.status === "fulfilled") {
         commitPreflight(pfRes.value);
-        if (isInitialBoot && !pfRes.value.allCriticalReady) {
+        if (
+          isInitialBoot &&
+          !pfRes.value.allCriticalReady &&
+          lastNotificationNonceRef.current === 0
+        ) {
           setTab("preflight");
         }
       }
@@ -1218,6 +1225,82 @@ export function App() {
     [switchTab]
   );
 
+  const handleNotificationClick = useCallback(
+    (target: NotificationClickTarget | null | undefined) => {
+      if (!target) return;
+      if (target.nonce > 0 && target.nonce <= lastNotificationNonceRef.current) {
+        return;
+      }
+      if (target.nonce > 0) {
+        lastNotificationNonceRef.current = target.nonce;
+      }
+      const validTabs: Tab[] = ["preflight", "claude", "antigravity", "nodes", "diagnostics"];
+      const destTab: Tab = validTabs.includes(target.tab as Tab)
+        ? (target.tab as Tab)
+        : "nodes";
+
+      // Immediately refresh live engine status so Clash detour banner & node cards reflect the latest sweep
+      void api.getEngineStatus().then(commitEngine).catch(() => {});
+
+      if (target.targetId) {
+        handleJumpToResource(destTab, target.targetId);
+      } else {
+        switchTab(destTab);
+      }
+
+      if (target.kind === "clash_detour") {
+        setClashBannerFlash(true);
+        if (clashBannerFlashTimerRef.current !== null) {
+          window.clearTimeout(clashBannerFlashTimerRef.current);
+        }
+        clashBannerFlashTimerRef.current = window.setTimeout(() => {
+          setClashBannerFlash(false);
+          clashBannerFlashTimerRef.current = null;
+        }, 1850);
+      } else if (target.kind === "clash_switched" && target.clashLeaf) {
+        showToast(
+          true,
+          `已自动切换 Clash 节点至「${target.clashLeaf}」`,
+          "已定位到恢复的代理节点详情"
+        );
+      }
+    },
+    [commitEngine, handleJumpToResource, showToast, switchTab]
+  );
+
+  // Route native macOS notification clicks (and cold-launch clicks) directly to the relevant Isola detail view
+  useEffect(() => {
+    let disposed = false;
+    let unlistenNotif: (() => void) | null = null;
+
+    void listen<NotificationClickTarget>("notification-clicked", (ev) => {
+      if (!disposed && ev.payload) {
+        handleNotificationClick(ev.payload);
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenNotif = fn;
+    });
+
+    void api
+      .takePendingNotificationTarget()
+      .then((pending) => {
+        if (!disposed && pending) {
+          handleNotificationClick(pending);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      if (unlistenNotif) unlistenNotif();
+      if (clashBannerFlashTimerRef.current !== null) {
+        window.clearTimeout(clashBannerFlashTimerRef.current);
+        clashBannerFlashTimerRef.current = null;
+      }
+    };
+  }, [handleNotificationClick]);
+
   const focusNodeRequest = useMemo(() => {
     if (focusRequest?.tab === "nodes" && focusRequest.targetId.startsWith("node:")) {
       return { nodeId: focusRequest.targetId.slice(5), nonce: focusRequest.nonce };
@@ -1227,6 +1310,7 @@ export function App() {
 
   useEffect(() => {
     if (!focusRequest || tab !== focusRequest.tab) return;
+    if (tab !== "preflight" && tab !== "diagnostics" && !state) return;
     let cancelled = false;
     let attempts = 0;
     let retryTimer: number | null = null;
@@ -2641,7 +2725,12 @@ export function App() {
 
         {/* Global Clash Detour Health Alert (catches dead Clash node like Taiwan-07 causing SOCKS5 EOF!) */}
         {engine?.clashDetour?.checked && !engine.clashDetour.ok && (
-          <div className="px-7 py-2.5 bg-rose-50 border-b border-rose-200/90 flex items-center justify-between gap-4 shrink-0">
+          <div
+            data-focus-target="clash-detour-alert"
+            className={`px-7 py-2.5 bg-rose-50 border-b border-rose-200/90 flex items-center justify-between gap-4 shrink-0 transition-shadow ${
+              clashBannerFlash ? "ring-2 ring-inset ring-rose-500/75" : ""
+            }`}
+          >
             <div className="flex items-start gap-2.5 min-w-0 text-[12.5px] text-rose-950 leading-relaxed">
               <XCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
               <div className="min-w-0">

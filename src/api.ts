@@ -40,6 +40,17 @@ function dedupInFlight<T>(key: string, run: () => Promise<T>): Promise<T> {
   return promise;
 }
 
+export interface NotificationClickTarget {
+  nonce: number;
+  tab: "preflight" | "claude" | "antigravity" | "nodes" | "diagnostics" | string;
+  targetId: string;
+  kind: "clash_detour" | "clash_switched" | "node_unhealthy" | "node_recovered" | "generic" | string;
+  nodeId?: string | null;
+  port?: number | null;
+  clashLeaf?: string | null;
+  recommendedProxy?: string | null;
+}
+
 export const api = {
   getState: () => dedupInFlight("get_state", () => invoke<AppState>("get_state")),
   getStartupPermissions: () =>
@@ -47,6 +58,8 @@ export const api = {
       invoke<StartupPermissions>("get_startup_permissions")
     ),
   revealMainWindow: () => invoke<void>("reveal_main_window"),
+  takePendingNotificationTarget: () =>
+    invoke<NotificationClickTarget | null>("take_pending_notification_target"),
   getPreflight: () =>
     dedupInFlight("get_preflight", () => invoke<PreflightReport>("get_preflight")),
   getEngineStatus: () =>

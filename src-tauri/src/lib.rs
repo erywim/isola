@@ -114,6 +114,33 @@ pub struct EmbeddedViewerSession {
     pub active_url: Option<String>,
 }
 
+/// Per-key last desktop notification state to prevent notification spam and distinguish Clash detour outages.
+#[derive(Debug, Clone, Copy)]
+pub struct MonitorNotifyRecord {
+    pub ok: bool,
+    pub sent_at: Instant,
+    pub clash_detour: bool,
+}
+
+/// Deep-link navigation target delivered to the frontend when the user clicks a native macOS notification.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationClickTarget {
+    #[serde(default)]
+    pub nonce: u64,
+    pub tab: String,
+    pub target_id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub clash_leaf: Option<String>,
+    #[serde(default)]
+    pub recommended_proxy: Option<String>,
+}
+
 pub struct ManagedState {
     pub app_state: Mutex<AppState>,
     /// False when state.json could not be read at launch: the in-memory defaults must not undo
@@ -128,8 +155,10 @@ pub struct ManagedState {
     pub watchdog_alert: Mutex<Option<String>>,
     /// Signal pair to wake the 24/7 live proxy health monitor thread immediately on reload/failover.
     pub monitor_wake: Arc<(Mutex<bool>, Condvar)>,
-    /// Per-node last desktop notification state `(was_ok, sent_at)` to prevent notification spam.
-    pub monitor_last_notified: Mutex<HashMap<String, (bool, Instant)>>,
+    /// Per-node / Clash-detour last desktop notification state to prevent notification spam.
+    pub monitor_last_notified: Mutex<HashMap<String, MonitorNotifyRecord>>,
+    /// Pending click target from a native macOS notification (for cold-launch or pre-mount clicks).
+    pub pending_notification_target: Mutex<Option<NotificationClickTarget>>,
     /// Live health summary line inside the macOS menu bar tray menu.
     pub tray_status_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     /// Tracks whether the initially hidden main window has been revealed after first paint.
@@ -146,27 +175,413 @@ impl ManagedState {
     }
 }
 
-fn send_macos_health_notification(title: &str, body: &str, urgent: bool) {
+mod macos_notifications {
+    use super::*;
+    use std::ffi::{c_char, CStr, CString};
+
+    static NOTIFICATION_APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+    static NOTIFICATION_CLICK_NONCE: AtomicU64 = AtomicU64::new(1);
+
     #[cfg(target_os = "macos")]
-    {
-        let script = if urgent {
-            "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv) sound name \"Basso\"\nend run"
-        } else {
-            "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run"
+    extern "C" {
+        fn isola_macos_notifications_init(
+            callback: extern "C" fn(*const c_char),
+        ) -> std::ffi::c_int;
+        fn isola_macos_notifications_post(
+            identifier: *const c_char,
+            title: *const c_char,
+            subtitle: *const c_char,
+            body: *const c_char,
+            payload_json: *const c_char,
+            urgent: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+
+    pub(super) fn parse_click_target(raw_json: &str) -> NotificationClickTarget {
+        let fallback = NotificationClickTarget {
+            nonce: 0,
+            tab: "nodes".to_string(),
+            target_id: "clash-detour-alert".to_string(),
+            kind: "generic".to_string(),
+            node_id: None,
+            port: None,
+            clash_leaf: None,
+            recommended_proxy: None,
         };
-        let t = title.to_string();
-        let b = body.to_string();
-        // Fire-and-forget on a background thread so osascript never stalls the monitor loop!
-        std::thread::spawn(move || {
-            let _ = Command::new("/usr/bin/osascript")
-                .args(["-e", script, "--", &t, &b])
-                .output();
-        });
+        let trimmed = raw_json.trim();
+        if trimmed.is_empty() || trimmed == "{}" {
+            return fallback;
+        }
+        match serde_json::from_str::<NotificationClickTarget>(trimmed) {
+            Ok(mut parsed) => {
+                if parsed.tab.trim().is_empty() {
+                    parsed.tab = "nodes".to_string();
+                }
+                if parsed.kind.trim().is_empty() {
+                    parsed.kind = "generic".to_string();
+                }
+                parsed
+            }
+            Err(_) => fallback,
+        }
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (title, body, urgent);
+
+    #[cfg(target_os = "macos")]
+    extern "C" fn on_notification_clicked(payload_ptr: *const c_char) {
+        let payload = if payload_ptr.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(payload_ptr) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let Some(app) = NOTIFICATION_APP_HANDLE.get() else {
+                return;
+            };
+            let mut target = parse_click_target(&payload);
+            target.nonce = NOTIFICATION_CLICK_NONCE.fetch_add(1, Ordering::Relaxed);
+            if let Some(mgr) = app.try_state::<ManagedState>() {
+                if let Ok(mut pending) = mgr.pending_notification_target.lock() {
+                    *pending = Some(target.clone());
+                }
+            }
+            show_and_focus_main_window(app);
+            let _ = app.emit("notification-clicked", &target);
+        }));
     }
+
+    pub(super) fn init(app: AppHandle) {
+        let _ = NOTIFICATION_APP_HANDLE.set(app);
+        #[cfg(target_os = "macos")]
+        {
+            let ready = unsafe { isola_macos_notifications_init(on_notification_clicked) };
+            if ready == 0 {
+                eprintln!(
+                    "[Isola] 当前为非 .app 打包运行环境，已跳过 UNUserNotificationCenter 原生通知注册"
+                );
+            }
+        }
+    }
+
+    pub(super) fn send_health_notification(dispatch: &HealthNotificationDispatch) {
+        #[cfg(target_os = "macos")]
+        {
+            let payload_json =
+                serde_json::to_string(&dispatch.target).unwrap_or_else(|_| "{}".to_string());
+            let Ok(c_id) = CString::new(dispatch.identifier.as_str()) else {
+                return;
+            };
+            let Ok(c_title) = CString::new(dispatch.title.as_str()) else {
+                return;
+            };
+            let Ok(c_subtitle) = CString::new(dispatch.subtitle.as_str()) else {
+                return;
+            };
+            let Ok(c_body) = CString::new(dispatch.body.as_str()) else {
+                return;
+            };
+            let Ok(c_payload) = CString::new(payload_json.as_str()) else {
+                return;
+            };
+            let posted = unsafe {
+                isola_macos_notifications_post(
+                    c_id.as_ptr(),
+                    c_title.as_ptr(),
+                    c_subtitle.as_ptr(),
+                    c_body.as_ptr(),
+                    c_payload.as_ptr(),
+                    if dispatch.urgent { 1 } else { 0 },
+                )
+            };
+            if posted == 0 {
+                eprintln!(
+                    "[Isola] 跳过桌面通知（非 .app 环境，不使用 osascript 以免点击打开脚本编辑器）：{} — {}",
+                    dispatch.title, dispatch.body
+                );
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = dispatch;
+        }
+    }
+}
+
+const CLASH_DETOUR_NOTIFY_KEY: &str = "__clash_detour__";
+const NOTIFY_REMIND_INTERVAL: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HealthNotificationDispatch {
+    identifier: String,
+    title: String,
+    subtitle: String,
+    body: String,
+    target: NotificationClickTarget,
+    urgent: bool,
+}
+
+#[derive(Debug, Clone)]
+struct SweepNodeNotificationInput {
+    node_id: String,
+    port: u16,
+    label: String,
+    detour_enabled: bool,
+    ok: bool,
+    prev_ok: Option<bool>,
+    latency_ms: Option<u64>,
+    detail: Option<String>,
+    clash_detour_failed: bool,
+}
+
+fn plan_health_notifications(
+    now: Instant,
+    n_map: &mut HashMap<String, MonitorNotifyRecord>,
+    entries: &[SweepNodeNotificationInput],
+    clash_health: Option<&crate::models::ClashDetourHealth>,
+) -> Vec<HealthNotificationDispatch> {
+    let mut dispatches = Vec::new();
+    let clash_failures: Vec<&SweepNodeNotificationInput> = entries
+        .iter()
+        .filter(|e| !e.ok && e.clash_detour_failed)
+        .collect();
+    let detour_ok: Vec<&SweepNodeNotificationInput> = entries
+        .iter()
+        .filter(|e| e.ok && e.detour_enabled)
+        .collect();
+
+    let mut handled_node_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+
+    if !clash_failures.is_empty() {
+        for e in &clash_failures {
+            handled_node_ids.insert(e.node_id.as_str());
+            n_map.insert(
+                e.node_id.clone(),
+                MonitorNotifyRecord {
+                    ok: false,
+                    sent_at: now,
+                    clash_detour: true,
+                },
+            );
+        }
+        let should_notify_clash = match n_map.get(CLASH_DETOUR_NOTIFY_KEY).copied() {
+            None => true,
+            Some(prev) => prev.ok || now.duration_since(prev.sent_at) >= NOTIFY_REMIND_INTERVAL,
+        };
+        if should_notify_clash {
+            n_map.insert(
+                CLASH_DETOUR_NOTIFY_KEY.to_string(),
+                MonitorNotifyRecord {
+                    ok: false,
+                    sent_at: now,
+                    clash_detour: true,
+                },
+            );
+            let first = clash_failures[0];
+            let leaf = clash_health
+                .and_then(|c| c.leaf_proxy.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let recommended = clash_health
+                .and_then(|c| c.recommended_proxy.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let title = match leaf {
+                Some(name) => format!("Clash 节点「{name}」已离线"),
+                None => "Clash 跳板不可用".to_string(),
+            };
+            let subtitle = if clash_failures.len() == 1 {
+                format!("{} (:{}) · 点击查看详情并处理", first.label, first.port)
+            } else {
+                format!(
+                    "{} 等 {} 个通道受影响 · 点击查看详情并处理",
+                    first.label,
+                    clash_failures.len()
+                )
+            };
+            let body = first.detail.clone().unwrap_or_else(|| {
+                "Clash 跳板离线，所有启用 Clash 握手的节点暂时无法连通".to_string()
+            });
+            dispatches.push(HealthNotificationDispatch {
+                identifier: "isola-clash-detour".to_string(),
+                title,
+                subtitle,
+                body,
+                target: NotificationClickTarget {
+                    nonce: 0,
+                    tab: "nodes".to_string(),
+                    target_id: format!("node:{}", first.node_id),
+                    kind: "clash_detour".to_string(),
+                    node_id: Some(first.node_id.clone()),
+                    port: Some(first.port),
+                    clash_leaf: leaf.map(str::to_string),
+                    recommended_proxy: recommended.map(str::to_string),
+                },
+                urgent: true,
+            });
+        }
+    } else {
+        let clash_was_down = n_map
+            .get(CLASH_DETOUR_NOTIFY_KEY)
+            .is_some_and(|r| !r.ok);
+        if clash_was_down && !detour_ok.is_empty() {
+            n_map.insert(
+                CLASH_DETOUR_NOTIFY_KEY.to_string(),
+                MonitorNotifyRecord {
+                    ok: true,
+                    sent_at: now,
+                    clash_detour: false,
+                },
+            );
+            for e in &detour_ok {
+                handled_node_ids.insert(e.node_id.as_str());
+                n_map.insert(
+                    e.node_id.clone(),
+                    MonitorNotifyRecord {
+                        ok: true,
+                        sent_at: now,
+                        clash_detour: false,
+                    },
+                );
+            }
+            let first = detour_ok[0];
+            let lat = first
+                .latency_ms
+                .map(|m| format!(" ({m}ms)"))
+                .unwrap_or_default();
+            let subtitle = if detour_ok.len() == 1 {
+                format!("{} (:{})", first.label, first.port)
+            } else {
+                format!("{} 等 {} 个通道已恢复", first.label, detour_ok.len())
+            };
+            dispatches.push(HealthNotificationDispatch {
+                identifier: "isola-clash-detour".to_string(),
+                title: "Clash 跳板已恢复".to_string(),
+                subtitle,
+                body: format!("代理通道已恢复正常连通{lat}"),
+                target: NotificationClickTarget {
+                    nonce: 0,
+                    tab: "nodes".to_string(),
+                    target_id: format!("node:{}", first.node_id),
+                    kind: "node_recovered".to_string(),
+                    node_id: Some(first.node_id.clone()),
+                    port: Some(first.port),
+                    clash_leaf: None,
+                    recommended_proxy: None,
+                },
+                urgent: false,
+            });
+        } else if clash_was_down && !entries.iter().any(|e| e.detour_enabled && !e.ok) {
+            n_map.insert(
+                CLASH_DETOUR_NOTIFY_KEY.to_string(),
+                MonitorNotifyRecord {
+                    ok: true,
+                    sent_at: now,
+                    clash_detour: false,
+                },
+            );
+        }
+    }
+
+    for e in entries {
+        if handled_node_ids.contains(e.node_id.as_str()) {
+            continue;
+        }
+        let should_notify = match n_map.get(&e.node_id).copied() {
+            None => {
+                n_map.insert(
+                    e.node_id.clone(),
+                    MonitorNotifyRecord {
+                        ok: e.ok,
+                        sent_at: now,
+                        clash_detour: false,
+                    },
+                );
+                !e.ok
+            }
+            Some(prev) => {
+                if e.ok && !prev.ok {
+                    n_map.insert(
+                        e.node_id.clone(),
+                        MonitorNotifyRecord {
+                            ok: true,
+                            sent_at: now,
+                            clash_detour: false,
+                        },
+                    );
+                    true
+                } else if !e.ok
+                    && (prev.ok
+                        || prev.clash_detour
+                        || now.duration_since(prev.sent_at) >= NOTIFY_REMIND_INTERVAL)
+                {
+                    n_map.insert(
+                        e.node_id.clone(),
+                        MonitorNotifyRecord {
+                            ok: false,
+                            sent_at: now,
+                            clash_detour: false,
+                        },
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+
+        if !should_notify {
+            continue;
+        }
+
+        if e.ok && e.prev_ok == Some(false) {
+            let lat = e
+                .latency_ms
+                .map(|m| format!(" ({m}ms)"))
+                .unwrap_or_default();
+            dispatches.push(HealthNotificationDispatch {
+                identifier: format!("isola-node-{}", e.node_id),
+                title: "代理通道已恢复".to_string(),
+                subtitle: format!("{} (127.0.0.1:{})", e.label, e.port),
+                body: format!("已恢复正常连通{lat}"),
+                target: NotificationClickTarget {
+                    nonce: 0,
+                    tab: "nodes".to_string(),
+                    target_id: format!("node:{}", e.node_id),
+                    kind: "node_recovered".to_string(),
+                    node_id: Some(e.node_id.clone()),
+                    port: Some(e.port),
+                    clash_leaf: None,
+                    recommended_proxy: None,
+                },
+                urgent: false,
+            });
+        } else if !e.ok {
+            let reason = e
+                .detail
+                .clone()
+                .unwrap_or_else(|| "端到端连接失败".to_string());
+            dispatches.push(HealthNotificationDispatch {
+                identifier: format!("isola-node-{}", e.node_id),
+                title: "代理通道掉线告警".to_string(),
+                subtitle: format!("{} (127.0.0.1:{}) · 点击查看详情", e.label, e.port),
+                body: reason,
+                target: NotificationClickTarget {
+                    nonce: 0,
+                    tab: "nodes".to_string(),
+                    target_id: format!("node:{}", e.node_id),
+                    kind: "node_unhealthy".to_string(),
+                    node_id: Some(e.node_id.clone()),
+                    port: Some(e.port),
+                    clash_leaf: None,
+                    recommended_proxy: None,
+                },
+                urgent: true,
+            });
+        }
+    }
+
+    dispatches
 }
 
 fn update_tray_health_indicator(app: &AppHandle, eng: &EngineStatus) {
@@ -325,18 +740,24 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
         });
 
     let mut clash_live_checked: Option<crate::models::ClashDetourHealth> = None;
+    let mut notify_inputs: Vec<SweepNodeNotificationInput> = Vec::with_capacity(raw_results.len());
 
     for (node, port, label, raw_outcome) in raw_results {
+        let mut clash_detour_failed = false;
         let probe_outcome: Result<u64, String> = match raw_outcome {
             Ok(ms) => Ok(ms),
             Err(raw_err) => {
-                if raw_err.starts_with("本地端口 ") || raw_err.starts_with("本地 Clash 跳板端口 ") {
+                if raw_err.starts_with("本地 Clash 跳板端口 ") {
+                    clash_detour_failed = true;
+                    Err(raw_err)
+                } else if raw_err.starts_with("本地端口 ") {
                     Err(raw_err)
                 } else if node.detour_enabled {
                     let cd = clash_live_checked
                         .get_or_insert_with(probe_clash_detour_live)
                         .clone();
                     if cd.checked && !cd.ok {
+                        clash_detour_failed = true;
                         Err(cd.detail.unwrap_or_else(|| {
                             format!(
                                 "Clash 跳板节点「{}」已离线（{}）",
@@ -368,52 +789,32 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
             mgr.singbox
                 .record_node_live_heartbeat(&node.id, ok, latency_ms, detail.clone());
 
-        // Edge-triggered macOS desktop notification (zero spam: notify on drop, remind at most every 10m, notify on recovery)
-        let should_notify = if let Ok(mut n_map) = mgr.monitor_last_notified.lock() {
-            let now = Instant::now();
-            match n_map.get(&node.id).copied() {
-                None => {
-                    if !ok {
-                        n_map.insert(node.id.clone(), (false, now));
-                        true
-                    } else {
-                        n_map.insert(node.id.clone(), (true, now));
-                        false
-                    }
-                }
-                Some((last_ok, sent_at)) => {
-                    if ok && !last_ok {
-                        n_map.insert(node.id.clone(), (true, now));
-                        true
-                    } else if !ok && (last_ok || now.duration_since(sent_at) >= Duration::from_secs(600)) {
-                        n_map.insert(node.id.clone(), (false, now));
-                        true
-                    } else {
-                        false
-                    }
-                }
-            }
-        } else {
-            false
-        };
+        notify_inputs.push(SweepNodeNotificationInput {
+            node_id: node.id,
+            port,
+            label,
+            detour_enabled: node.detour_enabled,
+            ok,
+            prev_ok,
+            latency_ms,
+            detail,
+            clash_detour_failed,
+        });
+    }
 
-        if should_notify {
-            if ok && prev_ok == Some(false) {
-                let lat = latency_ms.map(|m| format!(" ({m}ms)")).unwrap_or_default();
-                send_macos_health_notification(
-                    "Isola · 代理通道已恢复",
-                    &format!("{label} (127.0.0.1:{port}) 已恢复正常连通{lat}"),
-                    false,
-                );
-            } else if !ok {
-                let reason = detail.as_deref().unwrap_or("端到端连接失败");
-                send_macos_health_notification(
-                    "Isola · 代理通道掉线告警",
-                    &format!("{label} (127.0.0.1:{port}) 已掉线：{reason}"),
-                    true,
-                );
-            }
-        }
+    let dispatches = if let Ok(mut n_map) = mgr.monitor_last_notified.lock() {
+        plan_health_notifications(
+            Instant::now(),
+            &mut n_map,
+            &notify_inputs,
+            clash_live_checked.as_ref(),
+        )
+    } else {
+        Vec::new()
+    };
+
+    for dispatch in dispatches {
+        macos_notifications::send_health_notification(&dispatch);
     }
 
     mgr.singbox.set_monitor_last_sweep_now();
@@ -881,6 +1282,16 @@ fn reveal_main_window(app: AppHandle, mgr: State<'_, ManagedState>) {
     if !mgr.main_window_revealed.swap(true, Ordering::AcqRel) {
         show_and_focus_main_window(&app);
     }
+}
+
+#[tauri::command]
+fn take_pending_notification_target(
+    mgr: State<'_, ManagedState>,
+) -> Option<NotificationClickTarget> {
+    mgr.pending_notification_target
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
 }
 
 #[tauri::command]
@@ -5548,6 +5959,7 @@ pub fn run() {
         watchdog_alert: Mutex::new(None),
         monitor_wake: Arc::new((Mutex::new(false), Condvar::new())),
         monitor_last_notified: Mutex::new(HashMap::new()),
+        pending_notification_target: Mutex::new(None),
         tray_status_item: Mutex::new(None),
         main_window_revealed: AtomicBool::new(false),
     };
@@ -5561,6 +5973,10 @@ pub fn run() {
             }
         })
         .setup(move |app| {
+            // Register native macOS UNUserNotificationCenter delegate during applicationDidFinishLaunching
+            // so notifications come from Isola (not Script Editor) and clicking routes directly to the detail view.
+            macos_notifications::init(app.handle().clone());
+
             // Failsafe reveal: main window starts hidden to prevent native white flash while WebView boots.
             // Frontend calls `reveal_main_window` right after first painted frame (~80-180ms); this
             // guarantees the window is always shown within 500ms even on slow cold starts.
@@ -5766,6 +6182,7 @@ pub fn run() {
             get_state,
             get_startup_permissions,
             reveal_main_window,
+            take_pending_notification_target,
             get_preflight,
             get_engine_status,
             get_guard_health,
@@ -5925,6 +6342,129 @@ mod tests {
                 OsString::from("/Applications/Isola.app"),
             ]
         );
+    }
+
+    #[test]
+    fn notification_click_target_parses_and_falls_back_cleanly() {
+        let orig = NotificationClickTarget {
+            nonce: 0,
+            tab: "nodes".into(),
+            target_id: "node:abc-123".into(),
+            kind: "clash_detour".into(),
+            node_id: Some("abc-123".into()),
+            port: Some(18080),
+            clash_leaf: Some("Taiwan-07".into()),
+            recommended_proxy: Some("Japan-02".into()),
+        };
+        let raw = serde_json::to_string(&orig).expect("serialize target");
+        let parsed = macos_notifications::parse_click_target(&raw);
+        assert_eq!(parsed, orig);
+
+        let fallback = macos_notifications::parse_click_target("not-json");
+        assert_eq!(fallback.tab, "nodes");
+        assert_eq!(fallback.target_id, "clash-detour-alert");
+        assert_eq!(fallback.kind, "generic");
+    }
+
+    #[test]
+    fn health_notifications_coalesce_clash_detour_and_route_to_node_detail() {
+        let mut map = HashMap::new();
+        let t0 = Instant::now();
+        let clash_down = crate::models::ClashDetourHealth {
+            checked: true,
+            ok: false,
+            leaf_proxy: Some("Taiwan-07".into()),
+            recommended_proxy: Some("Japan-02".into()),
+            detail: Some("Clash 跳板当前节点「Taiwan-07」已离线".into()),
+            ..Default::default()
+        };
+
+        let entries_down = vec![
+            SweepNodeNotificationInput {
+                node_id: "n1".into(),
+                port: 18081,
+                label: "住宅节点 A".into(),
+                detour_enabled: true,
+                ok: false,
+                prev_ok: Some(true),
+                latency_ms: None,
+                detail: clash_down.detail.clone(),
+                clash_detour_failed: true,
+            },
+            SweepNodeNotificationInput {
+                node_id: "n2".into(),
+                port: 18082,
+                label: "住宅节点 B".into(),
+                detour_enabled: true,
+                ok: false,
+                prev_ok: Some(true),
+                latency_ms: None,
+                detail: clash_down.detail.clone(),
+                clash_detour_failed: true,
+            },
+        ];
+
+        // Multi-node Clash outage coalesces into ONE native Isola notification pointing at Nodes detail
+        let d1 = plan_health_notifications(t0, &mut map, &entries_down, Some(&clash_down));
+        assert_eq!(d1.len(), 1);
+        assert_eq!(d1[0].identifier, "isola-clash-detour");
+        assert!(d1[0].title.contains("Taiwan-07"));
+        assert!(d1[0].subtitle.contains("2 个通道"));
+        assert_eq!(d1[0].target.tab, "nodes");
+        assert_eq!(d1[0].target.target_id, "node:n1");
+        assert_eq!(d1[0].target.kind, "clash_detour");
+        assert!(d1[0].urgent);
+
+        // Next sweep 30s later does NOT spam duplicate alerts
+        let d2 = plan_health_notifications(
+            t0 + Duration::from_secs(30),
+            &mut map,
+            &entries_down,
+            Some(&clash_down),
+        );
+        assert!(d2.is_empty());
+
+        // Clash recovers, n1 comes online, n2 still fails for upstream residential IP reason:
+        // must emit ONE Clash recovery AND immediately notify n2's distinct per-node failure
+        let entries_partial = vec![
+            SweepNodeNotificationInput {
+                node_id: "n1".into(),
+                port: 18081,
+                label: "住宅节点 A".into(),
+                detour_enabled: true,
+                ok: true,
+                prev_ok: Some(false),
+                latency_ms: Some(145),
+                detail: None,
+                clash_detour_failed: false,
+            },
+            SweepNodeNotificationInput {
+                node_id: "n2".into(),
+                port: 18082,
+                label: "住宅节点 B".into(),
+                detour_enabled: true,
+                ok: false,
+                prev_ok: Some(false),
+                latency_ms: None,
+                detail: Some("上游节点「住宅节点 B」心跳超时/断连".into()),
+                clash_detour_failed: false,
+            },
+        ];
+        let d3 = plan_health_notifications(
+            t0 + Duration::from_secs(60),
+            &mut map,
+            &entries_partial,
+            None,
+        );
+        assert_eq!(d3.len(), 2);
+        assert_eq!(d3[0].identifier, "isola-clash-detour");
+        assert_eq!(d3[0].target.kind, "node_recovered");
+        assert!(!d3[0].urgent);
+        assert_eq!(d3[1].identifier, "isola-node-n2");
+        assert_eq!(d3[1].target.tab, "nodes");
+        assert_eq!(d3[1].target.target_id, "node:n2");
+        assert_eq!(d3[1].target.kind, "node_unhealthy");
+        assert!(d3[1].urgent);
     }
 
 }
