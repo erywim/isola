@@ -6,6 +6,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 use uuid::Uuid;
 
 use crate::accounts::{
@@ -19,6 +21,7 @@ use crate::storage::{
     allocate_port, atomic_write, ensure_hub_dirs, home_dir, hub_root, is_port_listening,
     shim_bin_path,
 };
+use crate::sys_fast::{self, file_stamp, FileStamp};
 
 pub const HELD_DEFAULT_KEY: &str = "held-default";
 pub const HELD_DEFAULT_EMAIL: &str = "__held__";
@@ -146,20 +149,34 @@ pub fn read_magpie_claude_logins() -> Vec<RawMagpieClaudeLogin> {
 /// before Magpie refreshes `logins.json`.
 pub fn read_default_claude_oauth_email() -> Option<String> {
     let claude_json = home_dir().join(".claude.json");
-    let raw = fs::read_to_string(&claude_json).ok()?;
-    let v: Value = serde_json::from_str(&raw).ok()?;
-    let email = v
-        .pointer("/oauthAccount/emailAddress")
-        .and_then(|e| e.as_str())
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())?;
-    let has_kc = Command::new("security")
-        .args(["find-generic-password", "-s", "Claude Code-credentials"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let stamp = file_stamp(&claude_json)?;
+    static EMAIL_CACHE: OnceLock<Mutex<Option<(FileStamp, Option<String>)>>> = OnceLock::new();
+    let lock = EMAIL_CACHE.get_or_init(|| Mutex::new(None));
+    let cached_email = lock
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().filter(|(st, _)| *st == stamp).map(|(_, em)| em.clone()));
+    let email = match cached_email {
+        Some(em) => em?,
+        None => {
+            let parsed = fs::read_to_string(&claude_json)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| {
+                    v.pointer("/oauthAccount/emailAddress")
+                        .and_then(|e| e.as_str())
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                });
+            if let Ok(mut g) = lock.lock() {
+                *g = Some((stamp, parsed.clone()));
+            }
+            parsed?
+        }
+    };
+    // Check cheap local credentials file FIRST before hitting macOS Keychain (cached by login.keychain-db stamp)!
     let has_file = home_dir().join(".claude").join(".credentials.json").is_file();
-    if has_kc || has_file {
+    if has_file || sys_fast::keychain_generic_password_exists("Claude Code-credentials") {
         Some(email)
     } else {
         None
@@ -265,22 +282,17 @@ pub fn has_magpie_cached_claude_binary() -> bool {
 }
 
 fn is_live_claude_pid(pid: u32) -> bool {
-    let Ok(o) = Command::new("ps")
-        .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
-        .output()
-    else {
-        return false;
-    };
-    if !o.status.success() {
-        return false;
-    }
-    let cmd = String::from_utf8_lossy(&o.stdout);
-    let trimmed = cmd.trim();
-    !trimmed.is_empty()
-        && (trimmed.contains("claude") || trimmed.contains(".local/share/claude/versions"))
+    sys_fast::pid_command_line(pid).is_some_and(|cmd| {
+        let trimmed = cmd.trim();
+        !trimmed.is_empty()
+            && (trimmed.contains("claude") || trimmed.contains(".local/share/claude/versions"))
+    })
 }
 
-pub fn get_binding_active_claude_pids(binding_id: &str) -> Vec<u32> {
+fn get_binding_active_claude_pids_with_snapshot(
+    binding_id: &str,
+    proc_snap: &[(u32, String)],
+) -> Vec<u32> {
     let pid_dir = hub_root().join("runtime").join("pids").join(binding_id);
     let mut pids = Vec::new();
     if let Ok(entries) = fs::read_dir(&pid_dir) {
@@ -288,7 +300,16 @@ pub fn get_binding_active_claude_pids(binding_id: &str) -> Vec<u32> {
             let path = e.path();
             let raw = fs::read_to_string(&path).unwrap_or_default();
             if let Ok(pid) = raw.trim().parse::<u32>() {
-                if is_live_claude_pid(pid) {
+                let live = proc_snap
+                    .iter()
+                    .find(|(pp, _)| *pp == pid)
+                    .map(|(_, cmd)| {
+                        let t = cmd.trim();
+                        !t.is_empty()
+                            && (t.contains("claude") || t.contains(".local/share/claude/versions"))
+                    })
+                    .unwrap_or_else(|| is_live_claude_pid(pid));
+                if live {
                     pids.push(pid);
                 } else {
                     let _ = fs::remove_file(&path);
@@ -303,22 +324,16 @@ pub fn get_binding_active_claude_pids(binding_id: &str) -> Vec<u32> {
     pids
 }
 
+pub fn get_binding_active_claude_pids(binding_id: &str) -> Vec<u32> {
+    let snap = sys_fast::process_snapshot();
+    get_binding_active_claude_pids_with_snapshot(binding_id, &snap)
+}
+
 pub fn terminate_magpie_binding_processes(binding_id: &str) -> Result<usize, String> {
-    let pids = get_binding_active_claude_pids(binding_id);
-    for pid in &pids {
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .output();
-    }
+    let snap = sys_fast::process_snapshot_fresh();
+    let pids = get_binding_active_claude_pids_with_snapshot(binding_id, &snap);
     if !pids.is_empty() {
-        std::thread::sleep(std::time::Duration::from_millis(600));
-        for pid in &pids {
-            if is_live_claude_pid(*pid) {
-                let _ = Command::new("kill")
-                    .args(["-KILL", &pid.to_string()])
-                    .output();
-            }
-        }
+        sys_fast::terminate_pids_gracefully(&pids, Duration::from_millis(600));
     }
     let pid_dir = hub_root().join("runtime").join("pids").join(binding_id);
     if let Ok(entries) = fs::read_dir(&pid_dir) {
@@ -829,10 +844,13 @@ pub fn harden_magpie_for_bridge(state: &AppState) -> Result<ActionFeedback, Stri
     if magpie_binary_path().is_none() {
         return Err("本机未检测到 /Applications/magpie.app".to_string());
     }
+    let flags = read_magpie_settings_flags();
     let mut actions = Vec::new();
 
     // 1. Disable Magpie auto-downloading private Claude Code binary (prevents shim bypass!)
-    run_magpie_cli(&["claude-code", "auto", "off"])?;
+    if !flags.claude_code_no_download {
+        run_magpie_cli(&["claude-code", "auto", "off"])?;
+    }
     actions.push("关闭 Magpie 自动下载私有 claude");
 
     // 2. Remove any already-cached private Claude Code binary in Magpie cache
@@ -842,7 +860,9 @@ pub fn harden_magpie_for_bridge(state: &AppState) -> Result<ActionFeedback, Stri
     }
 
     // 3. Force signInLinkOnly=on so Magpie GUI/CLI never auto-opens daily browser
-    run_magpie_cli(&["settings", "set", "signInLinkOnly", "on"])?;
+    if !flags.sign_in_link_only {
+        run_magpie_cli(&["settings", "set", "signInLinkOnly", "on"])?;
+    }
     actions.push("禁止 Magpie 自动拉起日常浏览器登录");
 
     // 4. Re-enable Claude provider so `/model` shows BOTH official Claude & third-party providers!
@@ -868,13 +888,14 @@ pub fn harden_magpie_for_bridge(state: &AppState) -> Result<ActionFeedback, Stri
     })
 }
 
-/// Auto-reconcile drifted Magpie settings ONLY when user opted into `state.magpie_auto_guard == true`.
-/// Deliberately never flips `isolated` (`apart`) so existing held accounts never get forced to re-login.
-pub fn reconcile_magpie_drift_if_enabled(state: &AppState) -> Vec<String> {
-    if !state.magpie_auto_guard || magpie_binary_path().is_none() {
+/// Auto-reconcile drifted Magpie settings using an already-inspected status (zero duplicate inspection!).
+pub fn reconcile_magpie_drift_from_status(
+    state: &AppState,
+    status: &MagpieBridgeStatus,
+) -> Vec<String> {
+    if !state.magpie_auto_guard || !status.magpie_installed {
         return Vec::new();
     }
-    let status = inspect_magpie_bridge_status(state);
     let mut repaired = Vec::new();
 
     if !status.claude_code_no_download {
@@ -907,6 +928,16 @@ pub fn reconcile_magpie_drift_if_enabled(state: &AppState) -> Vec<String> {
     }
 
     repaired
+}
+
+/// Auto-reconcile drifted Magpie settings ONLY when user opted into `state.magpie_auto_guard == true`.
+/// Deliberately never flips `isolated` (`apart`) so existing held accounts never get forced to re-login.
+pub fn reconcile_magpie_drift_if_enabled(state: &AppState) -> Vec<String> {
+    if !state.magpie_auto_guard || magpie_binary_path().is_none() {
+        return Vec::new();
+    }
+    let status = inspect_magpie_bridge_status(state);
+    reconcile_magpie_drift_from_status(state, &status)
 }
 
 /// Always-on (toggle-independent) Magpie repairs that never touch accounts or providers.json:
@@ -948,6 +979,7 @@ fn kill_signin_cli_processes() {
     let Ok(entries) = fs::read_dir(&dir) else {
         return;
     };
+    let me = std::process::id();
     for e in entries.flatten() {
         let Some(pid) = fs::read_to_string(e.path())
             .ok()
@@ -955,14 +987,8 @@ fn kill_signin_cli_processes() {
         else {
             continue;
         };
-        let is_claude = Command::new("ps")
-            .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("claude"));
-        if is_claude && pid != std::process::id() {
-            let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).output();
+        if pid != me && is_live_claude_pid(pid) {
+            let _ = sys_fast::send_signal(pid, sys_fast::SIGTERM);
         }
     }
     let _ = fs::remove_dir_all(&dir);
@@ -975,30 +1001,16 @@ pub fn kill_signin_slot_browser(slot: &MagpieSigninSlot) {
         return;
     }
     let needle = format!("--user-data-dir={dir}");
-    let find_pids = || -> Vec<u32> {
-        let Ok(o) = Command::new("ps").args(["-axww", "-o", "pid=,command="]).output() else {
-            return Vec::new();
-        };
-        String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .filter_map(|line| {
-                let (pid, cmd) = line.trim_start().split_once(' ')?;
-                cmd.contains(&needle).then(|| pid.parse::<u32>().ok()).flatten()
-            })
-            .filter(|pid| *pid != std::process::id())
-            .collect()
-    };
-    let pids = find_pids();
+    let me = std::process::id();
+    let pids: Vec<u32> = sys_fast::process_snapshot_fresh()
+        .into_iter()
+        .filter(|(pid, cmd)| *pid != me && cmd.contains(&needle))
+        .map(|(pid, _)| pid)
+        .collect();
     if pids.is_empty() {
         return;
     }
-    for pid in &pids {
-        let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).output();
-    }
-    std::thread::sleep(std::time::Duration::from_millis(800));
-    for pid in find_pids() {
-        let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).output();
-    }
+    sys_fast::terminate_pids_gracefully(&pids, Duration::from_millis(800));
 }
 
 /// If a safe sign-in slot is active and a brand-new unbound isolated account appeared in Magpie's

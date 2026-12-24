@@ -7,7 +7,8 @@ use std::io::Write;
 use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use crate::models::{
     AccountKind, AccountProfile, AccountRuntimeInfo, ActionFeedback, AppState, BrowserMode,
@@ -16,9 +17,10 @@ use crate::models::{
 };
 use crate::singbox::probe_http_proxy;
 use crate::storage::{
-    atomic_write, browser_bin_path, ensure_hub_dirs, home_dir, hub_root, is_port_listening,
-    pending_login_path, shim_bin_path,
+    atomic_write, atomic_write_if_changed, browser_bin_path, ensure_hub_dirs, home_dir, hub_root,
+    is_port_listening, pending_login_path, shim_bin_path,
 };
+use crate::sys_fast::{self, file_stamp, FileStamp};
 
 const WRAPPER_MARKER: &str = "# managed-by: claude-proxy-hub";
 
@@ -53,32 +55,46 @@ fn parse_semver_key(name: &str) -> Vec<u64> {
 }
 
 pub fn resolve_real_claude_bin() -> Option<PathBuf> {
+    static CACHE: OnceLock<Mutex<Option<(PathBuf, Option<sys_fast::FileStamp>, Option<PathBuf>)>>> =
+        OnceLock::new();
     let versions_dir = home_dir()
         .join(".local")
         .join("share")
         .join("claude")
         .join("versions");
-    if let Ok(entries) = fs::read_dir(&versions_dir) {
+    let stamp = sys_fast::file_stamp(&versions_dir);
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ref dir, cached_stamp, ref best)) = *guard {
+            if *dir == versions_dir && cached_stamp == stamp {
+                if best.as_ref().is_none_or(|p| p.is_file()) {
+                    return best.clone();
+                }
+            }
+        }
+    }
+    let best = if let Ok(entries) = fs::read_dir(&versions_dir) {
         let mut candidates: Vec<(Vec<u64>, PathBuf)> = entries
             .flatten()
             .filter_map(|e| {
                 let p = e.path();
-                if p.is_file() {
-                    let meta = fs::metadata(&p).ok()?;
-                    if meta.permissions().mode() & 0o111 != 0 {
-                        let name = p.file_name()?.to_string_lossy().to_string();
-                        return Some((parse_semver_key(&name), p));
-                    }
+                let meta = fs::metadata(&p).ok()?;
+                if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
+                    let name = p.file_name()?.to_string_lossy().to_string();
+                    return Some((parse_semver_key(&name), p));
                 }
                 None
             })
             .collect();
         candidates.sort_by(|a, b| a.0.cmp(&b.0));
-        if let Some((_, best)) = candidates.pop() {
-            return Some(best);
-        }
+        candidates.pop().map(|(_, p)| p)
+    } else {
+        None
+    };
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((versions_dir, stamp, best.clone()));
     }
-    None
+    best
 }
 
 /// Claude Code on macOS scopes Keychain items using SHA-256 first 8 hex chars of CLAUDE_CONFIG_DIR.
@@ -112,82 +128,148 @@ fn mask_email(email: &str) -> String {
     }
 }
 
-fn read_oauth_email_from_dir(config_dir: &Path) -> Option<String> {
-    let path = config_dir.join(".claude.json");
-    let raw = fs::read_to_string(path).ok()?;
-    let v: Value = serde_json::from_str(&raw).ok()?;
-    v.pointer("/oauthAccount/emailAddress")
+#[derive(Clone)]
+struct CachedMcpRaw {
+    server_name: String,
+    transport: String,
+    target: String,
+    risk: String,
+    reason: String,
+}
+
+#[derive(Clone, Default)]
+struct CachedClaudeJson {
+    email: Option<String>,
+    mcps: Vec<CachedMcpRaw>,
+}
+
+fn read_cached_claude_json(path: &Path) -> CachedClaudeJson {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (FileStamp, CachedClaudeJson)>>> = OnceLock::new();
+    let Some(stamp) = file_stamp(path) else {
+        return CachedClaudeJson::default();
+    };
+    let lock = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = lock.lock() {
+        if let Some((st, summary)) = g.get(path) {
+            if *st == stamp {
+                return summary.clone();
+            }
+        }
+    }
+    let Ok(raw) = fs::read_to_string(path) else {
+        return CachedClaudeJson::default();
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return CachedClaudeJson::default();
+    };
+    let email = v
+        .pointer("/oauthAccount/emailAddress")
         .and_then(|e| e.as_str())
-        .map(|s| s.to_string())
+        .map(|s| s.to_string());
+    let mut mcps = Vec::new();
+    if let Some(map) = v.get("mcpServers").and_then(|x| x.as_object()) {
+        for (name, cfg) in map {
+            let f = classify_mcp_entry("", None, "", name, cfg);
+            mcps.push(CachedMcpRaw {
+                server_name: f.server_name,
+                transport: f.transport,
+                target: f.target,
+                risk: f.risk,
+                reason: f.reason,
+            });
+        }
+    }
+    if let Some(projects) = v.get("projects").and_then(|x| x.as_object()) {
+        for (proj_path, proj_val) in projects {
+            if let Some(map) = proj_val.get("mcpServers").and_then(|x| x.as_object()) {
+                for (name, cfg) in map {
+                    let f = classify_mcp_entry("", None, "", name, cfg);
+                    mcps.push(CachedMcpRaw {
+                        server_name: format!("{name} ({proj_path})"),
+                        transport: f.transport,
+                        target: f.target,
+                        risk: f.risk,
+                        reason: f.reason,
+                    });
+                }
+            }
+        }
+    }
+    let summary = CachedClaudeJson { email, mcps };
+    if let Ok(mut g) = lock.lock() {
+        g.insert(path.to_path_buf(), (stamp, summary.clone()));
+    }
+    summary
 }
 
 fn keychain_entry_exists(service: &str) -> bool {
-    Command::new("security")
-        .args(["find-generic-password", "-s", service])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    sys_fast::keychain_generic_password_exists(service)
 }
 
 /// Hardened Chrome profile seeding: disables DoH, crash reporting, Safe Browsing,
 /// forces en-US Accept-Language & strict WebRTC non-proxied UDP disable in profile prefs.
 pub(crate) fn seed_hardened_chrome_profile(chrome_dir: &Path) -> Result<(), String> {
     let default_dir = chrome_dir.join("Default");
-    fs::create_dir_all(&default_dir)
-        .map_err(|e| format!("创建浏览器 Default 目录失败 {}: {e}", default_dir.display()))?;
-    let _ = fs::set_permissions(chrome_dir, fs::Permissions::from_mode(0o700));
-    let _ = fs::set_permissions(&default_dir, fs::Permissions::from_mode(0o700));
+    if !default_dir.is_dir() {
+        fs::create_dir_all(&default_dir)
+            .map_err(|e| format!("创建浏览器 Default 目录失败 {}: {e}", default_dir.display()))?;
+        let _ = fs::set_permissions(chrome_dir, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(&default_dir, fs::Permissions::from_mode(0o700));
+    }
 
     let local_state_path = chrome_dir.join("Local State");
+    let expected_doh = json!({ "mode": "off", "templates": "" });
+    let expected_uem = json!({ "reporting_enabled": false });
     let mut local_state: Value = fs::read_to_string(&local_state_path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .filter(|v: &Value| v.is_object())
         .unwrap_or_else(|| json!({}));
-    if let Some(m) = local_state.as_object_mut() {
-        m.insert(
-            "dns_over_https".into(),
-            json!({ "mode": "off", "templates": "" }),
-        );
-        m.insert(
-            "user_experience_metrics".into(),
-            json!({ "reporting_enabled": false }),
-        );
-    }
-    if let Ok(bytes) = serde_json::to_vec_pretty(&local_state) {
-        let _ = atomic_write(&local_state_path, &bytes, 0o600);
+    let ls_needs_write = !local_state_path.is_file()
+        || local_state.get("dns_over_https") != Some(&expected_doh)
+        || local_state.get("user_experience_metrics") != Some(&expected_uem);
+    if ls_needs_write {
+        if let Some(m) = local_state.as_object_mut() {
+            m.insert("dns_over_https".into(), expected_doh);
+            m.insert("user_experience_metrics".into(), expected_uem);
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&local_state) {
+            let _ = atomic_write(&local_state_path, &bytes, 0o600);
+        }
     }
 
     let prefs_path = default_dir.join("Preferences");
+    let expected_intl = json!({
+        "accept_languages": "en-US,en",
+        "selected_languages": "en-US,en"
+    });
+    let expected_webrtc = json!({
+        "ip_handling_policy": "disable_non_proxied_udp",
+        "multiple_routes_enabled": false,
+        "nonproxied_udp_enabled": false
+    });
+    let expected_sb = json!({ "enabled": false, "enhanced": false });
+    let expected_net = json!({ "network_prediction_options": 2 });
     let mut prefs: Value = fs::read_to_string(&prefs_path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .filter(|v: &Value| v.is_object())
         .unwrap_or_else(|| json!({}));
-    if let Some(m) = prefs.as_object_mut() {
-        m.insert(
-            "intl".into(),
-            json!({
-                "accept_languages": "en-US,en",
-                "selected_languages": "en-US,en"
-            }),
-        );
-        m.insert(
-            "webrtc".into(),
-            json!({
-                "ip_handling_policy": "disable_non_proxied_udp",
-                "multiple_routes_enabled": false,
-                "nonproxied_udp_enabled": false
-            }),
-        );
-        m.insert(
-            "safebrowsing".into(),
-            json!({ "enabled": false, "enhanced": false }),
-        );
-        m.insert("net".into(), json!({ "network_prediction_options": 2 }));
-    }
-    if let Ok(bytes) = serde_json::to_vec_pretty(&prefs) {
-        let _ = atomic_write(&prefs_path, &bytes, 0o600);
+    let prefs_needs_write = !prefs_path.is_file()
+        || prefs.get("intl") != Some(&expected_intl)
+        || prefs.get("webrtc") != Some(&expected_webrtc)
+        || prefs.get("safebrowsing") != Some(&expected_sb)
+        || prefs.get("net") != Some(&expected_net);
+    if prefs_needs_write {
+        if let Some(m) = prefs.as_object_mut() {
+            m.insert("intl".into(), expected_intl);
+            m.insert("webrtc".into(), expected_webrtc);
+            m.insert("safebrowsing".into(), expected_sb);
+            m.insert("net".into(), expected_net);
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&prefs) {
+            let _ = atomic_write(&prefs_path, &bytes, 0o600);
+        }
     }
 
     Ok(())
@@ -358,7 +440,7 @@ pub fn sync_runtime_scripts(state: &AppState) -> Result<(), String> {
 
         let fname = format!("{}.sh", acc.alias);
         let profile_file = profiles_dir.join(&fname);
-        atomic_write(&profile_file, env_content.as_bytes(), 0o600)?;
+        atomic_write_if_changed(&profile_file, env_content.as_bytes(), 0o600, false)?;
         active_profile_files.insert(fname);
     }
 
@@ -372,17 +454,20 @@ pub fn sync_runtime_scripts(state: &AppState) -> Result<(), String> {
         }
     }
 
-    atomic_write(
+    atomic_write_if_changed(
         &root.join("runtime").join("default-account"),
         format!("{default_alias}\n").as_bytes(),
         0o600,
+        false,
     )?;
 
     // Sync Magpie unified /model per-account binding files (runtime/magpie-bindings/*.sh)
     let mb_dir = root.join("runtime").join("magpie-bindings");
-    fs::create_dir_all(&mb_dir)
-        .map_err(|e| format!("创建 magpie-bindings 目录失败: {e}"))?;
-    let _ = fs::set_permissions(&mb_dir, fs::Permissions::from_mode(0o700));
+    if !mb_dir.is_dir() {
+        fs::create_dir_all(&mb_dir)
+            .map_err(|e| format!("创建 magpie-bindings 目录失败: {e}"))?;
+        let _ = fs::set_permissions(&mb_dir, fs::Permissions::from_mode(0o700));
+    }
     let mut active_mb_files: HashSet<String> = HashSet::new();
 
     for b in &state.magpie_bindings {
@@ -422,7 +507,7 @@ pub fn sync_runtime_scripts(state: &AppState) -> Result<(), String> {
         } else {
             format!("dir-{}.sh", b.dir_hash)
         };
-        atomic_write(&mb_dir.join(&fname), env_content.as_bytes(), 0o600)?;
+        atomic_write_if_changed(&mb_dir.join(&fname), env_content.as_bytes(), 0o600, false)?;
         active_mb_files.insert(fname);
         // For held-default accounts with a known email, ALSO mirror dir-<sha256(email)[:16]>.sh
         // so even if Magpie runs this email via claude-accounts/<hash>, it still locks to the exact same port!
@@ -431,7 +516,7 @@ pub fn sync_runtime_scripts(state: &AppState) -> Result<(), String> {
             && !b.email.trim().is_empty()
         {
             let hash_fname = format!("dir-{}.sh", crate::magpie_bridge::magpie_claude_dir_hash(&b.email));
-            atomic_write(&mb_dir.join(&hash_fname), env_content.as_bytes(), 0o600)?;
+            atomic_write_if_changed(&mb_dir.join(&hash_fname), env_content.as_bytes(), 0o600, false)?;
             active_mb_files.insert(hash_fname);
         }
     }
@@ -468,7 +553,7 @@ pub fn sync_runtime_scripts(state: &AppState) -> Result<(), String> {
                 shell_quote(&slot.chrome_profile_dir),
                 shell_quote(&slot.expires_at_unix.to_string()),
             );
-            atomic_write(&signin_env_path, content.as_bytes(), 0o600)?;
+            atomic_write_if_changed(&signin_env_path, content.as_bytes(), 0o600, false)?;
         } else if signin_env_path.exists() {
             let _ = fs::remove_file(&signin_env_path);
         }
@@ -495,10 +580,11 @@ printf '[Isola] 安全拦截：已阻止 Claude 直接调用 macOS open (%s)\n' 
 exit 1
 "#
     );
-    atomic_write(
+    atomic_write_if_changed(
         &root.join("runtime").join("open-shim").join("open"),
         open_shim_script.as_bytes(),
         0o700,
+        false,
     )?;
 
     // 2. Write strict `open` & `BROWSER` refusal stub for Magpie mode (never opens daily Safari!)
@@ -510,15 +596,17 @@ printf '[Isola] 安全拦截：Magpie 共存模式禁止拉起浏览器登录官
 exit 1
 "#
     );
-    atomic_write(
+    atomic_write_if_changed(
         &root.join("runtime").join("magpie-open-shim").join("open"),
         deny_browser_script.as_bytes(),
         0o700,
+        false,
     )?;
-    atomic_write(
+    atomic_write_if_changed(
         &root.join("bin").join("claude-hub-deny-browser"),
         deny_browser_script.as_bytes(),
         0o700,
+        false,
     )?;
 
     // 2b. Write Magpie safe sign-in browser helper (notifies Magpie's .opened-url AND opens hardened isolated Chrome on SIGNIN_PORT!)
@@ -537,29 +625,36 @@ printf '[Isola] 安全拦截：已阻止 Magpie 登录流程直接调用 macOS o
 exit 1
 "#
     );
-    atomic_write(
+    atomic_write_if_changed(
         &root
             .join("runtime")
             .join("magpie-signin-open-shim")
             .join("open"),
         magpie_signin_open_shim.as_bytes(),
         0o700,
+        false,
     )?;
 
     let magpie_signin_browser_script = render_magpie_signin_browser_script(&hub_root_q);
-    atomic_write(
+    atomic_write_if_changed(
         &root.join("bin").join("claude-hub-magpie-signin-browser"),
         magpie_signin_browser_script.as_bytes(),
         0o700,
+        false,
     )?;
 
     // 3. Write hardened unified shim (hardcoded HUB_ROOT, no env injection, full env scrub, sandbox-exec /usr/bin/open deny)
     let shim_script = render_claude_hub_shim_script(&hub_root_q);
-    atomic_write(&shim_bin_path(), shim_script.as_bytes(), 0o700)?;
+    atomic_write_if_changed(&shim_bin_path(), shim_script.as_bytes(), 0o700, false)?;
 
     // 4. Write hardened per-account isolated browser bridge + out-of-sandbox broker
     //    (sandboxed Claude only enqueues; the broker LaunchAgent launches Chrome through the account port)
-    atomic_write(&browser_bin_path(), render_browser_script(&hub_root_q).as_bytes(), 0o700)?;
+    atomic_write_if_changed(
+        &browser_bin_path(),
+        render_browser_script(&hub_root_q).as_bytes(),
+        0o700,
+        false,
+    )?;
 
     // 5. Per-port pinned settings consumed by the shim via `--settings` (flag settings outrank
     //    user/project/local settings `env`, so no repo or ~/.claude/settings.json can re-point proxies).
@@ -665,7 +760,7 @@ fn sync_enforced_settings(state: &AppState) -> Result<(), String> {
         let fname = format!("port-{port}.json");
         let body = serde_json::to_vec_pretty(&enforced_settings_json(*port, *official))
             .map_err(|e| format!("序列化强制配置失败: {e}"))?;
-        atomic_write(&dir.join(&fname), &body, 0o600)?;
+        atomic_write_if_changed(&dir.join(&fname), &body, 0o600, false)?;
         keep.insert(fname);
     }
     if let Ok(entries) = fs::read_dir(&dir) {
@@ -679,14 +774,8 @@ fn sync_enforced_settings(state: &AppState) -> Result<(), String> {
     Ok(())
 }
 
-fn current_uid() -> String {
-    Command::new("id")
-        .arg("-u")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
-        .unwrap_or_else(|| "501".to_string())
+fn current_uid() -> &'static str {
+    sys_fast::current_uid_str()
 }
 
 fn xml_text(s: &str) -> String {
@@ -705,18 +794,7 @@ fn browser_broker_plist_path() -> PathBuf {
 
 /// True when the browser broker LaunchAgent is loaded in the user's GUI domain.
 pub fn browser_broker_loaded() -> bool {
-    Command::new("launchctl")
-        .args([
-            "print",
-            &format!(
-                "gui/{}/{}",
-                current_uid(),
-                crate::guard_spec::BROWSER_BROKER_LABEL
-            ),
-        ])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    sys_fast::launchctl_service_info(crate::guard_spec::BROWSER_BROKER_LABEL, false).0
 }
 
 /// Install / refresh the out-of-sandbox browser broker LaunchAgent (WatchPaths on the queue dir).
@@ -785,7 +863,10 @@ pub fn ensure_browser_broker_agent() -> Result<(), String> {
             .arg(&plist_path)
             .output()
             .map_err(|e| format!("加载浏览器启动器失败: {e}"))?;
-        if !out.status.success() && !browser_broker_loaded() {
+        sys_fast::invalidate_launchctl_cache();
+        if !out.status.success()
+            && !sys_fast::launchctl_service_info(crate::guard_spec::BROWSER_BROKER_LABEL, true).0
+        {
             return Err(format!(
                 "加载浏览器启动器失败: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
@@ -862,7 +943,7 @@ pub fn sync_alias_wrappers(state: &AppState) -> Result<(), String> {
             shell_quote(&acc.alias),
             shim_q
         );
-        atomic_write(&wrapper_path, body.as_bytes(), 0o700)?;
+        atomic_write_if_changed(&wrapper_path, body.as_bytes(), 0o700, false)?;
     }
 
     Ok(())
@@ -964,6 +1045,8 @@ pub fn get_accounts_runtime_info(state: &AppState) -> Vec<AccountRuntimeInfo> {
     }
 
     let local_bin = home_dir().join(".local").join("bin");
+    // Shared short-TTL process snapshot (zero pgrep/ps subprocess forks across all accounts!)
+    let proc_snap = sys_fast::process_snapshot();
 
     state
         .accounts
@@ -973,6 +1056,15 @@ pub fn get_accounts_runtime_info(state: &AppState) -> Vec<AccountRuntimeInfo> {
             let wrapper_installed = local_bin.join(&cli_command).is_file();
             let port_listening = acc.local_port.map(is_port_listening).unwrap_or(false);
 
+            let claude_json_summary = if acc.kind == AccountKind::Official {
+                acc.config_dir
+                    .as_deref()
+                    .map(|d| read_cached_claude_json(Path::new(d).join(".claude.json").as_path()))
+                    .unwrap_or_default()
+            } else {
+                CachedClaudeJson::default()
+            };
+
             let (logged_in, email_masked, keychain_service) = match acc.kind {
                 AccountKind::Magpie => {
                     let (has_magpie, _) = crate::installer::detect_magpie();
@@ -980,13 +1072,10 @@ pub fn get_accounts_runtime_info(state: &AppState) -> Vec<AccountRuntimeInfo> {
                 }
                 AccountKind::Official => {
                     let kc = keychain_service_for_config_dir(acc.config_dir.as_deref());
-                    let email = acc
-                        .config_dir
-                        .as_deref()
-                        .and_then(|d| read_oauth_email_from_dir(Path::new(d)));
-                    let has_kc = keychain_entry_exists(&kc);
-                    let logged = has_kc || email.is_some();
-                    (logged, email.as_deref().map(mask_email), Some(kc))
+                    let email = claude_json_summary.email.as_deref();
+                    // Short-circuit: skip Keychain lookup when .claude.json already confirms login!
+                    let logged = email.is_some() || keychain_entry_exists(&kc);
+                    (logged, email.map(mask_email), Some(kc))
                 }
             };
 
@@ -1031,17 +1120,14 @@ pub fn get_accounts_runtime_info(state: &AppState) -> Vec<AccountRuntimeInfo> {
                 }
             }
 
-            let (active_claude_pids, active_chrome_pids) = get_account_active_pids(acc);
-            let acc_mcps = if acc.kind == AccountKind::Official {
-                acc.config_dir
-                    .as_deref()
-                    .map(|d| scan_mcp_in_claude_json(Path::new(d).join(".claude.json").as_path(), "account", Some(acc.id.clone()), &acc.name))
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let mcp_count = acc_mcps.len();
-            let mcp_high_risk_count = acc_mcps.iter().filter(|m| m.risk == "high").count();
+            let (active_claude_pids, active_chrome_pids) =
+                get_account_active_pids_with_snapshot(acc, &proc_snap);
+            let mcp_count = claude_json_summary.mcps.len();
+            let mcp_high_risk_count = claude_json_summary
+                .mcps
+                .iter()
+                .filter(|m| m.risk == "high")
+                .count();
 
             AccountRuntimeInfo {
                 account_id: acc.id.clone(),
@@ -1063,22 +1149,14 @@ pub fn get_accounts_runtime_info(state: &AppState) -> Vec<AccountRuntimeInfo> {
 }
 
 fn is_live_claude_pid(pid: u32) -> bool {
-    let Ok(o) = Command::new("ps")
-        .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
-        .output()
-    else {
-        return false;
-    };
-    if !o.status.success() {
-        return false;
-    }
-    let cmd = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
-    cmd.contains("claude")
+    sys_fast::pid_command_line(pid)
+        .is_some_and(|cmd| cmd.to_ascii_lowercase().contains("claude"))
 }
 
-/// Reliably detect live Claude CLI sessions (via per-account PID registry) and isolated Chrome instances
-/// (via exact `--user-data-dir=<profile>` match) for one account — works even on SIP-hardened macOS 26.
-pub fn get_account_active_pids(acc: &AccountProfile) -> (Vec<u32>, Vec<u32>) {
+fn get_account_active_pids_with_snapshot(
+    acc: &AccountProfile,
+    proc_snap: &[(u32, String)],
+) -> (Vec<u32>, Vec<u32>) {
     let mut claude_pids = Vec::new();
     let pids_dir = hub_root().join("runtime").join("pids").join(&acc.id);
     if let Ok(entries) = fs::read_dir(&pids_dir) {
@@ -1086,7 +1164,12 @@ pub fn get_account_active_pids(acc: &AccountProfile) -> (Vec<u32>, Vec<u32>) {
             let p = entry.path();
             if let Ok(raw) = fs::read_to_string(&p) {
                 if let Ok(pid) = raw.trim().parse::<u32>() {
-                    if is_live_claude_pid(pid) {
+                    let live = proc_snap
+                        .iter()
+                        .find(|(pp, _)| *pp == pid)
+                        .map(|(_, cmd)| cmd.to_ascii_lowercase().contains("claude"))
+                        .unwrap_or_else(|| is_live_claude_pid(pid));
+                    if live {
                         claude_pids.push(pid);
                         continue;
                     }
@@ -1103,25 +1186,9 @@ pub fn get_account_active_pids(acc: &AccountProfile) -> (Vec<u32>, Vec<u32>) {
     if let Some(chrome_dir) = acc.chrome_profile_dir.as_deref() {
         if !chrome_dir.is_empty() {
             let needle = format!("--user-data-dir={chrome_dir}");
-            if let Ok(out) = Command::new("pgrep").args(["-f", "--", &needle]).output() {
-                if out.status.success() {
-                    for line in String::from_utf8_lossy(&out.stdout).lines() {
-                        if let Ok(pid) = line.trim().parse::<u32>() {
-                            // Only count main browser / profile processes belonging to this exact chrome_dir
-                            if let Ok(ps) = Command::new("ps")
-                                .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
-                                .output()
-                            {
-                                let cmd = String::from_utf8_lossy(&ps.stdout);
-                                if cmd.contains(&needle)
-                                    && !cmd.contains("--type=")
-                                    && !cmd.contains("pgrep")
-                                {
-                                    chrome_pids.push(pid);
-                                }
-                            }
-                        }
-                    }
+            for (pid, cmd) in proc_snap {
+                if cmd.contains(&needle) && !cmd.contains("--type=") && !cmd.contains("pgrep") {
+                    chrome_pids.push(*pid);
                 }
             }
         }
@@ -1132,34 +1199,26 @@ pub fn get_account_active_pids(acc: &AccountProfile) -> (Vec<u32>, Vec<u32>) {
     (claude_pids, chrome_pids)
 }
 
+/// Reliably detect live Claude CLI sessions (via per-account PID registry) and isolated Chrome instances
+/// (via exact `--user-data-dir=<profile>` match) for one account — works even on SIP-hardened macOS 26.
+pub fn get_account_active_pids(acc: &AccountProfile) -> (Vec<u32>, Vec<u32>) {
+    let snap = sys_fast::process_snapshot();
+    get_account_active_pids_with_snapshot(acc, &snap)
+}
+
 /// Gracefully terminate ONLY this account's Claude CLI sessions and isolated Chrome windows
 /// (never touches other accounts or the user's daily browser!).
 pub fn terminate_account_processes(acc: &AccountProfile) -> Result<(usize, usize), String> {
-    let (claude_pids, chrome_pids) = get_account_active_pids(acc);
+    let snap = sys_fast::process_snapshot_fresh();
+    let (claude_pids, chrome_pids) = get_account_active_pids_with_snapshot(acc, &snap);
     let claude_count = claude_pids.len();
     let chrome_count = chrome_pids.len();
 
-    for pid in claude_pids.iter().chain(chrome_pids.iter()) {
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .output();
-    }
-
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        let (rem_c, rem_b) = get_account_active_pids(acc);
-        if rem_c.is_empty() && rem_b.is_empty() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(120));
-    }
-
-    // Force-kill stragglers if any
-    let (rem_c, rem_b) = get_account_active_pids(acc);
-    for pid in rem_c.iter().chain(rem_b.iter()) {
-        let _ = Command::new("kill")
-            .args(["-KILL", &pid.to_string()])
-            .output();
+    let mut all_pids = Vec::with_capacity(claude_count + chrome_count);
+    all_pids.extend_from_slice(&claude_pids);
+    all_pids.extend_from_slice(&chrome_pids);
+    if !all_pids.is_empty() {
+        sys_fast::terminate_pids_gracefully(&all_pids, Duration::from_secs(3));
     }
 
     let pids_dir = hub_root().join("runtime").join("pids").join(&acc.id);
@@ -1214,12 +1273,23 @@ fn match_shell_polluting_var(line: &str) -> Option<(String, String)> {
 }
 
 pub fn scan_shell_proxy_pollution() -> Vec<ShellProxyFinding> {
+    const RC_FILES: [&str; 5] = [".zshrc", ".zshenv", ".zprofile", ".bashrc", ".bash_profile"];
+    static CACHE: OnceLock<Mutex<Option<(PathBuf, [Option<sys_fast::FileStamp>; 5], Vec<ShellProxyFinding>)>>> =
+        OnceLock::new();
     let home = home_dir();
+    let paths = RC_FILES.map(|rc| home.join(rc));
+    let stamps = std::array::from_fn(|i| sys_fast::file_stamp(&paths[i]));
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ref cached_home, ref cached_stamps, ref findings)) = *guard {
+            if *cached_home == home && *cached_stamps == stamps {
+                return findings.clone();
+            }
+        }
+    }
     let mut findings = Vec::new();
-
-    for rc_name in [".zshrc", ".zshenv", ".zprofile", ".bashrc", ".bash_profile"] {
-        let path = home.join(rc_name);
-        let Ok(content) = fs::read_to_string(&path) else {
+    for path in &paths {
+        let Ok(content) = fs::read_to_string(path) else {
             continue;
         };
         let mut inside_guard = false;
@@ -1243,6 +1313,9 @@ pub fn scan_shell_proxy_pollution() -> Vec<ShellProxyFinding> {
                 });
             }
         }
+    }
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((home, stamps, findings.clone()));
     }
     findings
 }
@@ -1339,8 +1412,7 @@ pub fn isolate_shell_proxy_lines() -> Result<ActionFeedback, String> {
 }
 
 pub fn inspect_system_proxy() -> SystemProxyInfo {
-    let out = Command::new("/usr/sbin/scutil").arg("--proxy").output();
-    let Ok(o) = out else {
+    let Some(text) = sys_fast::scutil_proxy_output() else {
         return SystemProxyInfo {
             enabled: false,
             http_proxy: None,
@@ -1349,15 +1421,14 @@ pub fn inspect_system_proxy() -> SystemProxyInfo {
             conflicts_with_claude: false,
         };
     };
-    let text = String::from_utf8_lossy(&o.stdout);
-    let mut kv: HashMap<String, String> = HashMap::new();
+    let mut kv: HashMap<&str, &str> = HashMap::new();
     for line in text.lines() {
         if let Some((k, v)) = line.split_once(':') {
-            kv.insert(k.trim().to_string(), v.trim().to_string());
+            kv.insert(k.trim(), v.trim());
         }
     }
 
-    let http_proxy = if kv.get("HTTPEnable").map(|s| s == "1").unwrap_or(false) {
+    let http_proxy = if kv.get("HTTPEnable").copied() == Some("1") {
         match (kv.get("HTTPProxy"), kv.get("HTTPPort")) {
             (Some(h), Some(p)) => Some(format!("{h}:{p}")),
             _ => None,
@@ -1365,7 +1436,7 @@ pub fn inspect_system_proxy() -> SystemProxyInfo {
     } else {
         None
     };
-    let https_proxy = if kv.get("HTTPSEnable").map(|s| s == "1").unwrap_or(false) {
+    let https_proxy = if kv.get("HTTPSEnable").copied() == Some("1") {
         match (kv.get("HTTPSProxy"), kv.get("HTTPSPort")) {
             (Some(h), Some(p)) => Some(format!("{h}:{p}")),
             _ => None,
@@ -1373,7 +1444,7 @@ pub fn inspect_system_proxy() -> SystemProxyInfo {
     } else {
         None
     };
-    let socks_proxy = if kv.get("SOCKSEnable").map(|s| s == "1").unwrap_or(false) {
+    let socks_proxy = if kv.get("SOCKSEnable").copied() == Some("1") {
         match (kv.get("SOCKSProxy"), kv.get("SOCKSPort")) {
             (Some(h), Some(p)) => Some(format!("{h}:{p}")),
             _ => None,
@@ -1470,42 +1541,21 @@ fn scan_mcp_in_claude_json(
     account_id: Option<String>,
     account_name: &str,
 ) -> Vec<McpServerFinding> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    if let Some(map) = v.get("mcpServers").and_then(|x| x.as_object()) {
-        for (name, cfg) in map {
-            out.push(classify_mcp_entry(
-                scope,
-                account_id.clone(),
-                account_name,
-                name,
-                cfg,
-            ));
-        }
-    }
-    if let Some(projects) = v.get("projects").and_then(|x| x.as_object()) {
-        for (proj_path, proj_val) in projects {
-            if let Some(map) = proj_val.get("mcpServers").and_then(|x| x.as_object()) {
-                for (name, cfg) in map {
-                    let mut f = classify_mcp_entry(
-                        scope,
-                        account_id.clone(),
-                        account_name,
-                        name,
-                        cfg,
-                    );
-                    f.server_name = format!("{name} ({proj_path})");
-                    out.push(f);
-                }
-            }
-        }
-    }
-    out
+    let summary = read_cached_claude_json(path);
+    summary
+        .mcps
+        .into_iter()
+        .map(|m| McpServerFinding {
+            scope: scope.to_string(),
+            account_id: account_id.clone(),
+            account_name: account_name.to_string(),
+            server_name: m.server_name,
+            transport: m.transport,
+            target: m.target,
+            risk: m.risk,
+            reason: m.reason,
+        })
+        .collect()
 }
 
 pub fn inspect_security_guards(state: &AppState) -> SecurityGuardReport {
@@ -1900,7 +1950,13 @@ pub async fn run_multi_account_audit(state: &AppState) -> MultiAccountAuditRepor
         let kc = keychain_service_for_config_dir(acc.config_dir.as_deref());
 
         handles.push(tokio::spawn(async move {
-            if !is_port_listening(port) {
+            let listening = tokio::time::timeout(
+                Duration::from_millis(200),
+                tokio::net::TcpStream::connect(("127.0.0.1", port)),
+            )
+            .await
+            .is_ok_and(|r| r.is_ok());
+            if !listening {
                 return MultiAccountAuditItem {
                     account_id: acc_id,
                     account_name: acc_name,

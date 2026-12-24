@@ -3,11 +3,9 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::net::TcpStream;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
 use crate::models::{
@@ -15,6 +13,7 @@ use crate::models::{
     BrowserMode, LegacyEnvironmentInfo, LegacyImportResult, Protocol, ProxyNode,
 };
 use crate::parser::is_private_or_local_host;
+use crate::sys_fast::{file_stamp, FileStamp};
 
 pub fn hub_root() -> PathBuf {
     if let Ok(custom) = std::env::var("CLAUDE_HUB_HOME") {
@@ -23,14 +22,21 @@ pub fn hub_root() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
-    home.join("Library")
-        .join("Application Support")
-        .join("ClaudeProxyHub")
+    static DEFAULT_ROOT: OnceLock<PathBuf> = OnceLock::new();
+    DEFAULT_ROOT
+        .get_or_init(|| {
+            home_dir()
+                .join("Library")
+                .join("Application Support")
+                .join("ClaudeProxyHub")
+        })
+        .clone()
 }
 
 pub fn home_dir() -> PathBuf {
-    dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"))
+    static HOME: OnceLock<PathBuf> = OnceLock::new();
+    HOME.get_or_init(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp")))
+        .clone()
 }
 
 pub fn state_path() -> PathBuf {
@@ -86,7 +92,14 @@ pub fn slot_dir(slot_id: &str) -> PathBuf {
 }
 
 pub fn ensure_hub_dirs() -> Result<(), String> {
+    static ENSURED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
     let root = hub_root();
+    let cache = ENSURED.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(g) = cache.lock() {
+        if g.contains(&root) && root.is_dir() {
+            return Ok(());
+        }
+    }
     for sub in [
         "",
         "bin",
@@ -111,15 +124,18 @@ pub fn ensure_hub_dirs() -> Result<(), String> {
         fs::create_dir_all(&p).map_err(|e| format!("创建目录失败 {}: {e}", p.display()))?;
         let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o700));
     }
+    if let Ok(mut g) = cache.lock() {
+        g.insert(root);
+    }
     Ok(())
 }
 
-/// Atomically create a temp file with exact permissions from birth (eliminating 0644 -> 0600 race)
-/// and rename it over the destination path.
-pub fn atomic_write(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
+fn atomic_write_inner(path: &Path, content: &[u8], mode: u32, fsync: bool) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("创建父目录失败 {}: {e}", parent.display()))?;
+        if !parent.is_dir() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("创建父目录失败 {}: {e}", parent.display()))?;
+        }
     }
     let tmp_name = format!(
         ".{}.tmp.{}",
@@ -135,19 +151,66 @@ pub fn atomic_write(path: &Path, content: &[u8], mode: u32) -> Result<(), String
         .mode(mode)
         .open(&tmp_path)
         .map_err(|e| format!("创建临时文件失败: {e}"))?;
-    if let Err(e) = file.write_all(content).and_then(|_| file.sync_all()) {
+    let write_res = if fsync {
+        file.write_all(content).and_then(|_| file.sync_all())
+    } else {
+        file.write_all(content)
+    };
+    if let Err(e) = write_res {
         drop(file);
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("写入临时文件失败: {e}"));
     }
+    let current_mode = file
+        .metadata()
+        .ok()
+        .map(|m| m.permissions().mode() & 0o7777);
     drop(file);
-    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))
-        .map_err(|e| format!("设置文件权限失败: {e}"))?;
+    if current_mode != Some(mode & 0o7777) {
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("设置文件权限失败: {e}"))?;
+    }
     fs::rename(&tmp_path, path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         format!("原子替换文件失败 {}: {e}", path.display())
     })?;
     Ok(())
+}
+
+/// Atomically create a temp file with exact permissions from birth (eliminating 0644 -> 0600 race)
+/// and rename it over the destination path, with `fsync`.
+pub fn atomic_write(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
+    atomic_write_inner(path, content, mode, true)
+}
+
+/// Atomically write without `fsync` (for regenerable scripts, ephemeral probe configs, etc.).
+pub fn atomic_write_fast(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
+    atomic_write_inner(path, content, mode, false)
+}
+
+/// Skip rewriting when `path` already has identical bytes and permissions.
+/// Returns `Ok(true)` if the file was written/updated, `Ok(false)` if already up to date.
+pub fn atomic_write_if_changed(
+    path: &Path,
+    content: &[u8],
+    mode: u32,
+    fsync: bool,
+) -> Result<bool, String> {
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.len() == content.len() as u64 {
+            if let Ok(existing) = fs::read(path) {
+                if existing.as_slice() == content {
+                    if (meta.permissions().mode() & 0o7777) != (mode & 0o7777) {
+                        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+                            .map_err(|e| format!("设置文件权限失败: {e}"))?;
+                    }
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    atomic_write_inner(path, content, mode, fsync)?;
+    Ok(true)
 }
 
 pub fn default_state() -> AppState {
@@ -216,11 +279,7 @@ pub fn save_state(state: &AppState) -> Result<(), String> {
 }
 
 pub fn is_port_listening(port: u16) -> bool {
-    TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-        Duration::from_millis(180),
-    )
-    .is_ok()
+    crate::sys_fast::is_localhost_port_listening_fast(port)
 }
 
 /// Every loopback port the hub itself already hands out (account / Magpie / sign-in slot / service accounts / Antigravity gateway / node SOCKS).
@@ -254,10 +313,13 @@ fn first_free_port(
     extra_used: &HashSet<u16>,
 ) -> Option<u16> {
     let used = hub_used_ports(state);
+    let detour_ports: HashSet<u16> = state.nodes.iter().map(|n| n.detour_port).collect();
     ranges.into_iter().find(|p| {
-        !used.contains(p)
+        *p != 0
+            && !used.contains(p)
             && !extra_used.contains(p)
-            && !is_reserved_local_port(state, *p)
+            && !crate::guard_spec::KNOWN_LOCAL_PROXY_PORTS.contains(p)
+            && !detour_ports.contains(p)
             && !is_port_listening(*p)
     })
 }
@@ -493,19 +555,42 @@ fn extract_legacy_nodes_from_config(cfg_path: &Path) -> Result<Vec<ProxyNode>, S
     Ok(nodes)
 }
 
+fn cached_legacy_node_summary(cfg_path: &Path) -> Option<Vec<(String, String)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (FileStamp, Vec<(String, String)>)>>> =
+        OnceLock::new();
+    let stamp = file_stamp(cfg_path)?;
+    let lock = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = lock.lock() {
+        if let Some((cached_stamp, summary)) = g.get(cfg_path) {
+            if *cached_stamp == stamp {
+                return Some(summary.clone());
+            }
+        }
+    }
+    let extracted = extract_legacy_nodes_from_config(cfg_path).ok()?;
+    let summary: Vec<(String, String)> = extracted
+        .iter()
+        .map(|n| (n.name.clone(), node_dedup_key(n)))
+        .collect();
+    if let Ok(mut g) = lock.lock() {
+        g.insert(cfg_path.to_path_buf(), (stamp, summary.clone()));
+    }
+    Some(summary)
+}
+
 /// Count how many nodes from legacy ~/claude-proxy/config.json are NOT yet imported into `existing`.
 pub fn count_unimported_legacy_nodes(existing: &[ProxyNode]) -> usize {
     let Some(cfg_path) = find_legacy_config_path() else {
         return 0;
     };
-    let Ok(extracted) = extract_legacy_nodes_from_config(&cfg_path) else {
+    let Some(summary) = cached_legacy_node_summary(&cfg_path) else {
         return 0;
     };
     let existing_keys: std::collections::HashSet<String> =
         existing.iter().map(node_dedup_key).collect();
-    extracted
+    summary
         .iter()
-        .filter(|n| !existing_keys.contains(&node_dedup_key(n)))
+        .filter(|(_, key)| !existing_keys.contains(key))
         .count()
 }
 
@@ -513,18 +598,30 @@ pub fn inspect_legacy_environment() -> LegacyEnvironmentInfo {
     let legacy_dir = home_dir().join("claude-proxy");
     let legacy_dir_exists = legacy_dir.is_dir();
 
-    let legacy_port = fs::read_to_string(legacy_dir.join("state.json"))
+    let legacy_state_val = fs::read_to_string(legacy_dir.join("state.json"))
         .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+
+    let legacy_port = legacy_state_val
+        .as_ref()
         .and_then(|v| v.get("port").and_then(|p| p.as_u64()))
         .map(|p| p as u16);
 
     let legacy_docker_running = legacy_port.map(is_port_listening).unwrap_or(false);
 
-    let (legacy_node_count, legacy_node_names) = find_legacy_config_path()
-        .and_then(|p| extract_legacy_nodes_from_config(&p).ok())
+    let cfg_path = legacy_state_val
+        .as_ref()
+        .and_then(|v| v.get("compose_file")?.as_str())
+        .and_then(|compose| {
+            let cfg = Path::new(compose).parent()?.join("config").join("config.json");
+            cfg.exists().then_some(cfg)
+        });
+
+    let (legacy_node_count, legacy_node_names) = cfg_path
+        .as_deref()
+        .and_then(cached_legacy_node_summary)
         .map(|list| {
-            let names = list.iter().map(|n| n.name.clone()).collect::<Vec<_>>();
+            let names = list.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
             (list.len(), names)
         })
         .unwrap_or((0, Vec::new()));
@@ -541,11 +638,8 @@ pub fn inspect_legacy_environment() -> LegacyEnvironmentInfo {
         .join("local.claude-proxy.docker.plist")
         .is_file();
 
-    let default_keychain_logged_in = Command::new("security")
-        .args(["find-generic-password", "-s", "Claude Code-credentials"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let default_keychain_logged_in =
+        crate::sys_fast::keychain_generic_password_exists("Claude Code-credentials");
 
     let detected = legacy_dir_exists
         || legacy_shim_active
