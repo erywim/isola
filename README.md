@@ -1,6 +1,6 @@
-# Claude Proxy Hub (macOS MVP)
+# Isola (macOS)
 
-多账号独立 IP Claude Code 管理软件，面向 macOS，内置官方 `sing-box` 代理内核（免 Docker / 免 jq / 免手动脚本），与 **Magpie**、**Orca** 及 **AdsPower 等指纹浏览器**无缝共存。
+多平台 AI 账号独享 IP 隔离与代理安全中枢（支持 Claude Code、Antigravity、Magpie 及硬件隔离槽），面向 macOS，内置官方 `sing-box` 代理内核（免手动脚本），与 **Magpie**、**Orca** 及 **AdsPower 等指纹浏览器**无缝共存。
 
 ## 核心能力
 

@@ -2294,13 +2294,13 @@ set -euo pipefail
 export PATH="{SLOT_ENV_PATH}"
 clear
 printf '================================================================\n'
-printf '  Claude Proxy Hub · 硬件隔离槽安全登录\n'
+printf '  Isola · 硬件隔离槽安全登录\n'
 printf '  槽位：%s (%s)  |  绑定节点：%s\n' '{}' '{}' '{}'
 printf '  隔离模式：Docker --internal 无默认网关 · 独立 machine-id/MAC/hostname\n'
 printf '================================================================\n\n'
 printf '操作指引：\n'
 printf '  1. 下方命令会打印一条官方 OAuth 链接（绝不会弹你日常浏览器）；\n'
-printf '  2. 回到 Claude Proxy Hub 点该槽的「隔离浏览器」（或复制到 AdsPower 对应住宅 IP）打开链接完成授权；\n'
+printf '  2. 回到 Isola 点该槽的「隔离浏览器」（或复制到 AdsPower 对应住宅 IP）打开链接完成授权；\n'
 printf '  3. 将授权码或回调链接粘贴回本窗口回车，即可完成登录并自动持久化到隔离卷。\n\n'
 '{}' exec -it '{}' /usr/local/bin/magpie accounts add claude
 HOST_MAGPIE='{}'

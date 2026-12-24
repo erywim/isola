@@ -23,7 +23,7 @@ notify_msg() {
   [[ -n "${1:-}" && "${CPH_NO_NOTIFY:-0}" != "1" ]] || return 0
   /usr/bin/osascript - "$1" <<'AS' >/dev/null 2>&1 || true
 on run argv
-  display notification (item 1 of argv) with title "Claude Proxy Hub · 浏览器已拦截"
+  display notification (item 1 of argv) with title "Isola · 浏览器已拦截"
 end run
 AS
 }
@@ -60,10 +60,10 @@ JXA
   fi
   /usr/bin/osascript - "$aname" <<'AS' >/dev/null 2>&1 || true
 on run argv
-  display notification "已隐秘复制到剪贴板（不同步 iCloud），请粘贴到该账号专属 IP 的 AdsPower / 指纹浏览器完成授权" with title ("Claude Proxy Hub · " & item 1 of argv)
+  display notification "已隐秘复制到剪贴板（不同步 iCloud），请粘贴到该账号专属 IP 的 AdsPower / 指纹浏览器完成授权" with title ("Isola · " & item 1 of argv)
 end run
 AS
-  printf '\n[Claude Proxy Hub] 已复制账号 [%s] 的登录链接到剪贴板，请粘贴到对应 IP 的 AdsPower / 指纹浏览器打开：\n%s\n\n' "$aname" "$url" >&2
+  printf '\n[Isola] 已复制账号 [%s] 的登录链接到剪贴板，请粘贴到对应 IP 的 AdsPower / 指纹浏览器打开：\n%s\n\n' "$aname" "$url" >&2
 }
 
 # Returns 2 when no Chromium-family browser is installed (caller falls back to copy mode).
@@ -150,7 +150,7 @@ launch_official() { # $1 alias, $2 url
     return 0
   fi
   require_network_guard
-  require_hub_listener "$PROFILE_PORT" || fail "已阻止启动浏览器：本地代理 (127.0.0.1:$PROFILE_PORT) 未由 Claude Proxy Hub 内置代理引擎监听。"
+  require_hub_listener "$PROFILE_PORT" || fail "已阻止启动浏览器：本地代理 (127.0.0.1:$PROFILE_PORT) 未由 Isola 内置代理引擎监听。"
   launch_chrome "$PROFILE_CHROME_DIR" "$PROFILE_PORT" "${PROFILE_TZ:-America/Los_Angeles}" "$url" || rc=$?
   if [[ "$rc" == "2" ]]; then
     printf '未找到 Chrome / Chromium / Brave，已改用隐秘复制链接模式，请在该账号专属 IP 的指纹浏览器中打开。\n' >&2
@@ -162,21 +162,21 @@ launch_official() { # $1 alias, $2 url
 
 launch_magpie_signin() { # $1 url
   local url="$1" rc=0 senv now_ts
-  [[ "$url" =~ ^https://[^[:space:]]+$ ]] || fail '[Claude Proxy Hub] 安全拦截：Magpie 登录仅允许 https:// 链接。'
+  [[ "$url" =~ ^https://[^[:space:]]+$ ]] || fail '[Isola] 安全拦截：Magpie 登录仅允许 https:// 链接。'
   senv="$HUB_ROOT/runtime/magpie-signin.env"
-  [[ -f "$senv" && ! -L "$senv" ]] || fail '[Claude Proxy Hub] 安全拦截：未找到有效的 Magpie 登录通道授权。'
+  [[ -f "$senv" && ! -L "$senv" ]] || fail '[Isola] 安全拦截：未找到有效的 Magpie 登录通道授权。'
   # shellcheck source=/dev/null
   source "$senv"
   now_ts="$(/bin/date +%s)"
   if [[ -z "${SIGNIN_EXPIRES:-}" || "$now_ts" -gt "$SIGNIN_EXPIRES" ]]; then
-    fail '[Claude Proxy Hub] 安全拦截：Magpie 登录通道已过期，请在软件中重新发起安全登录。'
+    fail '[Isola] 安全拦截：Magpie 登录通道已过期，请在软件中重新发起安全登录。'
   fi
   if [[ "${SIGNIN_BROWSER_MODE:-isolated_chrome}" == "copy_url" ]]; then
     copy_concealed_and_record "magpie-signin" "Magpie 安全登录 (${SIGNIN_NODE_NAME:-节点})" "$url"
     return 0
   fi
   require_network_guard
-  require_hub_listener "${SIGNIN_PORT:-}" || fail "[Claude Proxy Hub] 安全拦截：登录通道端口 127.0.0.1:${SIGNIN_PORT:-?} 未由内置代理引擎监听，已阻止打开浏览器。"
+  require_hub_listener "${SIGNIN_PORT:-}" || fail "[Isola] 安全拦截：登录通道端口 127.0.0.1:${SIGNIN_PORT:-?} 未由内置代理引擎监听，已阻止打开浏览器。"
   launch_chrome "$SIGNIN_CHROME_DIR" "$SIGNIN_PORT" "${SIGNIN_TZ:-America/Los_Angeles}" "$url" || rc=$?
   if [[ "$rc" == "2" ]]; then
     copy_concealed_and_record "magpie-signin" "Magpie 安全登录 (${SIGNIN_NODE_NAME:-节点})" "$url"
@@ -263,5 +263,5 @@ fi
 TARGET_URL="${1:-https://claude.ai}"
 valid_url "$TARGET_URL" || fail "已阻止打开非法 URL（仅允许 http:// 或 https://）：$TARGET_URL"
 enqueue "official" "$ALIAS" "$TARGET_URL"
-printf '\n[Claude Proxy Hub] 已把登录链接交给隔离浏览器启动器（账号 %s，仅走该账号专属 IP）。\n若 10 秒内未弹出，请打开 Claude Proxy Hub 检查「浏览器启动器」状态。\n' "$ALIAS" >&2
+printf '\n[Isola] 已把登录链接交给隔离浏览器启动器（账号 %s，仅走该账号专属 IP）。\n若 10 秒内未弹出，请打开 Isola 检查「浏览器启动器」状态。\n' "$ALIAS" >&2
 exit 0

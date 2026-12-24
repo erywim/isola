@@ -1236,7 +1236,7 @@ export http_proxy="$proxy" https_proxy="$proxy" all_proxy="$proxy"
 export NO_PROXY="localhost,127.0.0.1,::1" no_proxy="localhost,127.0.0.1,::1"
 export CC_SANDBOX_PORT="{port}"
 printf '============================================================\n'
-printf '  Claude Proxy Hub · Magpie 安全登录通道（10 分钟有效）\n'
+printf '  Isola · Magpie 安全登录通道（10 分钟有效）\n'
 printf '  绑定节点：%s  |  专属端口：127.0.0.1:%s\n' {node_q} {port}
 printf '  安全防护：内核沙箱仅放行专属端口 · 隔离 Chrome 强制走专属 IP\n'
 printf '============================================================\n\n'

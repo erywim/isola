@@ -491,7 +491,7 @@ for arg in "$@"; do
     exec "$HUB_ROOT/bin/claude-hub-browser" "$arg"
   fi
 done
-printf '[Claude Proxy Hub] 安全拦截：已阻止 Claude 直接调用 macOS open (%s)\n' "$*" >&2
+printf '[Isola] 安全拦截：已阻止 Claude 直接调用 macOS open (%s)\n' "$*" >&2
 exit 1
 "#
     );
@@ -506,7 +506,7 @@ exit 1
         r#"#!/usr/bin/env bash
 {WRAPPER_MARKER}
 set -Eeuo pipefail
-printf '[Claude Proxy Hub] 安全拦截：Magpie 共存模式禁止拉起浏览器登录官方账号！请切换到独立官方账号后执行 /login。\n' >&2
+printf '[Isola] 安全拦截：Magpie 共存模式禁止拉起浏览器登录官方账号！请切换到独立官方账号后执行 /login。\n' >&2
 exit 1
 "#
     );
@@ -533,7 +533,7 @@ for arg in "$@"; do
     exec "$HUB_ROOT/bin/claude-hub-magpie-signin-browser" "$arg"
   fi
 done
-printf '[Claude Proxy Hub] 安全拦截：已阻止 Magpie 登录流程直接调用 macOS open (%s)\n' "$*" >&2
+printf '[Isola] 安全拦截：已阻止 Magpie 登录流程直接调用 macOS open (%s)\n' "$*" >&2
 exit 1
 "#
     );
@@ -1640,7 +1640,7 @@ pub fn run_terminal_script_safely(shell_cmd: &str) -> Result<(), String> {
 pub fn open_account_terminal(acc: &AccountProfile, for_login: bool) -> Result<(), String> {
     let shim = shim_bin_path();
     let cmd = if for_login {
-        let banner = format!("=== Claude Proxy Hub · {} ({}) ===", acc.name, acc.alias);
+        let banner = format!("=== Isola · {} ({}) ===", acc.name, acc.alias);
         format!(
             "clear && printf '%s\\n%s\\n\\n' {} {} && CLAUDE_HUB_ACCOUNT={} {}",
             shell_quote(&banner),
@@ -1730,7 +1730,7 @@ pub fn open_checkers_in_isolated_browser(
             Ok(())
         } else {
             Err(format!(
-                "代理端口 127.0.0.1:{port} 未由 Claude Proxy Hub 内置代理引擎独占监听，已阻止启动检测浏览器。"
+                "代理端口 127.0.0.1:{port} 未由 Isola 内置代理引擎独占监听，已阻止启动检测浏览器。"
             ))
         }
     });
@@ -2017,7 +2017,7 @@ fn guard_bash_functions() -> String {
 # the TEST-NET canary must be actively REFUSED by pf right now.
 require_network_guard() {{
   local st={guard_status_q} k v ok="" ts="" now out
-  local hint='请打开 Claude Proxy Hub「环境引导」一键安装/修复「系统级断网护栏」。'
+  local hint='请打开 Isola「环境引导」一键安装/修复「系统级断网护栏」。'
   if [[ ! -f "$st" || -L "$st" || "$(/usr/bin/stat -f '%u' "$st" 2>/dev/null || echo x)" != "0" ]]; then
     printf '已阻止启动：未检测到系统级断网护栏（pf）。\n%s\n' "$hint" >&2
     exit 1
@@ -2086,7 +2086,7 @@ DEFAULT_FILE="$HUB_ROOT/runtime/default-account"
 if [[ $# -gt 0 ]]; then
   case "$1" in
     update|upgrade|install)
-      printf '已阻止执行 "claude %s"：直接升级会覆盖 ~/.local/bin/claude 透明垫片。\n请在升级前暂停使用，或升级后立刻在 Claude Proxy Hub「环境引导」重新挂载垫片。\n' "$1" >&2
+      printf '已阻止执行 "claude %s"：直接升级会覆盖 ~/.local/bin/claude 透明垫片。\n请在升级前暂停使用，或升级后立刻在 Isola「环境引导」重新挂载垫片。\n' "$1" >&2
       exit 1
       ;;
   esac
@@ -2177,7 +2177,7 @@ build_sandbox_profile() {{
 enforced_settings_file() {{
   local f="$HUB_ROOT/runtime/enforced/port-$1.json"
   if [[ ! -f "$f" || -L "$f" ]]; then
-    printf '已阻止启动：缺少端口 %s 的强制配置文件，请打开 Claude Proxy Hub 同步一次。\n' "$1" >&2
+    printf '已阻止启动：缺少端口 %s 的强制配置文件，请打开 Isola 同步一次。\n' "$1" >&2
     return 1
   fi
   printf '%s' "$f"
@@ -2248,7 +2248,7 @@ exec_magpie_bound_backend() {{
   local bind_file="$1"
   shift
   if [[ ! -f "$bind_file" || -L "$bind_file" ]]; then
-    printf '已阻止启动：Magpie 后端账号尚未在 Claude Proxy Hub 绑定独享 IP 节点！\n为防止走 Clash 或本机直连泄露真实 IP，已拒绝启动。请打开 Claude Proxy Hub 绑定该账号的 IP 后重试。\n' >&2
+    printf '已阻止启动：Magpie 后端账号尚未在 Isola 绑定独享 IP 节点！\n为防止走 Clash 或本机直连泄露真实 IP，已拒绝启动。请打开 Isola 绑定该账号的 IP 后重试。\n' >&2
     exit 1
   fi
   # shellcheck source=/dev/null
@@ -2259,7 +2259,7 @@ exec_magpie_bound_backend() {{
   fi
   require_network_guard
   if ! require_hub_listener "$MB_PORT"; then
-    printf '已阻止启动：Magpie 账号 "%s" 绑定的专属端口 (127.0.0.1:%s) 未由 Claude Proxy Hub 内置代理引擎监听。\n请打开 Claude Proxy Hub 启动内置代理引擎后再试。\n' "${{MB_NAME:-未知}}" "$MB_PORT" >&2
+    printf '已阻止启动：Magpie 账号 "%s" 绑定的专属端口 (127.0.0.1:%s) 未由 Isola 内置代理引擎监听。\n请打开 Isola 启动内置代理引擎后再试。\n' "${{MB_NAME:-未知}}" "$MB_PORT" >&2
     exit 1
   fi
 
@@ -2325,14 +2325,14 @@ if [[ -z "${{CLAUDE_HUB_ACCOUNT:-}}" ]]; then
     if [[ "$dir_base" == signin-* ]]; then
       SIGNIN_ENV="$HUB_ROOT/runtime/magpie-signin.env"
       if [[ ! -f "$SIGNIN_ENV" || -L "$SIGNIN_ENV" ]]; then
-        printf '已阻止 Magpie 登录：请在 Claude Proxy Hub 中先为新账号选择独享 IP 节点再点「安全新增 Magpie 账号」，禁止未经绑定直接登录。\n' >&2
+        printf '已阻止 Magpie 登录：请在 Isola 中先为新账号选择独享 IP 节点再点「安全新增 Magpie 账号」，禁止未经绑定直接登录。\n' >&2
         exit 1
       fi
       # shellcheck source=/dev/null
       source "$SIGNIN_ENV"
       now_ts="$(date +%s)"
       if [[ -z "${{SIGNIN_EXPIRES:-}}" || "$now_ts" -gt "$SIGNIN_EXPIRES" ]]; then
-        printf '已阻止 Magpie 登录：安全登录授权已超时（10 分钟），请在 Claude Proxy Hub 中重新发起。\n' >&2
+        printf '已阻止 Magpie 登录：安全登录授权已超时（10 分钟），请在 Isola 中重新发起。\n' >&2
         exit 1
       fi
       require_network_guard
@@ -2456,7 +2456,7 @@ if [[ -z "$ALIAS" && -f "$DEFAULT_FILE" ]]; then
 fi
 
 if [[ -z "$ALIAS" ]]; then
-  printf '已阻止启动：尚未设置默认账号。请打开 Claude Proxy Hub 选择一个默认账号，或使用 claude-<别名> 启动。\n' >&2
+  printf '已阻止启动：尚未设置默认账号。请打开 Isola 选择一个默认账号，或使用 claude-<别名> 启动。\n' >&2
   exit 1
 fi
 
@@ -2467,7 +2467,7 @@ fi
 
 PROFILE_FILE="$PROFILES_DIR/$ALIAS.sh"
 if [[ ! -f "$PROFILE_FILE" || -L "$PROFILE_FILE" ]]; then
-  printf '错误：未找到账号配置 "%s"（%s），请打开 Claude Proxy Hub 检查。\n' "$ALIAS" "$PROFILE_FILE" >&2
+  printf '错误：未找到账号配置 "%s"（%s），请打开 Isola 检查。\n' "$ALIAS" "$PROFILE_FILE" >&2
   exit 1
 fi
 
@@ -2475,7 +2475,7 @@ fi
 source "$PROFILE_FILE"
 
 if [[ "$ALIAS_SOURCE" == "project" ]]; then
-  printf '[Claude Proxy Hub] 当前目录 .claude-hub-account 绑定账号：%s (claude-%s)\n' "$PROFILE_NAME" "$PROFILE_ALIAS" >&2
+  printf '[Isola] 当前目录 .claude-hub-account 绑定账号：%s (claude-%s)\n' "$PROFILE_NAME" "$PROFILE_ALIAS" >&2
 fi
 
 # Strip all telemetry opt-ins, OTel exporters, Keychain overrides, and proxy-bypass env vars
@@ -2535,7 +2535,7 @@ fi
 require_network_guard
 
 if ! require_hub_listener "$PROFILE_PORT"; then
-  printf '已阻止启动：账号 "%s" 对应的本地代理 (127.0.0.1:%s) 未由 Claude Proxy Hub 内置代理引擎监听。\n请打开 Claude Proxy Hub 启动代理引擎后再试。\n' "$PROFILE_NAME" "$PROFILE_PORT" >&2
+  printf '已阻止启动：账号 "%s" 对应的本地代理 (127.0.0.1:%s) 未由 Isola 内置代理引擎监听。\n请打开 Isola 启动代理引擎后再试。\n' "$PROFILE_NAME" "$PROFILE_PORT" >&2
   exit 1
 fi
 
@@ -2667,7 +2667,7 @@ mod tests {
             .unwrap();
         assert!(!out_unbound.status.success());
         assert!(String::from_utf8_lossy(&out_unbound.stderr)
-            .contains("尚未在 Claude Proxy Hub 绑定独享 IP 节点"));
+            .contains("尚未在 Isola 绑定独享 IP 节点"));
 
         // 3. Unauthorized Magpie sign-in directory MUST fail closed
         let out_signin = Command::new(&shim_path)
@@ -2695,7 +2695,7 @@ mod tests {
                 .unwrap();
             assert!(!out_held.status.success(), "expected fail-closed for {cfg}");
             assert!(String::from_utf8_lossy(&out_held.stderr)
-                .contains("尚未在 Claude Proxy Hub 绑定独享 IP 节点"));
+                .contains("尚未在 Isola 绑定独享 IP 节点"));
         }
         let out_tui = Command::new(&shim_path)
             .env_clear()
@@ -2706,7 +2706,7 @@ mod tests {
             .unwrap();
         assert!(!out_tui.status.success());
         assert!(String::from_utf8_lossy(&out_tui.stderr)
-            .contains("尚未在 Claude Proxy Hub 绑定独享 IP 节点"));
+            .contains("尚未在 Isola 绑定独享 IP 节点"));
 
         // 5. Bound Magpie dir whose sing-box port is NOT listening MUST fail closed
         //    (and when LuLu IS active on this Mac, stderr MUST reach the port check — proving require_lulu_active passed!)

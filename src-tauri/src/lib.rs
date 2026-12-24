@@ -244,7 +244,7 @@ fn build_embedded_hardening_script(timezone: &str) -> String {
   // 1. Hard-disable WebRTC in ALL frames so WKWebView can NEVER leak UDP STUN outside sing-box proxy!
   try {{
     var BlockedRTC = function() {{
-      throw new Error("WebRTC disabled by Claude Proxy Hub anti-leak guard");
+      throw new Error("WebRTC disabled by Isola anti-leak guard");
     }};
     Object.defineProperty(window, "RTCPeerConnection", {{ value: BlockedRTC, configurable: false, writable: false }});
     Object.defineProperty(window, "webkitRTCPeerConnection", {{ value: BlockedRTC, configurable: false, writable: false }});
@@ -4282,7 +4282,7 @@ pub fn run() {
             st
         }
         Err(err) => {
-            eprintln!("[Claude Proxy Hub] 读取 state.json 失败，已保留现有 runtime 配置: {err}");
+            eprintln!("[Isola] 读取 state.json 失败，已保留现有 runtime 配置: {err}");
             crate::storage::default_state()
         }
     };
@@ -4338,7 +4338,7 @@ pub fn run() {
             let show_item = MenuItem::with_id(app, "show", "打开主界面", true, None::<&str>)?;
             let reload_item = MenuItem::with_id(app, "reload", "重载代理引擎", true, None::<&str>)?;
             let restart_item =
-                MenuItem::with_id(app, "restart", "重启 Claude Proxy Hub", true, None::<&str>)?;
+                MenuItem::with_id(app, "restart", "重启 Isola", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(
                 app,
@@ -4354,7 +4354,7 @@ pub fn run() {
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("Claude Proxy Hub")
+                .tooltip("Isola")
                 .on_menu_event(|app_handle, event| match event.id.as_ref() {
                     "show" => {
                         show_and_focus_main_window(app_handle);
@@ -4387,7 +4387,11 @@ pub fn run() {
                     }
                 });
 
-            if let Some(icon) = app.default_window_icon() {
+            if let Ok(tray_icon) =
+                tauri::image::Image::from_bytes(include_bytes!("../icons/tray-template.png"))
+            {
+                tray_builder = tray_builder.icon_templated(tray_icon);
+            } else if let Some(icon) = app.default_window_icon() {
                 tray_builder = tray_builder.icon(icon.clone());
             }
             let _ = tray_builder.build(app)?;
@@ -4486,7 +4490,7 @@ pub fn run() {
             sync_hardware_slot_magpie,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building Claude Proxy Hub")
+        .expect("error while building Isola")
         .run(|app_handle, event| match event {
             tauri::RunEvent::ExitRequested { code: None, api, .. } => {
                 // Cmd+Q / Dock "Quit": keep running hidden (watchdog stays alive). Programmatic

@@ -1199,7 +1199,7 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
             id: "autostart".into(),
             title: "11. 开机后台自启 sing-box (LaunchAgent)".into(),
             status: CheckStatus::Missing,
-            detail: "macOS 系统设置中禁用了后台自启权限：请在「通用 → 登录项与扩展 → 允许在后台」开启 Claude Proxy Hub。".into(),
+            detail: "macOS 系统设置中禁用了后台自启权限：请在「通用 → 登录项与扩展 → 允许在后台」开启 Isola。".into(),
             action_id: Some("open_login_items_settings".into()),
             action_label: Some("打开系统自启权限".into()),
             secondary_action_id: Some("enable_autostart".into()),
@@ -1213,7 +1213,7 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
             detail: if plist_exists {
                 "检测到自启配置文件但尚未向系统注册加载，点击一键注册使其开机自启且关闭软件不断网。".into()
             } else {
-                "尚未开启开机自启。开启后重启 Mac 登录即自动拉起 sing-box，关掉本软件也不会中断 Claude。".into()
+                "尚未开启开机自启。开启后重启 Mac 登录即自动拉起 sing-box，关掉本软件也不会中断代理连接。".into()
             },
             action_id: Some("enable_autostart".into()),
             action_label: Some("一键开启开机自启".into()),
@@ -2531,7 +2531,7 @@ pub fn open_login_items_settings() -> Result<ActionFeedback, String> {
         ok: true,
         message: "已打开 macOS「登录项与扩展」权限页".into(),
         detail: Some(
-            "请在「允许在后台」列表中确认 Claude Proxy Hub（sing-box）开关已打开，开好后返回本软件会自动识别。".into(),
+            "请在「允许在后台」列表中确认 Isola（sing-box）开关已打开，开好后返回本软件会自动识别。".into(),
         ),
     })
 }
@@ -2564,7 +2564,7 @@ pub fn set_autostart_launch_agent(
         }
         return Ok(ActionFeedback {
             ok: true,
-            message: "已关闭开机自启（当前 sing-box 仍在后台继续运行，未中断 Claude）".into(),
+            message: "已关闭开机自启（当前 sing-box 仍在后台继续运行，未中断代理连接）".into(),
             detail: None,
         });
     }
@@ -2642,7 +2642,7 @@ pub fn set_autostart_launch_agent(
                 ok: false,
                 message: "需要你在 macOS 系统设置中允许后台自启权限".into(),
                 detail: Some(
-                    "已为你打开「系统设置 → 通用 → 登录项与扩展」：请在「允许在后台」中开启 Claude Proxy Hub（当前 sing-box 仍保持运行，开启后返回点「开启开机自启」即可完成托管）。".into(),
+                    "已为你打开「系统设置 → 通用 → 登录项与扩展」：请在「允许在后台」中开启 Isola（当前 sing-box 仍保持运行，开启后返回点「开启开机自启」即可完成托管）。".into(),
                 ),
             });
         }
@@ -2668,7 +2668,7 @@ pub fn set_autostart_launch_agent(
             ok: false,
             message: "尚未获取到系统后台自启权限，请在刚打开的系统设置中开启".into(),
             detail: Some(
-                "请在「通用 → 登录项与扩展 → 允许在后台」中开启 Claude Proxy Hub，开启后界面会自动检测并解锁。".into(),
+                "请在「通用 → 登录项与扩展 → 允许在后台」中开启 Isola，开启后界面会自动检测并解锁。".into(),
             ),
         });
     }
@@ -2681,7 +2681,7 @@ pub fn set_autostart_launch_agent(
             "已开启 macOS 开机自启并交由系统后台常驻（LaunchAgent）".into()
         },
         detail: Some(
-            "重启 Mac 登录会自动启动 sing-box；现在你可以随时关闭或退出本软件，sing-box 会继续后台运行不中断 Claude。".into(),
+            "重启 Mac 登录会自动启动 sing-box；现在你可以随时关闭或退出本软件，sing-box 会继续后台运行不中断代理连接。".into(),
         ),
     })
 }
@@ -3137,7 +3137,7 @@ pub fn install_pf_guard() -> Result<ActionFeedback, String> {
     let stage = write_pf_guard_staging()?;
     run_admin_shell_script(
         &pf_guard_install_script(&stage),
-        "Claude Proxy Hub 需要管理员权限安装「系统级断网护栏」（pf 锚点 + 守护进程），用于阻断本机任何进程直连 Anthropic 官方 IP 段。",
+        "Isola 需要管理员权限安装「系统级断网护栏」（pf 锚点 + 守护进程），用于阻断本机任何进程直连 Anthropic 官方 IP 段。",
     )?;
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut st = pf_guard_status();
@@ -3168,7 +3168,7 @@ pub fn install_pf_guard() -> Result<ActionFeedback, String> {
 pub fn uninstall_pf_guard() -> Result<ActionFeedback, String> {
     run_admin_shell_script(
         &pf_guard_uninstall_script(),
-        "Claude Proxy Hub 需要管理员权限卸载「系统级断网护栏」（仅清空本软件自己的 pf 锚点）。",
+        "Isola 需要管理员权限卸载「系统级断网护栏」（仅清空本软件自己的 pf 锚点）。",
     )?;
     Ok(ActionFeedback {
         ok: true,
@@ -4678,7 +4678,7 @@ pub fn run_automatic_maintenance(state: &AppState, startup: bool) -> Vec<String>
     let killed = cleanup_orphan_probe_processes(startup);
     if purged > 0 || killed > 0 {
         eprintln!(
-            "[Claude Proxy Hub] 自动维护：清理遥测队列 {purged} 项，结束孤儿探测进程 {killed} 个"
+            "[Isola] 自动维护：清理遥测队列 {purged} 项，结束孤儿探测进程 {killed} 个"
         );
     }
     if let Err(e) = crate::accounts::ensure_browser_broker_agent() {
@@ -4689,7 +4689,7 @@ pub fn run_automatic_maintenance(state: &AppState, startup: bool) -> Vec<String>
     }
     // pf / Clash health is shown live via get_guard_health; only log it here (no stale banner lines).
     if let Some(w) = pf_guard_installed_but_stale() {
-        eprintln!("[Claude Proxy Hub] 护栏警告：{w}");
+        eprintln!("[Isola] 护栏警告：{w}");
     }
     // Antigravity Clash Verge routing sync (if user enabled it): runs BEFORE L3 Claude guard so
     // Claude/Anthropic REJECT rules always stay at the very top of c.rules.
@@ -4704,13 +4704,13 @@ pub fn run_automatic_maintenance(state: &AppState, startup: bool) -> Vec<String>
             warnings.push(format!("自动写入 Clash 拦截规则失败：{e}"));
         }
         if let Some((false, reason)) = clash_guard_quick_status() {
-            eprintln!("[Claude Proxy Hub] 护栏警告：Clash 拦截规则 (L3) 未生效：{reason}");
+            eprintln!("[Isola] 护栏警告：Clash 拦截规则 (L3) 未生效：{reason}");
         }
     }
     warnings.extend(crate::magpie_bridge::enforce_magpie_safe_settings());
     warnings.extend(redirect_ide_bundled_claude());
     for w in &warnings {
-        eprintln!("[Claude Proxy Hub] 护栏警告：{w}");
+        eprintln!("[Isola] 护栏警告：{w}");
     }
     warnings
 }
@@ -4837,7 +4837,7 @@ pub async fn run_full_diagnostics(
         checks.push(DiagnosticCheck {
             name: "全局透明垫片 (~/.local/bin/claude)".into(),
             status: CheckStatus::Ok,
-            detail: "已正确指向 Claude Proxy Hub 统一垫片。".into(),
+            detail: "已正确指向 Isola 统一垫片。".into(),
         });
     } else {
         checks.push(DiagnosticCheck {

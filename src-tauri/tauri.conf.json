@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Claude Proxy Hub",
+  "productName": "Isola",
   "version": "0.1.0",
   "identifier": "local.claude-proxy-hub.manager",
   "build": {
@@ -13,7 +13,7 @@
     "macOSPrivateApi": false,
     "windows": [
       {
-        "title": "Claude Proxy Hub",
+        "title": "Isola",
         "width": 1140,
         "height": 760,
         "minWidth": 960,

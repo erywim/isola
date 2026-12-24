@@ -14,6 +14,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import isolaIcon from "./assets/isola-icon.png";
 import { api } from "./api";
 import { AccountsView } from "./components/AccountsView";
 import { AntigravityView } from "./components/AntigravityView";
@@ -534,11 +535,14 @@ export function App() {
           {/* Traffic lights safe spacing + Minimal Brand (draggable titlebar area) */}
           <div data-tauri-drag-region="deep" className="drag-region pt-10 px-4 pb-5">
             <div className="flex items-center gap-2.5">
-              <div className="w-7 h-7 rounded-lg bg-[#1d1d1f] flex items-center justify-center text-white font-semibold text-[11.5px] tracking-tight">
-                CH
-              </div>
-              <div className="text-[13.5px] font-semibold tracking-[-0.015em] text-[#1d1d1f]">
-                Claude Proxy Hub
+              <img
+                src={isolaIcon}
+                alt="Isola"
+                draggable={false}
+                className="w-7 h-7 rounded-[7px] shadow-[0_1px_3px_rgba(0,0,0,0.22)] shrink-0 select-none pointer-events-none"
+              />
+              <div className="text-[14.5px] font-semibold tracking-[-0.02em] text-[#1d1d1f]">
+                Isola
               </div>
             </div>
           </div>
@@ -1450,7 +1454,7 @@ export function App() {
                       : "开启开机自启权限以继续"}
                   </h2>
                   <p className="text-[12.5px] leading-relaxed text-[#6e6e73]">
-                    本软件的 <code className="font-mono text-[#1d1d1f]">sing-box</code> 承载所有 Claude 代理流量。必须先开启开机自启权限，确保重启电脑自动拉起、随时关闭界面也不会中断 Claude。
+                    本软件的 <code className="font-mono text-[#1d1d1f]">sing-box</code> 承载所有 AI 代理流量。必须先开启开机自启权限，确保重启电脑自动拉起、随时关闭界面也不会中断代理连接。
                   </p>
                 </div>
               </div>
@@ -1494,7 +1498,7 @@ export function App() {
                   <div className="font-medium">开启方法（设置好后本窗口会自动解锁）：</div>
                   <div>
                     点击下方按钮进入 <strong>系统设置 → 通用 → 登录项与扩展</strong>，在{" "}
-                    <strong>允许在后台</strong> 中打开 <strong>Claude Proxy Hub</strong>。
+                    <strong>允许在后台</strong> 中打开 <strong>Isola</strong>。
                   </div>
                 </div>
               )}

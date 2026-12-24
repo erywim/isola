@@ -1,8 +1,8 @@
 [package]
 name = "claude-proxy-hub"
 version = "0.1.0"
-description = "macOS Multi-Account Claude Code Proxy & Isolation Manager"
-authors = ["Claude Proxy Hub"]
+description = "Isola — macOS Multi-Platform AI Proxy & Account Isolation Manager"
+authors = ["Isola"]
 edition = "2021"
 
 [lib]
