@@ -22,7 +22,7 @@ use crate::storage::{
 };
 use crate::sys_fast::{self, file_stamp, FileStamp};
 
-const WRAPPER_MARKER: &str = "# managed-by: claude-proxy-hub";
+pub(crate) const WRAPPER_MARKER: &str = "# managed-by: claude-proxy-hub";
 
 pub fn sanitize_alias(raw: &str) -> Result<String, String> {
     let cleaned: String = raw
@@ -364,7 +364,7 @@ pub fn cleanup_deleted_account(acc: &AccountProfile) {
     }
 }
 
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
@@ -424,14 +424,21 @@ pub fn sync_runtime_scripts(state: &AppState) -> Result<(), String> {
             })
             .unwrap_or_else(|| "America/Los_Angeles".to_string());
 
+        let split_str = port_str
+            .parse::<u16>()
+            .ok()
+            .and_then(crate::guard_spec::split_port)
+            .map(|p| p.to_string())
+            .unwrap_or_default();
         let env_content = format!(
-            "PROFILE_ID={}\nPROFILE_NAME={}\nPROFILE_ALIAS={}\nPROFILE_KIND={}\nPROFILE_NODE_BOUND={}\nPROFILE_PORT={}\nPROFILE_CONFIG_DIR={}\nPROFILE_CHROME_DIR={}\nPROFILE_BROWSER_MODE={}\nPROFILE_TZ={}\n",
+            "PROFILE_ID={}\nPROFILE_NAME={}\nPROFILE_ALIAS={}\nPROFILE_KIND={}\nPROFILE_NODE_BOUND={}\nPROFILE_PORT={}\nPROFILE_SPLIT_PORT={}\nPROFILE_CONFIG_DIR={}\nPROFILE_CHROME_DIR={}\nPROFILE_BROWSER_MODE={}\nPROFILE_TZ={}\n",
             shell_quote(&acc.id),
             shell_quote(&acc.name),
             shell_quote(&acc.alias),
             shell_quote(kind_str),
             shell_quote(if node_bound { "1" } else { "0" }),
             shell_quote(&port_str),
+            shell_quote(&split_str),
             shell_quote(&cfg_dir),
             shell_quote(&chrome_dir),
             shell_quote(browser_mode_str),
@@ -656,6 +663,19 @@ exit 1
         false,
     )?;
 
+    atomic_write_if_changed(
+        &root.join("runtime").join("split.env"),
+        split_env_content(state).as_bytes(),
+        0o600,
+        false,
+    )?;
+    atomic_write_if_changed(
+        &root.join("bin").join("isola-ag-launch"),
+        render_antigravity_launch_script(&hub_root_q).as_bytes(),
+        0o700,
+        false,
+    )?;
+
     // 5. Per-port pinned settings consumed by the shim via `--settings` (flag settings outrank
     //    user/project/local settings `env`, so no repo or ~/.claude/settings.json can re-point proxies).
     sync_enforced_settings(state)?;
@@ -739,9 +759,13 @@ fn sync_enforced_settings(state: &AppState) -> Result<(), String> {
         if let (Some(nid), Some(port)) = (acc.node_id.as_deref(), acc.local_port) {
             if node_ids.contains(nid) {
                 wanted.insert(port, true);
+                if let Some(split) = crate::guard_spec::split_port(port) {
+                    wanted.insert(split, true);
+                }
             }
         }
     }
+    wanted.insert(crate::guard_spec::SHELL_SPLIT_PORT, true);
     for b in &state.magpie_bindings {
         if let (Some(nid), Some(port)) = (b.node_id.as_deref(), b.local_port) {
             if node_ids.contains(nid) {
@@ -1293,8 +1317,17 @@ pub fn scan_shell_proxy_pollution() -> Vec<ShellProxyFinding> {
             continue;
         };
         let mut inside_guard = false;
+        let mut managed = false;
         for (idx, line) in content.lines().enumerate() {
             let t = line.trim();
+            if t == crate::ag_guard::ZSHRC_BEGIN {
+                managed = true;
+            } else if t == crate::ag_guard::ZSHRC_END {
+                managed = false;
+            }
+            if managed {
+                continue;
+            }
             if t.contains("claude-proxy-hub-guard: start") || t.contains("CLAUDE_HUB_ACTIVE_ALIAS") {
                 inside_guard = true;
                 continue;
@@ -1339,11 +1372,20 @@ pub fn isolate_shell_proxy_lines() -> Result<ActionFeedback, String> {
         };
 
         let mut inside_guard = false;
+        let mut managed = false;
         let mut changed = false;
         let mut out_lines: Vec<String> = Vec::new();
 
         for line in content.lines() {
             let t = line.trim();
+            if t == crate::ag_guard::ZSHRC_BEGIN {
+                managed = true;
+            }
+            if managed {
+                managed = t != crate::ag_guard::ZSHRC_END;
+                out_lines.push(line.to_string());
+                continue;
+            }
             if t.contains("claude-proxy-hub-guard: start") || t.contains("CLAUDE_HUB_ACTIVE_ALIAS") {
                 inside_guard = true;
                 out_lines.push(line.to_string());
@@ -2110,7 +2152,8 @@ require_hub_listener() {{
   pids="$(/usr/sbin/lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null || true)"
   [[ -n "$pids" ]] || return 1
   for pid in $pids; do
-    exe="$(/bin/ps -o comm= -p "$pid" 2>/dev/null || true)"
+    # lsof, not ps: ps is setuid and cannot run inside a sandbox (nested launches).
+    exe="$(/usr/sbin/lsof -a -p "$pid" -d txt -Fn 2>/dev/null | /usr/bin/awk '/^n/ && !seen {{print substr($0,2); seen=1}}' || true)"
     [[ "$exe" == "$HUB_ROOT/bin/sing-box" ]] || return 1
   done
   return 0
@@ -2119,13 +2162,59 @@ require_hub_listener() {{
     )
 }
 
+fn port_list(ports: &[u16]) -> String {
+    ports.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" ")
+}
+
+/// Sandbox profile builders shared by the claude shim and the Antigravity launcher.
+fn sandbox_bash_functions() -> String {
+    include_str!("templates/isola-sandbox.sh").replace(
+        "@@KNOWN_PROXY_PORTS@@",
+        &port_list(crate::guard_spec::KNOWN_LOCAL_PROXY_PORTS),
+    )
+}
+
+/// Ports and Clash settings the split profiles are built from (`runtime/split.env`).
+fn split_env_content(state: &AppState) -> String {
+    let splits = crate::singbox::split_ports(state);
+    let clash = crate::singbox::normal_clash_port(state);
+    let ag = crate::singbox::antigravity_split_port(state);
+    let account_splits: Vec<u16> = splits
+        .iter()
+        .copied()
+        .filter(|p| *p != crate::guard_spec::SHELL_SPLIT_PORT && Some(*p) != ag)
+        .collect();
+    // Residential / other-account inbounds, known proxies, browser control ports and Clash itself
+    // (the launcher re-allows Clash only while its guard rules are live).
+    let mut blocked: Vec<u16> = crate::storage::hub_used_ports(state)
+        .into_iter()
+        .filter(|p| !splits.contains(p))
+        .chain(crate::guard_spec::KNOWN_LOCAL_PROXY_PORTS.iter().copied())
+        .chain(crate::guard_spec::BLOCKED_LOCAL_CONTROL_PORTS.iter().copied())
+        .chain(std::iter::once(clash))
+        .filter(|p| *p != 0)
+        .collect();
+    blocked.sort_unstable();
+    blocked.dedup();
+    format!(
+        "SPLIT_SHELL_PORT={}\nSPLIT_AG_PORT={}\nSPLIT_ACCOUNT_PORTS={}\nCLASH_PORT={}\nBLOCKED_PORTS={}\n",
+        crate::guard_spec::SHELL_SPLIT_PORT,
+        shell_quote(&ag.map(|p| p.to_string()).unwrap_or_default()),
+        shell_quote(&port_list(&account_splits)),
+        clash,
+        shell_quote(&port_list(&blocked)),
+    )
+}
+
+/// The Antigravity launcher (`bin/isola-ag-launch <real-binary> args...`).
+fn render_antigravity_launch_script(hub_root_q: &str) -> String {
+    render_template(include_str!("templates/isola-ag-launch.sh"), hub_root_q)
+        .replace("@@SANDBOX_FNS@@", &sandbox_bash_functions())
+}
+
 fn render_claude_hub_shim_script(hub_root_q: &str) -> String {
     let guard_fns = guard_bash_functions();
-    let known_proxy_ports = crate::guard_spec::KNOWN_LOCAL_PROXY_PORTS
-        .iter()
-        .map(|p| p.to_string())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let sandbox_fns = sandbox_bash_functions();
     let canary_ip = crate::guard_spec::PF_CANARY_IP;
     let canary_port = crate::guard_spec::PF_CANARY_PORT;
     format!(
@@ -2171,62 +2260,7 @@ if [[ -z "$real_claude" ]]; then
   exit 1
 fi
 
-# ==============================================================================
-# L1 per-process-tree kernel sandbox (sandbox-exec). Claude AND every child process
-# (Bash tool, MCP servers, hooks, git, curl, node, python, ...) may ONLY open outbound
-# sockets to localhost:<allowed ports> (+ unix sockets). Direct internet, Clash/Docker/
-# other-account ports, DNS (mDNSResponder) and osascript/open/launchctl browser escapes
-# are denied by the kernel: any misconfiguration = no network, never a leak.
-# ==============================================================================
-build_sandbox_profile() {{
-  local allow_dns="$1"
-  shift
-  local prof p hub home known=" {known_proxy_ports} "
-  prof='(version 1)(allow default)'
-  prof+='(deny process-exec (literal "/usr/bin/open") (literal "/usr/bin/osascript") (literal "/bin/launchctl") (literal "/usr/bin/automator") (literal "/usr/bin/shortcuts"))'
-  prof+='(deny appleevent-send)'
-  prof+='(deny network-outbound)'
-  prof+='(allow network-outbound (remote unix-socket))'
-  if [[ "$allow_dns" != "1" ]]; then
-    prof+='(deny network-outbound (literal "/private/var/run/mDNSResponder"))'
-  fi
-  for p in "$@"; do
-    [[ -z "$p" ]] && continue
-    if [[ ! "$p" =~ ^[1-9][0-9]{{0,4}}$ ]] || (( p > 65535 )); then
-      printf '已阻止启动：沙箱放行端口非法 (%s)。\n' "$p" >&2
-      exit 1
-    fi
-    # Clash / Surge / v2rayN / legacy docker ports are never reachable from inside the sandbox.
-    if [[ "$known" == *" $p "* ]]; then
-      printf '已阻止启动：端口 %s 属于常见本地代理端口（Clash / Surge / v2rayN 等），沙箱禁止放行。\n' "$p" >&2
-      exit 1
-    fi
-    prof+="(allow network-outbound (remote ip \"localhost:$p\"))"
-  done
-  # Narrowing rules (last match wins, so they come after the allows above): no rewriting the
-  # scripts/config that unsandboxed launchd jobs and later launches run, no LaunchServices open,
-  # no talking to another isolated Chrome through its SingletonSocket.
-  # Trim trailing slashes: subpath/literal compare exact paths, "/x/" would silently match nothing.
-  hub="$(printf '%s' "${{HUB_ROOT%/}}" | /usr/bin/sed 's/[\\"]/\\&/g')"
-  home="$(printf '%s' "${{HOME%/}}" | /usr/bin/sed 's/[\\"]/\\&/g')"
-  if [[ "$HOME" == *'"'* ]]; then
-    printf '已阻止启动：HOME 路径含双引号，无法生成沙箱规则。\n' >&2
-    exit 1
-  fi
-  home_re="$(printf '%s' "${{HOME%/}}" | /usr/bin/sed 's#[][\.*^$+?(){{}}|]#\\&#g')"
-  prof+="(deny file-write* (subpath \"$hub/bin\") (subpath \"$hub/runtime/profiles\") (subpath \"$hub/runtime/enforced\") (subpath \"$hub/runtime/magpie-bindings\") (literal \"$hub/runtime/magpie-signin.env\") (subpath \"$hub/sing-box\") (literal \"$hub/state.json\") (subpath \"$hub/guard-staging\") (subpath \"$home/Library/LaunchAgents\") (literal \"$home/.local/bin/claude\") (subpath \"$hub/backups\") (literal \"$hub/runtime/default-account\") (subpath \"$hub/runtime/open-shim\") (subpath \"$hub/runtime/magpie-open-shim\") (subpath \"$hub/runtime/magpie-signin-open-shim\"))"
-  # IDE-bundled claude redirects (any ~/.<ide>/extensions/anthropic.claude-code-*): no undoing them.
-  prof+="(deny file-write* (regex #\"^$home_re/\\.[^/]+/extensions(/anthropic\\.claude-code[^/]*(/.*)?)?\$\"))"
-  # Parents too: renaming a parent dir would otherwise let a child swap in its own bin/ or runtime/.
-  prof+="(deny file-write* (literal \"$hub\") (literal \"$hub/runtime\") (literal \"$home\") (literal \"$home/Library\") (literal \"$home/Library/Application Support\") (literal \"$home/.local\") (literal \"$home/.local/bin\"))"
-  prof+='(deny lsopen)'
-  prof+='(deny network-outbound (remote unix-socket (path-regex #"/SingletonSocket$")))'
-  # Docker / Podman sockets (user-approved): container traffic would bypass the account port.
-  prof+='(deny network-outbound (remote unix-socket (path-regex #"/[^/]*(docker|podman)[^/]*\.sock$")))'
-  prof+='(deny network-outbound (remote unix-socket (path-regex #"/\.(lima|colima|orbstack)/")))'
-  printf '%s' "$prof"
-}}
-
+{sandbox_fns}
 {guard_fns}
 
 # Per-port pinned settings (flag settings outrank user/project/local settings `env`).
@@ -2240,20 +2274,8 @@ enforced_settings_file() {{
 }}
 
 read_magpie_url() {{
-  /usr/bin/osascript -l JavaScript - "$HOME/.claude/settings.json" <<'JXA' 2>/dev/null || true
-function run(argv) {{
-  ObjC.import("Foundation");
-  var p = String(argv[0] || "");
-  var raw = $.NSString.stringWithContentsOfFileEncodingError(p, $.NSUTF8StringEncoding, null);
-  if (!raw || raw.isNil()) return "";
-  try {{
-    var obj = JSON.parse(raw.js);
-    return (obj && obj.env && obj.env.ANTHROPIC_BASE_URL) ? String(obj.env.ANTHROPIC_BASE_URL).trim() : "";
-  }} catch (e) {{
-    return "";
-  }}
-}}
-JXA
+  # plutil, not osascript: osascript is denied inside a sandbox (nested launches).
+  /usr/bin/plutil -extract env.ANTHROPIC_BASE_URL raw -o - "$HOME/.claude/settings.json" 2>/dev/null || true
 }}
 
 # Prints the loopback port of a loopback Magpie base URL (empty otherwise).
@@ -2298,6 +2320,7 @@ apply_common_antitelemetry() {{
   export CLAUDE_CODE_DISABLE_FEATURE_FLAGS=1
   export CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1
   export CLAUDE_CODE_DISABLE_HOME_SETTINGS_SEED=1
+  export CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL=1
 }}
 
 exec_magpie_bound_backend() {{
@@ -2558,26 +2581,43 @@ if [[ "$PROFILE_KIND" == "magpie" ]]; then
     exit 1
   fi
 
-  # Pin Magpie base URL, clear official OAuth/API overrides, and route any stray external call
-  # into a closed local sinkhole (127.0.0.1:9) while localhost/127.0.0.1 hits NO_PROXY -> Magpie!
+  # Pin the Magpie base URL (model traffic) and clear official OAuth/API overrides.
   unset CLAUDE_CONFIG_DIR ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_REFRESH_TOKEN
   unset CLAUDE_CODE_API_BASE_URL CLAUDE_CODE_CUSTOM_OAUTH_URL
   export ANTHROPIC_BASE_URL="$magpie_url"
   export TZ="${{PROFILE_TZ:-America/Los_Angeles}}"
   export LANG="en_US.UTF-8"
   export LC_ALL="en_US.UTF-8"
+  export BROWSER="$HUB_ROOT/bin/claude-hub-deny-browser"
+  export PATH="$HUB_ROOT/runtime/magpie-open-shim:$PATH"
+  export CC_SANDBOX_PORT="$magpie_port"
+  unset CLAUDE_HUB_ACCOUNT CLAUDE_HUB_ACTIVE_ALIAS CC_PROFILE_ALIAS
+  require_network_guard
+
+  # Tools use the split port: Claude is refused there, everything else goes through Clash.
+  if load_split_env && {{ already_confined || require_hub_listener "$SPLIT_SHELL_PORT"; }}; then
+    proxy="http://127.0.0.1:$SPLIT_SHELL_PORT"
+    export HTTP_PROXY="$proxy" HTTPS_PROXY="$proxy" ALL_PROXY="$proxy"
+    export http_proxy="$proxy" https_proxy="$proxy" all_proxy="$proxy"
+    export NODE_USE_ENV_PROXY=1
+    # ~/.claude/settings.json may name another proxy; flag settings outrank it.
+    enf="$(enforced_settings_file "$SPLIT_SHELL_PORT")" || exit 1
+    if already_confined; then
+      exec "$real_claude" --settings "$enf" "$@"
+    fi
+    deny="$(session_deny_ports "$magpie_port $SPLIT_SHELL_PORT ${{SPLIT_AG_PORT:-}}")"
+    sb="$(build_session_profile "$deny")" || exit 1
+    run_confined "$sb" "$deny" "$real_claude" --settings "$enf" "$@"
+  fi
+
+  # Engine not running: the Magpie gateway is the only reachable socket (tools are offline).
+  printf '[Isola] 代理引擎未运行：本次会话里的命令行暂时无法联网。\n' >&2
   sinkhole="http://127.0.0.1:9"
   export HTTP_PROXY="$sinkhole" HTTPS_PROXY="$sinkhole" ALL_PROXY="$sinkhole"
   export http_proxy="$sinkhole" https_proxy="$sinkhole" all_proxy="$sinkhole"
-  export BROWSER="$HUB_ROOT/bin/claude-hub-deny-browser"
-  export PATH="$HUB_ROOT/runtime/magpie-open-shim:$PATH"
-
-  # L1: the ONLY reachable socket is Magpie's loopback gateway; the sinkhole and everything else is kernel-denied.
   magpie_dns=0
   [[ "$magpie_url" == *"://localhost"* ]] && magpie_dns=1
   sb="$(build_sandbox_profile "$magpie_dns" "$magpie_port")" || exit 1
-  export CC_SANDBOX_PORT="$magpie_port"
-  unset CLAUDE_HUB_ACCOUNT CLAUDE_HUB_ACTIVE_ALIAS CC_PROFILE_ALIAS
   exec /usr/bin/sandbox-exec -p "$sb" "$real_claude" "$@"
 fi
 
@@ -2590,8 +2630,14 @@ fi
 # L2: refuse unless the system-wide pf guard is live; port must be held by OUR sing-box.
 require_network_guard
 
-if ! require_hub_listener "$PROFILE_PORT"; then
-  printf '已阻止启动：账号 "%s" 对应的本地代理 (127.0.0.1:%s) 未由 Isola 内置代理引擎监听。\n请打开 Isola 启动代理引擎后再试。\n' "$PROFILE_NAME" "$PROFILE_PORT" >&2
+# Claude takes this account's node; everything else the session does goes through Clash.
+split="${{PROFILE_SPLIT_PORT:-}}"
+if [[ -z "$split" ]] || ! load_split_env; then
+  printf '已阻止启动：账号 "%s" 缺少分流配置，请打开 Isola 同步一次。\n' "$PROFILE_NAME" >&2
+  exit 1
+fi
+if ! already_confined && ! require_hub_listener "$split"; then
+  printf '已阻止启动：账号 "%s" 对应的本地代理 (127.0.0.1:%s) 未由 Isola 内置代理引擎监听。\n请打开 Isola 启动代理引擎后再试。\n' "$PROFILE_NAME" "$split" >&2
   exit 1
 fi
 
@@ -2617,7 +2663,7 @@ unset CLAUDE_CODE_USE_ANTHROPIC_AWS CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD
 unset CLAUDE_CODE_USE_MANTLE CLAUDE_CODE_USE_GATEWAY_AUTH
 unset USE_LOCAL_OAUTH USE_STAGING_OAUTH
 
-proxy="http://127.0.0.1:$PROFILE_PORT"
+proxy="http://127.0.0.1:$split"
 export CLAUDE_CONFIG_DIR="$PROFILE_CONFIG_DIR"
 export CLAUDE_CODE_TMPDIR="$PROFILE_CONFIG_DIR/tmp"
 export XDG_CACHE_HOME="$PROFILE_CONFIG_DIR/cache"
@@ -2633,8 +2679,7 @@ export BROWSER="$HUB_ROOT/bin/claude-hub-browser"
 export CC_PROFILE_ALIAS="$PROFILE_ALIAS"
 export PATH="$HUB_ROOT/runtime/open-shim:$PATH"
 
-enf="$(enforced_settings_file "$PROFILE_PORT")" || exit 1
-sb="$(build_sandbox_profile 0 "$PROFILE_PORT")" || exit 1
+enf="$(enforced_settings_file "$split")" || exit 1
 extra_args=(--settings "$enf")
 # In $HOME, Claude Code would load ~/.claude/settings.json (Magpie's env: other port / gateway token)
 # as PROJECT settings. Restrict to this account's own user settings unless the caller chose sources.
@@ -2662,12 +2707,18 @@ if [[ "$PWD" == "$HOME" ]]; then
     extra_args+=(--setting-sources user)
   fi
 fi
-export CC_SANDBOX_PORT="$PROFILE_PORT"
+export CC_SANDBOX_PORT="$split"
 # Keep CLAUDE_HUB_ACTIVE_ALIAS: the isolated shell-rc guard skips user proxy exports when it is set.
 export CLAUDE_HUB_ACTIVE_ALIAS="$PROFILE_ALIAS"
 unset CLAUDE_HUB_ACCOUNT
 
-exec /usr/bin/sandbox-exec -p "$sb" "$real_claude" "${{extra_args[@]}}" "$@"
+if already_confined; then
+  exec "$real_claude" "${{extra_args[@]}}" "$@"
+fi
+mg_port="$(loopback_url_port "$(read_magpie_url)")"
+deny="$(session_deny_ports "$split ${{SPLIT_AG_PORT:-}}" "$mg_port")"
+sb="$(build_session_profile "$deny")" || exit 1
+run_confined "$sb" "$deny" "$real_claude" "${{extra_args[@]}}" "$@"
 "#
     )
 }
@@ -2829,8 +2880,9 @@ mod tests {
     /// Extract a bash function from the generated shim and run it standalone.
     fn run_shim_function(call: &str) -> std::process::Output {
         let shim = render_claude_hub_shim_script(&shell_quote("/tmp/cph-nonexistent-hub"));
-        let start = shim.find("build_sandbox_profile() {").expect("fn present");
-        let end = start + shim[start..].find("\n}\n").expect("fn end") + 3;
+        let start = shim.find("sandbox_file_rules() {").expect("fn present");
+        let builder = shim.find("build_sandbox_profile() {").expect("fn present");
+        let end = builder + shim[builder..].find("\n}\n").expect("fn end") + 3;
         // Hub path with a space and a double quote exercises the SBPL string escaping.
         let script = format!(
             "set -Eeuo pipefail\nHUB_ROOT={}\nHOME=/Users/demo\n{}\n{}\n",
@@ -2839,6 +2891,105 @@ mod tests {
             call
         );
         Command::new("/bin/bash").arg("-c").arg(script).output().unwrap()
+    }
+
+    #[test]
+    fn test_l1_sandbox_profile_protects_ide_dirs_from_rename() {
+        let home = std::env::temp_dir().join(format!("cph-ide-home-{}", Uuid::new_v4()));
+        fs::create_dir_all(home.join(".vscode/extensions/anthropic.claude-code-1.0.0")).unwrap();
+        fs::create_dir_all(home.join(".other/extensions/some.other-ext")).unwrap();
+        let h = home.to_string_lossy().trim_end_matches('/').to_string();
+
+        let out = run_shim_function(&format!(
+            "HOME={}; build_sandbox_profile 0 2081",
+            shell_quote(&h)
+        ));
+        let prof = String::from_utf8_lossy(&out.stdout).to_string();
+        let _ = fs::remove_dir_all(&home);
+
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let want = format!("(literal \"{h}/.vscode\") (literal \"{h}/.vscode/extensions\")");
+        assert!(prof.contains(&want), "{prof}");
+        assert!(!prof.contains(&format!("{h}/.other")), "{prof}");
+    }
+
+    #[test]
+    fn test_split_profile_only_forces_web_ports_and_listed_local_ports() {
+        let tmp = std::env::temp_dir().join(format!("cph-split-{}", Uuid::new_v4()));
+        let home = tmp.join("home");
+        let hub = tmp.join("hub");
+        let clash = home.join("Library/Application Support/io.github.clash-verge-rev.clash-verge-rev");
+        fs::create_dir_all(&clash).unwrap();
+        fs::create_dir_all(hub.join("runtime")).unwrap();
+        fs::write(
+            hub.join("runtime/split.env"),
+            "SPLIT_SHELL_PORT=22080\nSPLIT_AG_PORT='22200'\nSPLIT_ACCOUNT_PORTS='22082 22083'\nCLASH_PORT=7897\nBLOCKED_PORTS='2080 2082 2083 7897 9222'\n",
+        )
+        .unwrap();
+        let run = |yaml: &str, call: &str| {
+            fs::write(clash.join("clash-verge.yaml"), yaml).unwrap();
+            let script = format!(
+                "set -Eeuo pipefail\nHOME={}\nHUB_ROOT={}\n{}\nload_split_env\n{call}\n",
+                shell_quote(&home.to_string_lossy()),
+                shell_quote(&hub.to_string_lossy()),
+                sandbox_bash_functions(),
+            );
+            let out = Command::new("/bin/bash").arg("-c").arg(script).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        let guarded = "mode: rule\nrules:\n- DOMAIN-SUFFIX,anthropic.com,REJECT\n";
+        let deny = |yaml: &str| -> Vec<String> {
+            run(yaml, "session_deny_ports '22082 22200' 3425")
+                .split_whitespace()
+                .map(str::to_string)
+                .collect()
+        };
+        // Own split + Antigravity split + Clash are reachable; other accounts and 9222 are not.
+        let d = deny(guarded);
+        for p in ["2080", "2082", "2083", "9222", "22080", "22083", "3425"] {
+            assert!(d.iter().any(|x| x == p), "{p} must be denied: {d:?}");
+        }
+        for p in ["7897", "22082", "22200"] {
+            assert!(!d.iter().any(|x| x == p), "{p} must be reachable: {d:?}");
+        }
+        // Clash loses its guard rules or goes direct: its port is denied too.
+        assert!(deny("mode: rule\nrules:\n- MATCH,DIRECT\n").iter().any(|x| x == "7897"));
+        for mode in ["direct", "global", "'Global'"] {
+            let yaml = format!("mode: {mode}\nrules:\n- DOMAIN-SUFFIX,anthropic.com,REJECT\n");
+            assert!(deny(&yaml).iter().any(|x| x == "7897"), "{mode}");
+        }
+
+        let prof = run(guarded, "build_session_profile '2082 9222'");
+        let at = |needle: &str| prof.find(needle).unwrap_or_else(|| panic!("missing {needle}: {prof}"));
+        // Later rules win: deny all, open every port, close web, open localhost, close listed ports.
+        assert!(at("(deny network-outbound)(allow network-outbound (remote unix-socket))") < at("(remote tcp \"*:*\")"));
+        assert!(at("(remote tcp \"*:*\")") < at("(remote tcp \"*:443\")"));
+        assert!(at("(remote tcp \"*:443\")") < at("(remote tcp \"localhost:*\")"));
+        assert!(at("(remote tcp \"localhost:*\")") < at("(deny network-outbound (remote tcp \"localhost:9222\")"));
+        for needle in ["runtime/split.env", ".local/bin/agy", "/usr/bin/open", "mihomo"] {
+            at(needle);
+        }
+        // Exit 65 = the profile does not compile (checked even from inside another sandbox).
+        let out = Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &prof, "/usr/bin/true"])
+            .output()
+            .unwrap();
+        assert_ne!(out.status.code(), Some(65), "{}", String::from_utf8_lossy(&out.stderr));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_generated_launchers_are_valid_bash() {
+        let q = shell_quote("/tmp/cph hub");
+        for script in [render_claude_hub_shim_script(&q), render_antigravity_launch_script(&q)] {
+            assert!(!script.contains("@@"), "unfilled template placeholder");
+            let path = std::env::temp_dir().join(format!("cph-syntax-{}.sh", Uuid::new_v4()));
+            fs::write(&path, script).unwrap();
+            let out = Command::new("/bin/bash").arg("-n").arg(&path).output().unwrap();
+            let _ = fs::remove_file(&path);
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
     }
 
     #[test]

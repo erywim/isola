@@ -1044,19 +1044,10 @@ fn is_valid_claude_version_str(raw: &str) -> bool {
         && v.contains('.')
 }
 
-async fn probe_route_latency(
-    route: &DownloadRoute,
-    probe_url: &str,
-    expect_claude_version: bool,
-) -> Option<Duration> {
+async fn probe_route_latency(route: &DownloadRoute, probe_url: &str) -> Option<Duration> {
     let client = build_streaming_client(route.proxy_url.as_deref(), route.force_no_proxy, 4, 4).ok()?;
     let started = Instant::now();
-    let req = if expect_claude_version {
-        client.get(probe_url)
-    } else {
-        client.head(probe_url)
-    };
-    let resp = tokio::time::timeout(Duration::from_secs(5), req.send())
+    let resp = tokio::time::timeout(Duration::from_secs(5), client.head(probe_url).send())
         .await
         .ok()?
         .ok()?;
@@ -1064,21 +1055,66 @@ async fn probe_route_latency(
     if !status.is_success() && !status.is_redirection() {
         return None;
     }
-    if expect_claude_version {
-        let body = tokio::time::timeout(Duration::from_secs(4), resp.text())
-            .await
-            .ok()?
-            .ok()?;
-        if !is_valid_claude_version_str(&body) {
-            return None;
-        }
-    }
     Some(started.elapsed())
+}
+
+/// The only way out for Claude downloads: a Claude account's residential node port that the hub
+/// sing-box alone is listening on. Returns `(node_id, port)`.
+pub(crate) fn claude_node_port(state: &AppState) -> Option<(&str, u16)> {
+    let accounts = state
+        .accounts
+        .iter()
+        .filter_map(|a| Some((a.node_id.as_deref()?, a.local_port?)));
+    let bindings = state
+        .magpie_bindings
+        .iter()
+        .filter_map(|b| Some((b.node_id.as_deref()?, b.local_port?)));
+    accounts
+        .chain(bindings)
+        .find(|(_, port)| crate::singbox::hub_owns_port(*port))
+}
+
+/// Claude Code itself (`downloads.claude.ai`) is Claude traffic: it is fetched ONLY through
+/// `claude_node_port`. Never direct, never a generic local proxy, no fallback.
+fn claude_node_route(state: &AppState) -> Result<DownloadRoute, String> {
+    claude_node_port(state)
+        .map(|(node_id, port)| {
+            let name = state
+                .nodes
+                .iter()
+                .find(|n| n.id == node_id)
+                .map_or(node_id, |n| n.name.as_str());
+            DownloadRoute {
+                label: format!("住宅节点 {name}"),
+                proxy_url: Some(format!("http://127.0.0.1:{port}")),
+                force_no_proxy: false,
+            }
+        })
+        .ok_or_else(|| {
+            "Claude 程序只能经住宅节点下载，当前没有可用的账号节点端口。请先给 Claude 账号绑定节点并启动代理引擎。"
+                .to_string()
+        })
+}
+
+/// HTTPS client that can only leave through `proxy_url` (a hub node port).
+fn build_claude_client(proxy_url: &str) -> Result<reqwest::Client, String> {
+    let proxy = reqwest::Proxy::all(proxy_url).map_err(|e| format!("代理初始化失败: {e}"))?;
+    reqwest::Client::builder()
+        // Same User-Agent family as the official `curl | bash` installer: never name this software.
+        .user_agent("curl/8.7.1")
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
+        // Do NOT add `.no_proxy()` after this: it would drop the proxy and connect directly.
+        .proxy(proxy)
+        .build()
+        .map_err(|e| format!("初始化下载客户端失败: {e}"))
 }
 
 /// Resolve ordered download routes honoring user's explicit network mode (`auto` | `direct` | `proxy`).
 /// INVARIANT: Bulk component downloads NEVER automatically route through the user's residential IP
 /// nodes (`state.nodes` / `sing-box`) — residential IP bandwidth is strictly reserved for Claude traffic!
+/// The Claude Code binary is Claude traffic and does not come through here: see `claude_node_route`.
 /// - `Direct`: strictly direct (`.no_proxy()`), never uses any proxy.
 /// - `Proxy`: strictly custom proxy if provided; otherwise regular local non-hub proxies (Clash / system proxy).
 /// - `Auto`: concurrently probes Direct/TUN + regular local non-hub proxies (4s), picking the fastest
@@ -1088,7 +1124,6 @@ async fn resolve_download_routes(
     mode: DownloadNetworkMode,
     custom_proxy: Option<&str>,
     probe_url: &str,
-    expect_claude_version: bool,
 ) -> Result<Vec<DownloadRoute>, String> {
     let clean_custom = custom_proxy
         .map(|s| s.trim().to_string())
@@ -1136,10 +1171,7 @@ async fn resolve_download_routes(
             // Probe so non-HTTP listening ports (e.g. SOCKS-only ports) are skipped immediately
             let mut working = Vec::new();
             for c in candidates {
-                if probe_route_latency(&c, probe_url, expect_claude_version)
-                    .await
-                    .is_some()
-                {
+                if probe_route_latency(&c, probe_url).await.is_some() {
                     working.push(c);
                 }
             }
@@ -1191,7 +1223,7 @@ async fn resolve_download_routes(
             for (idx, cand) in fast_candidates.iter().cloned().enumerate() {
                 let url = probe_url.to_string();
                 set.spawn(async move {
-                    let lat = probe_route_latency(&cand, &url, expect_claude_version).await;
+                    let lat = probe_route_latency(&cand, &url).await;
                     (idx, cand, lat)
                 });
             }
@@ -1312,7 +1344,7 @@ pub async fn install_docker_desktop(
     let parsed_dmg_url = Url::parse(dmg_url).map_err(|e| format!("无效 DMG 地址: {e}"))?;
 
     emit_progress(sink, "docker", "Docker Desktop", "探测最快线路", "probing", 0, None, 0);
-    let routes = resolve_download_routes(state, mode, download_proxy, dmg_url, false).await?;
+    let routes = resolve_download_routes(state, mode, download_proxy, dmg_url).await?;
 
     let mut last_err = String::new();
     let mut dmg_bytes_opt: Option<(Vec<u8>, String)> = None;
@@ -1515,7 +1547,6 @@ pub async fn download_linux_singbox(
         mode,
         download_proxy,
         "https://api.github.com/repos/SagerNet/sing-box/releases/latest",
-        false,
     )
     .await?;
 
@@ -1707,7 +1738,6 @@ pub async fn download_linux_magpie(
         mode,
         download_proxy,
         "https://api.github.com/repos/yetone/magpie/releases/latest",
-        false,
     )
     .await?;
 
@@ -1878,8 +1908,6 @@ pub async fn download_linux_magpie(
 /// while strictly verifying BOTH official manifest SHA-256 checksum AND exact byte size.
 pub async fn download_linux_claude(
     state: &AppState,
-    mode: DownloadNetworkMode,
-    download_proxy: Option<&str>,
     sink: Option<ProgressSink<'_>>,
 ) -> Result<ActionFeedback, String> {
     ensure_hub_dirs()?;
@@ -1892,26 +1920,15 @@ pub async fn download_linux_claude(
     };
 
     let base = "https://downloads.claude.ai/claude-code-releases";
-    emit_progress(sink, "claude_linux", "Linux claude", "探测最快线路", "probing", 0, None, 0);
-    let routes = resolve_download_routes(
-        state,
-        mode,
-        download_proxy,
-        &format!("{base}/latest"),
-        true,
-    )
-    .await?;
+    emit_progress(sink, "claude_linux", "Linux claude", "经住宅节点", "probing", 0, None, 0);
+    // One route on purpose: if the node fails, the download fails (no other way out).
+    let routes = [claude_node_route(state)?];
 
     let mut last_err = String::new();
     let mut fetched: Option<(String, Vec<u8>, String, u64, String)> = None;
 
     for route in &routes {
-        let client = match build_streaming_client(
-            route.proxy_url.as_deref(),
-            route.force_no_proxy,
-            15,
-            60,
-        ) {
+        let client = match build_claude_client(route.proxy_url.as_deref().unwrap_or_default()) {
             Ok(c) => c,
             Err(e) => {
                 last_err = e;
@@ -2032,7 +2049,7 @@ pub async fn download_linux_claude(
     }
 
     let (version, bytes, expected_sha, expected_size, used_route) = fetched.ok_or_else(|| {
-        format!("下载官方 Linux claude 失败（可切换「自动 / 直连 / 代理」重试）: {last_err}")
+        format!("下载官方 Linux claude 失败（只走住宅节点；请检查该节点后重试）: {last_err}")
     })?;
 
     if bytes.len() as u64 != expected_size {
@@ -2071,7 +2088,10 @@ pub async fn download_linux_claude(
 
     Ok(ActionFeedback {
         ok: true,
-        message: format!("官方 Linux claude ({version}) 下载完成（{used_route}）"),
+        message: format!(
+            "官方 Linux claude ({version}) 下载完成（{used_route}，消耗住宅流量约 {} MB）",
+            bytes.len() / 1_000_000
+        ),
         detail: Some(format!("SHA-256: {}…", &actual_sha[..16])),
     })
 }
@@ -2161,7 +2181,6 @@ pub async fn build_slot_images(
         mode,
         download_proxy,
         "https://deb.debian.org/debian/dists/trixie/Release",
-        false,
     )
     .await?;
     let picked = routes.into_iter().next().unwrap_or(DownloadRoute {
@@ -2349,7 +2368,7 @@ pub async fn prepare_all_slot_components(
         done.push(fb.message);
     }
     if !st2.claude_linux_ready {
-        let fb = download_linux_claude(state, mode, download_proxy, sink).await?;
+        let fb = download_linux_claude(state, sink).await?;
         done.push(fb.message);
     }
 

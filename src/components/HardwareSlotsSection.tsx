@@ -804,7 +804,7 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = React.m
                 </span>
                 <span
                   className="text-[11.5px] text-[#86868b] truncate"
-                  title="官方公开 CDN 静态二进制（不含任何账号凭证），下载后校验官方 manifest SHA-256"
+                  title="官方公开 CDN 静态二进制（不含任何账号凭证），只经住宅节点下载，下载后校验官方 manifest SHA-256"
                 >
                   {components?.claudeLinuxReady
                     ? `v${components.claudeLinuxVersion ?? "latest"}`
@@ -883,10 +883,16 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = React.m
             </div>
           </div>
 
+          {/* Claude traffic never follows the selector below: node port only (backend enforced). */}
+          <div className="rounded-lg bg-amber-50 border border-amber-200/70 px-2.5 py-1.5 text-[11.5px] text-amber-800">
+            Linux claude 只经住宅节点下载，会消耗住宅流量（约 {formatEstimatedSize(sizeEstimates.claudeMb)}
+            ）；节点不可用时直接失败，不会改走直连。
+          </div>
+
           {/* Clean 3-Mode Download Network Selector (Auto / Direct / Proxy) */}
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[#6e6e73] px-0.5">
             <div className="flex items-center gap-2">
-              <span className="shrink-0">下载网络</span>
+              <span className="shrink-0">其他组件下载网络</span>
               <div className="inline-flex rounded-lg bg-black/[0.05] p-0.5">
                 {(
                   [
@@ -926,7 +932,7 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = React.m
             ) : (
               <span className="text-[11px] text-[#86868b]">
                 {downloadMode === "auto"
-                  ? "直连/TUN 优先，不通切本机普通代理（绝不消耗住宅 IP）"
+                  ? "直连/TUN 优先，不通切本机普通代理（不消耗住宅流量）"
                   : "强制直连，不走任何代理"}
               </span>
             )}

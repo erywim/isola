@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use crate::accounts::seed_hardened_chrome_profile;
 use crate::installer::{
-    clash_verge_dir, detect_clash_local, parse_clash_mode, rewrite_const_main, verge_script_files,
-    CLASH_GUARD_BEGIN, CLASH_GUARD_END,
+    clash_verge_dir, detect_clash_local, inject_clash_guard, parse_clash_mode, rewrite_const_main,
+    verge_script_files, CLASH_GUARD_BEGIN, CLASH_GUARD_END,
 };
 use crate::magpie_bridge::{magpie_claude_dir_hash, magpie_config_dir, mask_email};
 use crate::models::{
@@ -2472,9 +2472,10 @@ pub fn detect_running_antigravity_pids() -> (Vec<u32>, Vec<u32>) {
         if cmd.contains("/Antigravity.app/Contents/") {
             desktop.push(*pid);
         }
-        let exe = cmd.split_whitespace().next().unwrap_or("");
-        let base = exe.rsplit('/').next().unwrap_or(exe);
-        if base == "agy" {
+        // The executable path, not the command line: paths with spaces would split.
+        if cmd.contains("agy")
+            && sys_fast::pid_exe_path(*pid).is_some_and(|p| p.file_name() == Some("agy".as_ref()))
+        {
             cli.push(*pid);
         }
     }
@@ -2836,7 +2837,9 @@ fn write_antigravity_to_clash_scripts(
         } else {
             String::new()
         };
+        // Guard last: its REJECT rules must end up above the Antigravity rules in every script.
         let next = inject_clash_antigravity(&original, &ag_block)
+            .and_then(|s| inject_clash_guard(&s))
             .map_err(|e| format!("{}：{e}", path.display()))?;
         if next == original {
             continue;
@@ -3733,6 +3736,7 @@ JSON.stringify(out);
         // 2. sing-box config builds cleanly: 4 unique inbounds (2081, 2200, 2201, 2202) sharing 1 deduplicated outbound!
         let cfg = build_multi_account_config(&st, None).expect("shared-node sing-box config builds");
         assert!(verify_fail_closed(&cfg));
+        let cfg = crate::singbox::without_split(cfg);
         assert_eq!(cfg["inbounds"].as_array().unwrap().len(), 4);
         assert_eq!(cfg["outbounds"].as_array().unwrap().len(), 1);
         if let Some(bin) = crate::singbox::find_singbox_binary() {

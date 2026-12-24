@@ -1135,6 +1135,11 @@ pub fn prepare_and_launch_magpie_signin(
             .collect(),
     };
 
+    // Every check passed. Replacing a pending sign-in: close its browser and CLI first, or the old
+    // window keeps using a port that may later carry another account.
+    if let Some(old) = state.magpie_signin_slot.take() {
+        kill_signin_slot_browser(&old);
+    }
     // Fresh slot: forget pid files of any earlier sign-in (avoids killing a reused pid later).
     let _ = fs::remove_dir_all(signin_pids_dir());
     state.magpie_signin_slot = Some(slot.clone());
@@ -1207,6 +1212,23 @@ fn build_signin_sandbox_profile(
     p.push_str(&format!(
         "(deny file-write* (regex #\"^{home_re}/\\.[^/]+/extensions(/anthropic\\.claude-code[^/]*(/.*)?)?$\"))"
     ));
+    // Nor by renaming ~/.<ide> (or its extensions dir) and putting a fresh copy there.
+    for entry in fs::read_dir(&home_raw).into_iter().flatten().flatten() {
+        let has_claude = entry.file_name().to_string_lossy().starts_with('.')
+            && fs::read_dir(entry.path().join("extensions")).is_ok_and(|exts| {
+                exts.flatten().any(|x| {
+                    x.file_name()
+                        .to_string_lossy()
+                        .starts_with("anthropic.claude-code")
+                })
+            });
+        if has_claude {
+            let dot = sbpl_escape(&entry.path().to_string_lossy());
+            p.push_str(&format!(
+                "(deny file-write* (literal \"{dot}\") (literal \"{dot}/extensions\"))"
+            ));
+        }
+    }
     p.push_str(&format!(
         "(deny file-write* (literal \"{hub}\") (literal \"{hub}/runtime\") (literal \"{home}\") (literal \"{home}/Library\") (literal \"{home}/Library/Application Support\") (literal \"{home}/.local\") (literal \"{home}/.local/bin\"))"
     ));
@@ -1352,6 +1374,21 @@ mod tests {
 
         let _ = fs::remove_file(&tmp);
         let _ = fs::remove_file(tmp.with_extension("json.cph-bak"));
+    }
+
+    #[test]
+    fn test_signin_sandbox_profile_protects_ide_dirs_from_rename() {
+        let home = std::env::temp_dir().join(format!("cph-signin-home-{}", Uuid::new_v4()));
+        fs::create_dir_all(home.join(".vscode/extensions/anthropic.claude-code-1.0.0")).unwrap();
+        fs::create_dir_all(home.join(".other/extensions/some.other-ext")).unwrap();
+        let prof =
+            build_signin_sandbox_profile(2081, None, false, Path::new("/tmp/cph-hub"), &home).unwrap();
+        let _ = fs::remove_dir_all(&home);
+
+        let h = home.to_string_lossy();
+        let want = format!("(literal \"{h}/.vscode\") (literal \"{h}/.vscode/extensions\")");
+        assert!(prof.contains(&want), "{prof}");
+        assert!(!prof.contains(&format!("{h}/.other")), "{prof}");
     }
 
     #[test]

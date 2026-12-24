@@ -607,48 +607,11 @@ pub fn detect_github_download_proxy(_state: &AppState) -> Option<String> {
     detect_clash_local().map(|port| format!("http://127.0.0.1:{port}"))
 }
 
-fn detect_anthropic_proxy_with_legacy(
-    state: &AppState,
-    legacy: Option<&crate::models::LegacyEnvironmentInfo>,
-) -> Option<String> {
-    for acc in &state.accounts {
-        if acc.kind == AccountKind::Official && acc.node_id.is_some() {
-            if let Some(port) = acc.local_port {
-                if is_port_listening(port) {
-                    return Some(format!("http://127.0.0.1:{port}"));
-                }
-            }
-        }
-    }
-    for b in &state.magpie_bindings {
-        if b.node_id.is_some() {
-            if let Some(port) = b.local_port {
-                if is_port_listening(port) {
-                    return Some(format!("http://127.0.0.1:{port}"));
-                }
-            }
-        }
-    }
-    let owned;
-    let legacy = match legacy {
-        Some(l) => l,
-        None => {
-            owned = inspect_legacy_environment();
-            &owned
-        }
-    };
-    if legacy.legacy_docker_running {
-        if let Some(port) = legacy.legacy_port {
-            return Some(format!("http://127.0.0.1:{port}"));
-        }
-    }
-    None
-}
-
-/// Detect ONLY a dedicated fail-closed sing-box proxy port safe for Anthropic / claude.ai!
-/// Never falls back to Clash/airport (7897/7890/6152) or direct!
+/// The only proxy Claude installs may use: a Claude account's residential node port held by the hub
+/// sing-box. Never Clash/airport, the legacy claude-proxy, or direct.
 pub fn detect_anthropic_proxy(state: &AppState) -> Option<String> {
-    detect_anthropic_proxy_with_legacy(state, None)
+    crate::hardware_slots::claude_node_port(state)
+        .map(|(_, port)| format!("http://127.0.0.1:{port}"))
 }
 
 fn detect_user_shell_name() -> String {
@@ -859,7 +822,7 @@ fn xml_escape(s: &str) -> String {
 pub fn run_preflight(state: &AppState) -> PreflightReport {
     let mut items = Vec::new();
     let legacy_info = inspect_legacy_environment();
-    let anthropic_proxy = detect_anthropic_proxy_with_legacy(state, Some(&legacy_info));
+    let anthropic_proxy = detect_anthropic_proxy(state);
     let fw = inspect_firewall_live_status();
     let legacy_nodes_remaining = count_unimported_legacy_nodes(&state.nodes);
     let clash_port = detect_clash_local();
@@ -2297,6 +2260,7 @@ pub fn generate_lulu_rules(state: &AppState, reveal_in_finder: bool) -> Result<A
     if let Some(slot) = state.magpie_signin_slot.as_ref() {
         allowed_ports.push(slot.local_port);
     }
+    allowed_ports.extend(crate::singbox::split_ports(state));
     if let Some(mp) = detect_magpie()
         .1
         .and_then(|u| Url::parse(&u).ok().and_then(|p| p.port_or_known_default()))
@@ -2495,7 +2459,7 @@ pub fn copy_lulu_rules_path(state: &AppState) -> Result<ActionFeedback, String> 
 }
 
 /// Hard-gated Claude Code installer: NEVER hits claude.ai directly or via shared Clash (7897/7890)!
-/// Requires an active managed fail-closed sing-box port (or verified legacy 2080),
+/// Requires a residential node port held by the hub sing-box (see `detect_anthropic_proxy`),
 /// runs in scrubbed env with upper+lower proxy vars, `-q --noproxy ''`, and all telemetry disabled.
 pub fn install_claude_cli_in_terminal(state: &AppState) -> Result<ActionFeedback, String> {
     let proxy = detect_anthropic_proxy(state).ok_or_else(|| {
@@ -2503,24 +2467,35 @@ pub fn install_claude_cli_in_terminal(state: &AppState) -> Result<ActionFeedback
             .to_string()
     })?;
 
+    // Everything the install reads its config from must be a clean directory: install.sh's own curl
+    // (~/.curlrc) and its final `claude install` (`env` in ~/.claude/settings.json, which is also the
+    // project settings when the shell sits in $HOME) would otherwise override or bypass the node proxy.
+    let clean_dir = hub_root().join("runtime").join("install-clean");
+    let _ = fs::remove_dir_all(&clean_dir);
+    fs::create_dir_all(&clean_dir).map_err(|e| format!("创建安装隔离目录失败: {e}"))?;
+    atomic_write(&clean_dir.join(".curlrc"), b"", 0o600)?;
+    let clean_esc = clean_dir.to_string_lossy().replace('\'', "'\\''");
+
     let p_esc = proxy.replace('\'', "'\\''");
-    let env_prefix = format!(
-        "env -i HOME=\"$HOME\" PATH=\"/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.local/bin\" \
+    // One `env -i` around an inner shell keeps the typed line short: Terminal can cut very long ones.
+    let cmd = format!(
+        "cd '{clean_esc}' && env -i HOME=\"$HOME\" PATH=\"/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.local/bin\" \
+         CURL_HOME=\"$PWD\" CLAUDE_CONFIG_DIR=\"$PWD\" \
          HTTP_PROXY='{p_esc}' HTTPS_PROXY='{p_esc}' ALL_PROXY='{p_esc}' \
          http_proxy='{p_esc}' https_proxy='{p_esc}' all_proxy='{p_esc}' \
          NO_PROXY='localhost,127.0.0.1,::1,[::1]' no_proxy='localhost,127.0.0.1,::1,[::1]' \
          DO_NOT_TRACK=1 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 \
          DISABLE_AUTOUPDATER=1 DISABLE_UPDATES=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
-         CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1"
-    );
-    let cmd = format!(
-        "{env_prefix} /usr/bin/curl -q --noproxy '' --proxy '{p_esc}' -fsSL https://claude.ai/install.sh | {env_prefix} /bin/bash"
+         CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1 \
+         /bin/bash -c '/usr/bin/curl -q --noproxy \"\" --proxy \"$HTTPS_PROXY\" -fsSL https://claude.ai/install.sh | /bin/bash'"
     );
     run_terminal_script_safely(&cmd)?;
 
     Ok(ActionFeedback {
         ok: true,
-        message: format!("已打开终端并通过专用隔离代理 ({proxy}) 安全安装 Claude Code"),
+        message: format!(
+            "已打开终端，经住宅节点代理 ({proxy}) 安装 Claude Code（消耗住宅流量，约 340 MB）"
+        ),
         detail: Some("全程已禁用遥测并屏蔽本地环境变量干扰。安装完成后回本界面点「重新检测」，随后立即生成并导入 LuLu 规则！".into()),
     })
 }
@@ -2586,6 +2561,7 @@ pub fn restore_previous_shim() -> Result<ActionFeedback, String> {
     if !prev.exists() {
         return Err(format!("备份的旧垫片目标已不存在: {}", prev.display()));
     }
+    let _guard = IDE_REDIRECT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Deliberate rollback: stop automatic re-pointing BEFORE swapping the link.
     match fs::remove_file(shim_enabled_marker()) {
         Ok(()) => {}
@@ -3652,6 +3628,14 @@ pub fn clash_guard_rules() -> Vec<String> {
         .iter()
         .map(|d| format!("DOMAIN-SUFFIX,{d},REJECT"))
         .collect();
+    // Claude Code's own telemetry host outside the Claude domains. (Its Datadog hosts are shared
+    // with every other Datadog customer, so only the split inbounds refuse those.)
+    rules.extend(
+        guard_spec::CLAUDE_TELEMETRY_HOSTS
+            .iter()
+            .filter(|h| !h.ends_with(".anthropic.com") && !h.ends_with("datadoghq.com"))
+            .map(|h| format!("DOMAIN,{h},REJECT")),
+    );
     for cidr in guard_spec::ANTHROPIC_BLOCK_V4 {
         rules.push(format!("IP-CIDR,{cidr},REJECT,no-resolve"));
     }
@@ -4240,7 +4224,7 @@ pub(crate) fn parse_clash_proxy_port(yaml: &str) -> Option<u16> {
     fallback
 }
 
-fn detect_clash_verge_expected_port(dir: &Path) -> Option<u16> {
+pub(crate) fn detect_clash_verge_expected_port(dir: &Path) -> Option<u16> {
     fs::read_to_string(dir.join("config.yaml"))
         .ok()
         .and_then(|y| parse_clash_proxy_port(&y))
@@ -4786,6 +4770,8 @@ pub fn detect_ide_bundled_claude_binaries() -> Vec<String> {
 }
 
 /// Serializes redirect / restore runs (startup maintenance, watchdog, rollback button).
+/// Serializes everything that reads or changes the shim link state (marker, ~/.local/bin/claude,
+/// IDE redirects), so a watchdog tick can never re-enable the shim in the middle of a rollback.
 static IDE_REDIRECT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Replace every IDE-bundled `claude` with a symlink to the hub shim (user-approved), so the IDE
@@ -4803,11 +4789,17 @@ pub fn redirect_ide_bundled_claude() -> Vec<String> {
     for (label, path) in ide_bundled_claude_paths() {
         let meta = fs::symlink_metadata(&path).ok();
         let is_link = meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
+        let backup = path.with_file_name("claude.hub-original");
         if is_link && fs::read_link(&path).ok().as_deref() == Some(shim.as_path()) {
+            // A half-finished run may have left the backup without +x (the shim has to run it).
+            if fs::symlink_metadata(&backup)
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o100 == 0)
+            {
+                let _ = fs::set_permissions(&backup, fs::Permissions::from_mode(0o700));
+            }
             continue;
         }
         let is_regular = meta.as_ref().is_some_and(|m| m.file_type().is_file());
-        let backup = path.with_file_name("claude.hub-original");
         let res = (|| -> Result<(), String> {
             if is_regular {
                 // Real binary: keep it as the version-matched backup (never chmod through a link).
@@ -4839,8 +4831,8 @@ pub fn redirect_ide_bundled_claude() -> Vec<String> {
 }
 
 /// Undo `redirect_ide_bundled_claude` (deliberate rollback): put each original binary back.
+/// Caller must hold `IDE_REDIRECT_LOCK`.
 fn restore_ide_bundled_claude() -> Vec<String> {
-    let _guard = IDE_REDIRECT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let shim = shim_bin_path();
     let mut notes = Vec::new();
     for (label, path) in ide_bundled_claude_paths() {
@@ -5182,6 +5174,7 @@ pub fn cleanup_orphan_probe_processes(startup: bool) -> usize {
 /// While the shim-enabled marker exists, put ~/.local/bin/claude back on the shim if something else
 /// (updater, brew/npm, another installer) re-pointed it. Returns a user-visible warning when it acted.
 pub fn repoint_global_shim_if_needed() -> Option<String> {
+    let _guard = IDE_REDIRECT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cli_link = home_dir().join(".local").join("bin").join("claude");
     let current = fs::read_link(&cli_link).ok();
     let points_at_shim = current.as_deref() == Some(shim_bin_path().as_path());

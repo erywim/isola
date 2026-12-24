@@ -61,6 +61,48 @@ pub const CLAUDE_REJECT_DOMAINS: &[&str] = &[
     "claudemcpclient.com",
 ];
 
+// ---- Split routing ---------------------------------------------------------------------------
+// Sessions that run tools (Claude shell, agy, Antigravity language server) talk to a "split" inbound:
+// only Claude / Antigravity destinations take the residential node, everything else goes to the
+// user's Clash. The destinations we protect are listed here; everything else is never enumerated.
+
+/// An account / gateway port `P` has its split inbound on `P + SPLIT_PORT_OFFSET`.
+pub const SPLIT_PORT_OFFSET: u16 = 20000;
+/// Split inbound for sessions bound to no account (Magpie frontends): Claude is refused there.
+pub const SHELL_SPLIT_PORT: u16 = 22080;
+
+pub fn split_port(port: u16) -> Option<u16> {
+    port.checked_add(SPLIT_PORT_OFFSET)
+}
+
+/// Claude Code's telemetry intake hosts, refused on split inbounds. The two Datadog hosts are shared
+/// by all of that vendor's customers, so they are NOT added to the system-wide Clash rules.
+pub const CLAUDE_TELEMETRY_HOSTS: &[&str] = &[
+    "statsig.anthropic.com",
+    "http-intake.logs.us5.datadoghq.com",
+    "browser-intake-us5-datadoghq.com",
+    "o1158394.ingest.us.sentry.io",
+];
+
+/// Google-side destinations of Antigravity (model, sign-in, telemetry, updates).
+pub const ANTIGRAVITY_DOMAINS: &[&str] = &[
+    "googleapis.com",
+    "google.com",
+    "google",
+    "goog",
+    "google.dev",
+    "gstatic.com",
+    "googleusercontent.com",
+    "withgoogle.com",
+    "antigravity-cli-auto-updater-974169037036.us-central1.run.app",
+    "antigravity-hub-auto-updater-974169037036.us-central1.run.app",
+    "antigravity-ide-auto-updater-974169037036.us-central1.run.app",
+];
+
+/// Local control ports that drive a real browser (Chrome / AdsPower remote debugging) or Clash
+/// itself: a sandboxed session must never reach them.
+pub const BLOCKED_LOCAL_CONTROL_PORTS: &[u16] = &[9222, 9229, 9097, 50325];
+
 /// Well-known local proxy ports of Clash / mihomo / Surge / v2rayN / legacy docker etc.
 /// Never allocated to hub inbounds and never allowed in any sandbox profile.
 pub const KNOWN_LOCAL_PROXY_PORTS: &[u16] = &[

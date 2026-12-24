@@ -295,6 +295,7 @@ pub fn hub_used_ports(state: &AppState) -> HashSet<u16> {
         used.insert(slot.local_port);
     }
     used.extend(state.hardware_slots.iter().filter_map(|s| s.gateway_port));
+    used.extend(crate::singbox::split_ports(state));
     used
 }
 

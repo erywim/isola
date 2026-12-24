@@ -1,4 +1,5 @@
 pub mod accounts;
+pub mod ag_guard;
 pub mod antigravity;
 pub mod guard_spec;
 pub mod hardware_slots;
@@ -22,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{
-    menu::{Menu, MenuItem, PredefinedMenuItem},
+    menu::{Menu, MenuItem, PredefinedMenuItem, Submenu, WINDOW_SUBMENU_ID},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     webview::{NewWindowResponse, WebviewBuilder},
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Rect, State, WebviewUrl,
@@ -115,6 +116,9 @@ pub struct EmbeddedViewerSession {
 
 pub struct ManagedState {
     pub app_state: Mutex<AppState>,
+    /// False when state.json could not be read at launch: the in-memory defaults must not undo
+    /// anything on disk (e.g. restore the unprotected Antigravity binaries).
+    pub state_loaded_cleanly: bool,
     pub singbox: Arc<SingboxManager>,
     pub embedded_viewer: Mutex<EmbeddedViewerSession>,
     pub last_magpie_guard_run: Mutex<Option<Instant>>,
@@ -432,6 +436,7 @@ pub struct GuardHealth {
 
 /// Local port currently used by every official account / Magpie binding (by id), plus the sign-in slot.
 type SessionPorts = (HashMap<String, u16>, Option<crate::models::MagpieSigninSlot>);
+const AG_GATEWAY_KEY: &str = "antigravity-gateway";
 
 fn capture_session_ports(state: &AppState) -> SessionPorts {
     let mut ports = HashMap::new();
@@ -450,6 +455,9 @@ fn capture_session_ports(state: &AppState) -> SessionPorts {
             ports.insert(sa.id.clone(), p);
         }
     }
+    if let Some(p) = state.antigravity.gateway_port {
+        ports.insert(AG_GATEWAY_KEY.to_string(), p);
+    }
     (ports, state.magpie_signin_slot.clone())
 }
 
@@ -465,9 +473,11 @@ fn terminate_sessions_on_moved_ports(before: &SessionPorts, after: &AppState) ->
             }
         }
     }
+    let mut magpie_moved = false;
     for b in &after.magpie_bindings {
         if let Some(old) = ports.get(&b.id) {
             if b.local_port != Some(*old) {
+                magpie_moved = true;
                 terminate_magpie_binding_processes(&b.id)?;
             }
         }
@@ -479,10 +489,23 @@ fn terminate_sessions_on_moved_ports(before: &SessionPorts, after: &AppState) ->
             }
         }
     }
+    // Running agy / language server processes keep the old split port in their environment.
+    if ports
+        .get(AG_GATEWAY_KEY)
+        .is_some_and(|old| after.antigravity.gateway_port != Some(*old))
+    {
+        crate::ag_guard::terminate_all();
+    }
     if let (Some(old), Some(new)) = (slot, after.magpie_signin_slot.as_ref()) {
         if old.local_port != new.local_port {
             crate::magpie_bridge::kill_signin_slot_browser(old);
         }
+    }
+    // Magpie itself (unsandboxed) dials its per-account proxies: point them at the new ports, or its
+    // own Claude requests would keep using the old port (foreign program or another account later).
+    // (No providers.json means Magpie is gone: nothing dials the old port.)
+    if magpie_moved && magpie_config_dir().join("providers.json").is_file() {
+        sync_magpie_providers_proxies(after)?;
     }
     Ok(())
 }
@@ -885,6 +908,7 @@ async fn get_guard_health(mgr: State<'_, ManagedState>) -> Result<GuardHealth, S
         .map_err(|e| e.to_string())?
         .clone();
     if let Some(alert) = mgr.watchdog_alert.lock().ok().and_then(|a| a.clone()) {
+        warnings.retain(|w| w != &alert);
         warnings.insert(0, alert);
     }
     tokio::task::spawn_blocking(move || {
@@ -1220,7 +1244,13 @@ fn curl_via_socks5_clean(port: u16, extra_args: &[&str]) -> Result<std::process:
         .env_remove("http_proxy")
         .env_remove("https_proxy")
         .env_remove("all_proxy")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
         .args([
+            // -q (must be first): ignore ~/.curlrc. --noproxy '': never bypass the node.
+            "-q",
+            "--noproxy",
+            "",
             "--socks5-hostname",
             &proxy,
             "--connect-timeout",
@@ -2071,16 +2101,6 @@ async fn embed_open_checker_view(
                                 && b.local_port.map(crate::singbox::hub_owns_port).unwrap_or(false)
                         })
                         .and_then(|b| b.local_port)
-                })
-                .or_else(|| {
-                    guard
-                        .service_accounts
-                        .iter()
-                        .find(|a| {
-                            a.node_id.as_deref() == Some(node_id.as_str())
-                                && a.local_port.map(crate::singbox::hub_owns_port).unwrap_or(false)
-                        })
-                        .and_then(|a| a.local_port)
                 })
                 .or_else(|| {
                     if n.local_socks_enabled {
@@ -3626,7 +3646,86 @@ fn hide_all_windows(app: &AppHandle) {
     }
 }
 
+const MENU_HIDE_KEEP_ID: &str = "app-hide-keep";
+
+/// Tauri's default macOS menu, except that Cmd+Q only hides: a real quit would stop the watchdog.
+/// (Dock "Quit" and logout still quit; they cannot be intercepted.)
+fn build_app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let hide_keep = MenuItem::with_id(
+        app,
+        MENU_HIDE_KEEP_ID,
+        "隐藏界面（后台继续保护）",
+        true,
+        Some("CmdOrCtrl+Q"),
+    )?;
+    let app_menu = Submenu::with_items(
+        app,
+        "Isola",
+        true,
+        &[
+            &PredefinedMenuItem::about(app, None, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::services(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::hide(app, None)?,
+            &PredefinedMenuItem::hide_others(app, None)?,
+            &PredefinedMenuItem::show_all(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &hide_keep,
+        ],
+    )?;
+    // Needed for Cmd+C / Cmd+V etc. to work inside the webview.
+    let edit_menu = Submenu::with_items(
+        app,
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, None)?,
+            &PredefinedMenuItem::redo(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, None)?,
+            &PredefinedMenuItem::copy(app, None)?,
+            &PredefinedMenuItem::paste(app, None)?,
+            &PredefinedMenuItem::select_all(app, None)?,
+        ],
+    )?;
+    let view_menu = Submenu::with_items(
+        app,
+        "View",
+        true,
+        &[&PredefinedMenuItem::fullscreen(app, None)?],
+    )?;
+    let window_menu = Submenu::with_id_and_items(
+        app,
+        WINDOW_SUBMENU_ID,
+        "Window",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(app, None)?,
+            &PredefinedMenuItem::maximize(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::close_window(app, None)?,
+        ],
+    )?;
+    Menu::with_items(app, &[&app_menu, &edit_menu, &view_menu, &window_menu])
+}
+
 /// One watchdog pass (see the thread in setup()).
+/// Bring the Antigravity protection in line with the settings and show what changed.
+fn reconcile_ag_and_note(mgr: &ManagedState, st: &AppState) {
+    if !mgr.state_loaded_cleanly {
+        return;
+    }
+    let notes = crate::ag_guard::reconcile(st);
+    if let Ok(mut w) = mgr.last_maintenance_warnings.lock() {
+        for n in notes {
+            if !w.contains(&n) {
+                w.push(n);
+            }
+        }
+    }
+}
+
 fn watchdog_tick(handle: &AppHandle) {
     static TICK_COUNT: AtomicU64 = AtomicU64::new(0);
     let tick = TICK_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -3659,11 +3758,30 @@ fn watchdog_tick(handle: &AppHandle) {
             }
         }
     }
+    // The live alert clears on the next tick; also keep what was killed/closed in the banner.
+    if let (Some(msg), Ok(mut w)) = (&alert, mgr.last_maintenance_warnings.lock()) {
+        if !w.contains(msg) {
+            w.push(msg.clone());
+        }
+    }
     if let Ok(mut a) = mgr.watchdog_alert.lock() {
         *a = alert;
     }
     // IDE extension directory scanning + shim verification is I/O-heavy and only needs to run
     // immediately on first tick and every 30s (6 × 5s) thereafter; foreign-port protection stays 5s.
+    // Every tick: an Antigravity server still going direct is ended.
+    let ended = crate::ag_guard::kill_unprotected(&st);
+    if !ended.is_empty() {
+        if let Ok(mut w) = mgr.last_maintenance_warnings.lock() {
+            for n in ended {
+                if !w.contains(&n) {
+                    w.push(n);
+                }
+            }
+        }
+    }
+    // Every tick too: a replaced Antigravity launcher is put back (Google has no system-wide guard).
+    reconcile_ag_and_note(&mgr, &st);
     if tick % 6 == 0 {
         let mut notes = crate::installer::redirect_ide_bundled_claude();
         notes.extend(crate::installer::repoint_global_shim_if_needed());
@@ -3890,6 +4008,7 @@ async fn create_service_account(
         }
 
         save_state(&guard)?;
+        sync_runtime_scripts(&guard)?;
         (guard.clone(), next_node_id.is_some())
     };
 
@@ -4004,6 +4123,7 @@ async fn update_service_account(
             acc.local_port = Some(p);
         }
         save_state(&guard)?;
+        sync_runtime_scripts(&guard)?;
         guard.clone()
     };
 
@@ -4062,6 +4182,7 @@ async fn delete_service_account(
                 .map(|a| a.id.clone());
         }
         save_state(&guard)?;
+        sync_runtime_scripts(&guard)?;
         (guard.clone(), target)
     };
 
@@ -4101,6 +4222,7 @@ async fn set_active_antigravity_account(
         }
         guard.antigravity.active_account_id = clean_id;
         save_state(&guard)?;
+        sync_runtime_scripts(&guard)?;
         let has_active_node = guard
             .antigravity
             .active_account_id
@@ -4258,8 +4380,10 @@ async fn adopt_existing_antigravity_setup(
         let outcome = adopt_existing_antigravity_into_state(&mut guard, do_import, do_clash)?;
         let _ = auto_resolve_port_conflicts(&mut guard)?;
         save_state(&guard)?;
+        sync_runtime_scripts(&guard)?;
         (guard.clone(), outcome, before)
     };
+    reconcile_ag_and_note(&mgr, &snapshot);
     let singbox = Arc::clone(&mgr.singbox);
     tokio::task::spawn_blocking(move || -> Result<ActionFeedback, String> {
         terminate_sessions_on_moved_ports(&before, &snapshot)?;
@@ -4329,8 +4453,10 @@ async fn apply_antigravity_clash_routing(
         let before = capture_session_ports(&guard);
         let _ = auto_resolve_port_conflicts(&mut guard)?;
         save_state(&guard)?;
+        sync_runtime_scripts(&guard)?;
         (guard.clone(), before)
     };
+    reconcile_ag_and_note(&mgr, &snapshot);
     let singbox = Arc::clone(&mgr.singbox);
     tokio::task::spawn_blocking(move || {
         terminate_sessions_on_moved_ports(&before, &snapshot)?;
@@ -4357,11 +4483,14 @@ async fn apply_antigravity_clash_routing(
 async fn disable_antigravity_clash_routing(
     mgr: State<'_, ManagedState>,
 ) -> Result<ActionFeedback, String> {
-    {
+    let snapshot = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
         guard.antigravity.clash_routing_enabled = false;
         save_state(&guard)?;
-    }
+        guard.clone()
+    };
+    // Turning the toggle off restores the original programs at once.
+    reconcile_ag_and_note(&mgr, &snapshot);
     tokio::task::spawn_blocking(remove_ag_clash)
         .await
         .map_err(|e| format!("移除 Antigravity Clash 分流线程异常: {e}"))?
@@ -4607,7 +4736,7 @@ async fn prepare_hardware_slot_component(
         "start_docker" => start_docker_desktop().await,
         "singbox_linux" => download_linux_singbox(&snapshot, mode, px, Some(&sink)).await,
         "magpie_linux" => download_linux_magpie(&snapshot, mode, px, Some(&sink)).await,
-        "claude_linux" => download_linux_claude(&snapshot, mode, px, Some(&sink)).await,
+        "claude_linux" => download_linux_claude(&snapshot, Some(&sink)).await,
         "images" => build_slot_images(&snapshot, mode, px, Some(&sink)).await,
         "all" => prepare_all_slot_components(&snapshot, mode, px, Some(&sink)).await,
         other => Err(format!("未知的硬件槽组件操作: {other}")),
@@ -5411,6 +5540,7 @@ pub fn run() {
 
     let managed = ManagedState {
         app_state: Mutex::new(initial_state),
+        state_loaded_cleanly,
         singbox: Arc::new(SingboxManager::default()),
         embedded_viewer: Mutex::new(EmbeddedViewerSession::default()),
         last_magpie_guard_run: Mutex::new(None),
@@ -5424,6 +5554,12 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(managed)
+        .menu(build_app_menu)
+        .on_menu_event(|app_handle, event| {
+            if event.id.as_ref() == MENU_HIDE_KEEP_ID {
+                hide_all_windows(app_handle);
+            }
+        })
         .setup(move |app| {
             // Failsafe reveal: main window starts hidden to prevent native white flash while WebView boots.
             // Frontend calls `reveal_main_window` right after first painted frame (~80-180ms); this
@@ -5445,9 +5581,17 @@ pub fn run() {
                     if state_loaded_cleanly {
                         let _ = sync_runtime_scripts(&st);
                     }
-                    let warnings = run_automatic_maintenance(&st, true);
+                    let mut warnings = run_automatic_maintenance(&st, true);
+                    if state_loaded_cleanly {
+                        warnings.extend(crate::ag_guard::reconcile(&st));
+                    }
+                    // Add, don't replace: the watchdog may already have recorded what it killed.
                     if let Ok(mut last) = handle.state::<ManagedState>().last_maintenance_warnings.lock() {
-                        *last = warnings;
+                        for w in warnings {
+                            if !last.contains(&w) {
+                                last.push(w);
+                            }
+                        }
                     }
                 });
             }
@@ -5717,8 +5861,9 @@ pub fn run() {
                 if !is_app_management_effective() {
                     return;
                 }
-                // Cmd+Q / Dock "Quit": keep running hidden (watchdog stays alive). Programmatic
-                // exits (restart, code Some) are not affected.
+                // Last window gone: keep running hidden (watchdog stays alive). Cmd+Q never gets here
+                // (it is our own menu item, see build_app_menu). Programmatic exits (restart,
+                // code Some) are not affected.
                 api.prevent_exit();
                 hide_all_windows(app_handle);
             }
@@ -5781,4 +5926,5 @@ mod tests {
             ]
         );
     }
+
 }

@@ -231,6 +231,19 @@ pub fn terminate_pids_gracefully(pids: &[u32], grace: Duration) -> usize {
     signaled
 }
 
+/// Executable path of `pid` (the current path, also after the file was renamed).
+pub fn pid_exe_path(pid: u32) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        native_pid_path(pid).map(std::path::PathBuf::from)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// Native macOS process start timestamp in Unix seconds (~5µs vs 15-30ms `ps -o etime=`).
 pub fn pid_start_epoch_secs(pid: u32) -> Option<u64> {
     if pid == 0 || pid > i32::MAX as u32 {

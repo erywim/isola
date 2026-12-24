@@ -19,7 +19,9 @@ use crate::models::{
     AccountKind, AppState, EngineStatus, NetCoffeeCheckResult, NetCoffeeThreat, NodeProbeResult,
     PortBinding, Protocol, ProxyNode, ServiceProvider,
 };
-use crate::guard_spec::KNOWN_LOCAL_PROXY_PORTS;
+use crate::guard_spec::{
+    ANTHROPIC_BLOCK_V4, ANTHROPIC_BLOCK_V6, ANTIGRAVITY_DOMAINS, CLAUDE_REJECT_DOMAINS, CLAUDE_TELEMETRY_HOSTS, KNOWN_LOCAL_PROXY_PORTS, SHELL_SPLIT_PORT, split_port,
+};
 use crate::parser::{is_anthropic_host, is_private_or_local_host, resolves_to_private};
 use crate::storage::{
     allocate_ephemeral_port, atomic_write, atomic_write_fast, ensure_hub_dirs, hub_root,
@@ -235,8 +237,8 @@ pub async fn run_lightweight_heartbeat_via_port_async(port: u16) -> Result<u64, 
     let proxy_url = format!("http://127.0.0.1:{port}");
     let proxy = reqwest::Proxy::all(&proxy_url).map_err(|e| format!("初始化心跳代理失败: {e}"))?;
     let client = reqwest::Client::builder()
+        // Do NOT add `.no_proxy()` after this: it clears the proxy and the check goes out directly.
         .proxy(proxy)
-        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .https_only(true)
         .connect_timeout(Duration::from_secs(5))
@@ -558,7 +560,11 @@ pub fn auto_resolve_port_conflicts(state: &mut AppState) -> Result<Vec<String>, 
         if acc.kind != AccountKind::Official || acc.node_id.is_none() {
             continue;
         }
-        if needs_new(&claimed, acc.local_port) {
+        let split_taken = acc
+            .local_port
+            .and_then(split_port)
+            .is_some_and(is_port_held_by_external_process);
+        if needs_new(&claimed, acc.local_port) || split_taken {
             let old_port = acc.local_port;
             let new_port = pick(&used, &mut (2081u16..=2199).chain(12081u16..=12999))
                 .ok_or_else(|| "无法找到空闲本地端口，请检查是否过多服务占用 2081-2199/12081-12999".to_string())?;
@@ -624,7 +630,12 @@ pub fn auto_resolve_port_conflicts(state: &mut AppState) -> Result<Vec<String>, 
         .and_then(|a| a.node_id.as_ref())
         .is_some();
     if state.antigravity.clash_routing_enabled || active_ag_has_node {
-        if needs_new(&claimed, state.antigravity.gateway_port) {
+        let split_taken = state
+            .antigravity
+            .gateway_port
+            .and_then(split_port)
+            .is_some_and(is_port_held_by_external_process);
+        if needs_new(&claimed, state.antigravity.gateway_port) || split_taken {
             let old_port = state.antigravity.gateway_port;
             let new_port = pick(&used, &mut (2200u16..=2299).chain(12200u16..=12999))
                 .ok_or_else(|| "无法找到空闲本地端口供 Antigravity 固定网关使用 (2200-2299)".to_string())?;
@@ -963,6 +974,144 @@ fn refused_bindings_warning(refused: &[String]) -> String {
     )
 }
 
+/// Inbounds that split by destination: protected traffic to a node, everything else to Clash.
+pub const SPLIT_TAG_PREFIX: &str = "in-split-";
+const ANTIGRAVITY_SPLIT_TAG: &str = "in-split-antigravity";
+/// The user's everyday Clash proxy. Only split inbounds may route to it.
+const NORMAL_OUTBOUND_TAG: &str = "via-clash";
+
+/// Port of the user's everyday Clash proxy (running is enough; TUN / system proxy not needed).
+pub(crate) fn normal_clash_port(state: &AppState) -> u16 {
+    crate::installer::detect_clash_verge_expected_port(&crate::installer::clash_verge_dir())
+        .or_else(|| {
+            state
+                .nodes
+                .iter()
+                .find(|n| n.detour_enabled && n.detour_port != 0)
+                .map(|n| n.detour_port)
+        })
+        .unwrap_or(7897)
+}
+
+/// Every split port the current bindings call for (engine config, watchdog, port bookkeeping).
+pub fn split_ports(state: &AppState) -> Vec<u16> {
+    let mut ports: Vec<u16> = state
+        .accounts
+        .iter()
+        .filter(|a| a.kind == AccountKind::Official && a.node_id.is_some())
+        .filter_map(|a| a.local_port.and_then(split_port))
+        .collect();
+    ports.extend(antigravity_split_port(state));
+    ports.push(SHELL_SPLIT_PORT);
+    ports
+}
+
+/// Antigravity's split port: only when its gateway has an active account bound to a node.
+pub fn antigravity_split_port(state: &AppState) -> Option<u16> {
+    let active = state.antigravity.active_account_id.as_deref()?;
+    state.service_accounts.iter().find(|a| {
+        a.id == active && a.provider == ServiceProvider::Antigravity && a.node_id.is_some()
+    })?;
+    state.antigravity.gateway_port.and_then(split_port)
+}
+
+enum SplitKind {
+    /// Claude takes this account's node.
+    Claude(String),
+    /// Antigravity's Google traffic takes its node; Claude is refused.
+    Antigravity(String),
+    /// No account: Claude is refused.
+    Unbound,
+}
+
+/// `api.anthropic.com.` is the same host as `api.anthropic.com`: match both spellings.
+fn with_dotted(domains: &[&str]) -> Vec<String> {
+    domains
+        .iter()
+        .map(|d| d.to_string())
+        .chain(domains.iter().map(|d| format!("{d}.")))
+        .collect()
+}
+
+/// A split port held by another program only closes that inbound (sing-box would not start at all).
+fn split_port_taken(port: u16) -> bool {
+    !cfg!(test) && is_port_held_by_external_process(port)
+}
+
+/// Route rules of one split inbound. Order matters: protected destinations first, Clash last.
+fn split_route_rules(tag: &str, kind: &SplitKind) -> Vec<Value> {
+    let cidrs: Vec<&str> = ANTHROPIC_BLOCK_V4
+        .iter()
+        .chain(ANTHROPIC_BLOCK_V6)
+        .copied()
+        .collect();
+    let mut rules = vec![json!({
+        "inbound": [tag],
+        "domain_suffix": with_dotted(CLAUDE_TELEMETRY_HOSTS),
+        "action": "reject"
+    })];
+    if let SplitKind::Antigravity(out) = kind {
+        rules.push(json!({
+            "inbound": [tag],
+            "network": ["tcp"],
+            "domain_suffix": with_dotted(ANTIGRAVITY_DOMAINS),
+            "action": "route",
+            "outbound": out
+        }));
+    }
+    rules.push(match kind {
+        SplitKind::Claude(out) => json!({
+            "inbound": [tag],
+            "network": ["tcp"],
+            "domain_suffix": with_dotted(CLAUDE_REJECT_DOMAINS),
+            "ip_cidr": cidrs,
+            "action": "route",
+            "outbound": out
+        }),
+        _ => json!({
+            "inbound": [tag],
+            "domain_suffix": with_dotted(CLAUDE_REJECT_DOMAINS),
+            "ip_cidr": cidrs,
+            "action": "reject"
+        }),
+    });
+    rules.push(json!({
+        "inbound": [tag],
+        "network": ["tcp"],
+        "action": "route",
+        "outbound": NORMAL_OUTBOUND_TAG
+    }));
+    rules
+}
+
+/// Test helper: the residential part of a config, so port-bookkeeping tests can ignore split ports.
+#[cfg(test)]
+pub(crate) fn without_split(mut cfg: Value) -> Value {
+    let is_split = |v: &Value| v.as_str().is_some_and(|s| s.starts_with(SPLIT_TAG_PREFIX));
+    if let Some(a) = cfg["inbounds"].as_array_mut() {
+        a.retain(|i| !is_split(&i["tag"]));
+    }
+    if let Some(a) = cfg["outbounds"].as_array_mut() {
+        a.retain(|o| o["tag"] != NORMAL_OUTBOUND_TAG);
+    }
+    if let Some(a) = cfg["route"]["rules"].as_array_mut() {
+        a.retain(|r| {
+            !r["inbound"].as_array().is_some_and(|l| l.len() == 1 && is_split(&l[0]))
+        });
+        for r in a.iter_mut() {
+            if r["action"] == "sniff" {
+                if let Some(l) = r["inbound"].as_array_mut() {
+                    l.retain(|t| !is_split(t));
+                }
+            } else if r["domain_suffix"].as_array().is_some_and(|d| d.len() == TELEMETRY_DOMAINS.len())
+            {
+                r.as_object_mut().map(|o| o.remove("inbound"));
+            }
+        }
+    }
+    cfg
+}
+
 /// Build strict fail-closed multi-inbound -> multi-outbound sing-box config.
 /// Zero `direct` outbound; sniff enabled; all 43 TELEMETRY_DOMAINS rejected; conditioned catch-all reject.
 /// Any listen-port collision or reserved port is a hard error (never silently skipped).
@@ -994,6 +1143,7 @@ fn build_multi_account_config_parts(
     let mut refused: Vec<String> = Vec::new();
 
     let mut used_listen_ports: HashMap<u16, String> = HashMap::new();
+    let mut split_targets: Vec<(String, u16, SplitKind)> = Vec::new();
 
     for acc in &state.accounts {
         if acc.kind != AccountKind::Official {
@@ -1035,6 +1185,10 @@ fn build_multi_account_config_parts(
             "action": "route",
             "outbound": out_tag
         }));
+        if let Some(sp) = split_port(port) {
+            let tag = format!("{SPLIT_TAG_PREFIX}acc-{}", acc.alias);
+            split_targets.push((tag, sp, SplitKind::Claude(out_tag)));
+        }
     }
 
     // Magpie unified `/model` bound Claude accounts (each gets its own strict fail-closed loopback mixed HTTP+SOCKS5 port!)
@@ -1112,6 +1266,9 @@ fn build_multi_account_config_parts(
         }
     }
 
+    // Inbounds that belong to other providers (never Claude): they get a Claude reject rule below.
+    let mut non_claude_tags: Vec<String> = Vec::new();
+
     // Antigravity fixed Clash Verge gateway inbound: routes to whichever node the active Antigravity
     // account is bound to (zero Clash restart when switching active Antigravity account or IP node!).
     if let (Some(gw_port), Some(active_id)) = (
@@ -1148,12 +1305,17 @@ fn build_multi_account_config_parts(
                             "listen_port": gw_port
                         }));
                         inbound_tags.push(in_tag.clone());
+                        non_claude_tags.push(in_tag.clone());
                         account_rules.push(json!({
                             "inbound": [in_tag],
                             "network": ["tcp"],
                             "action": "route",
                             "outbound": out_tag
                         }));
+                        if let Some(sp) = split_port(gw_port) {
+                            let tag = ANTIGRAVITY_SPLIT_TAG.to_string();
+                            split_targets.push((tag, sp, SplitKind::Antigravity(out_tag)));
+                        }
                     }
                 }
             }
@@ -1192,6 +1354,9 @@ fn build_multi_account_config_parts(
             "listen_port": port
         }));
         inbound_tags.push(in_tag.clone());
+        if acc.provider != ServiceProvider::Claude {
+            non_claude_tags.push(in_tag.clone());
+        }
         account_rules.push(json!({
             "inbound": [in_tag],
             "network": ["tcp"],
@@ -1239,24 +1404,80 @@ fn build_multi_account_config_parts(
         return Ok((None, refused));
     }
 
+    // Split inbounds come last and reuse the node outbounds built above. A taken or reserved split
+    // port only leaves that one closed (its sessions fail; nothing else changes).
+    let residential_tags = inbound_tags.clone();
+    let mut split_rules: Vec<Value> = Vec::new();
+    split_targets.push((
+        format!("{SPLIT_TAG_PREFIX}shell"),
+        SHELL_SPLIT_PORT,
+        SplitKind::Unbound,
+    ));
+    for (tag, port, kind) in &split_targets {
+        if is_reserved_local_port(state, *port)
+            || used_listen_ports.contains_key(port)
+            || split_port_taken(*port)
+        {
+            continue;
+        }
+        used_listen_ports.insert(*port, tag.clone());
+        inbounds.push(json!({
+            "type": "mixed",
+            "tag": tag,
+            "listen": "127.0.0.1",
+            "listen_port": port
+        }));
+        inbound_tags.push(tag.clone());
+        split_rules.extend(split_route_rules(tag, kind));
+    }
+    if !split_rules.is_empty() {
+        outbounds.push(json!({
+            "type": "http",
+            "tag": NORMAL_OUTBOUND_TAG,
+            "server": "127.0.0.1",
+            "server_port": normal_clash_port(state)
+        }));
+    }
+
     let mut rules: Vec<Value> = Vec::new();
     // Rule 0: Sniff TLS SNI / HTTP Host so even IP-targeted CONNECT gets domain telemetry filtering
     rules.push(json!({
         "inbound": inbound_tags,
         "action": "sniff"
     }));
-    // Rule 1: Global telemetry reject rule
-    rules.push(json!({
+    // Rule 1: telemetry reject for every residential inbound. Split inbounds have their own,
+    // narrower list so the user's own use of those vendors keeps working.
+    let mut telemetry = json!({
         "domain_suffix": TELEMETRY_DOMAINS,
         "action": "reject"
-    }));
+    });
+    if !split_rules.is_empty() {
+        telemetry["inbound"] = json!(residential_tags);
+    }
+    rules.push(telemetry);
     // Rule 2: Reject Anthropic IPv6 CIDRs (prevents 502 errors over IPv4-only residential proxies, per homeport)
     rules.push(json!({
         "ip_cidr": ["2607:6bc0::/48", "2607:6bc0:11::/48"],
         "action": "reject"
     }));
-    // Rules 3..N: Strict 1:1 per-account / per-node-gateway routing
+    // Rule 3: a claude.ai login through another provider's port would share the exit IP of a Claude
+    // account on the same node and link the two.
+    if !non_claude_tags.is_empty() {
+        let cidrs: Vec<&str> = ANTHROPIC_BLOCK_V4
+            .iter()
+            .chain(ANTHROPIC_BLOCK_V6)
+            .copied()
+            .collect();
+        rules.push(json!({
+            "inbound": non_claude_tags,
+            "domain_suffix": CLAUDE_REJECT_DOMAINS,
+            "ip_cidr": cidrs,
+            "action": "reject"
+        }));
+    }
+    // Rules 4..N: Strict 1:1 per-account / per-node-gateway routing
     rules.extend(account_rules);
+    rules.extend(split_rules);
     // Final conditioned fail-closed catch-all
     rules.push(json!({
         "network": ["tcp", "udp"],
@@ -1962,11 +2183,11 @@ pub fn verify_fail_closed(config: &Value) -> bool {
         }
     }
     let is_jump_tag = |t: &str| t.ends_with("-jump");
-    // sing-box's implicit default outbound is the first one: never a local jump.
+    // sing-box's implicit default outbound is the first one: never a local jump or the Clash path.
     if outbounds[0]
         .get("tag")
         .and_then(|v| v.as_str())
-        .map(is_jump_tag)
+        .map(|t| is_jump_tag(t) || t == NORMAL_OUTBOUND_TAG)
         .unwrap_or(true)
     {
         return false;
@@ -1978,7 +2199,7 @@ pub fn verify_fail_closed(config: &Value) -> bool {
         if server.is_empty() || !outbound_port_valid(o) {
             return false;
         }
-        if is_jump_tag(tag) {
+        if is_jump_tag(tag) || tag == NORMAL_OUTBOUND_TAG {
             if typ != "http" || !is_loopback_ip_literal(server) || o.get("detour").is_some() {
                 return false;
             }
@@ -2078,6 +2299,65 @@ pub fn verify_fail_closed(config: &Value) -> bool {
                 }
             }
             _ => return false,
+        }
+    }
+    verify_split_rules(rules, &inbound_tags)
+}
+
+/// The split invariants: residential inbounds keep the full telemetry reject and never reach Clash;
+/// a split inbound reaches Clash only after Claude (and, for Antigravity, Google) was dealt with.
+fn verify_split_rules(rules: &[Value], inbound_tags: &HashSet<&str>) -> bool {
+    let strings = |r: &Value, key: &str| -> Vec<String> {
+        r.get(key)
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .unwrap_or_default()
+    };
+    let covers = |r: &Value, key: &str, wanted: &[&str]| {
+        let have = strings(r, key);
+        wanted.iter().all(|w| have.iter().any(|h| h == w))
+    };
+    let applies = |r: &Value, tag: &str| r.get("inbound").is_none() || strings(r, "inbound").iter().any(|t| t == tag);
+    let cidrs: Vec<&str> = ANTHROPIC_BLOCK_V4
+        .iter()
+        .chain(ANTHROPIC_BLOCK_V6)
+        .copied()
+        .collect();
+
+    for r in rules {
+        if r.get("outbound").and_then(|v| v.as_str()) == Some(NORMAL_OUTBOUND_TAG) {
+            let list = strings(r, "inbound");
+            if list.len() != 1 || !list[0].starts_with(SPLIT_TAG_PREFIX) {
+                return false;
+            }
+        }
+    }
+    for tag in inbound_tags {
+        if !tag.starts_with(SPLIT_TAG_PREFIX) {
+            let telemetry_covered = rules
+                .iter()
+                .any(|r| applies(r, tag) && has_required_telemetry_reject(std::slice::from_ref(r)));
+            if !telemetry_covered {
+                return false;
+            }
+            continue;
+        }
+        let mut claude_done = false;
+        let mut google_done = *tag != ANTIGRAVITY_SPLIT_TAG;
+        for r in rules.iter().filter(|r| applies(r, tag)) {
+            let to_clash = r.get("outbound").and_then(|v| v.as_str()) == Some(NORMAL_OUTBOUND_TAG);
+            if to_clash {
+                if !claude_done || !google_done {
+                    return false;
+                }
+                continue;
+            }
+            if covers(r, "domain_suffix", CLAUDE_REJECT_DOMAINS) && covers(r, "ip_cidr", &cidrs) {
+                claude_done = true;
+            }
+            if covers(r, "domain_suffix", ANTIGRAVITY_DOMAINS) {
+                google_done = true;
+            }
         }
     }
     true
@@ -2316,6 +2596,7 @@ pub fn kill_sessions_on_foreign_ports(state: &AppState) -> Vec<u16> {
         .chain(state.magpie_bindings.iter().filter_map(|b| b.local_port))
         .chain(state.magpie_signin_slot.as_ref().map(|s| s.local_port))
         .chain(state.service_accounts.iter().filter_map(|a| a.local_port))
+        .chain(split_ports(state))
         .filter(|p| *p != 0)
         .collect();
     ports.sort_unstable();
@@ -2345,7 +2626,8 @@ pub fn port_taken_by_foreign(port: u16, inspector_pid: Option<u32>) -> bool {
 
 fn terminate_sessions_on_ports(state: &AppState, ports: &[u16]) {
     for acc in &state.accounts {
-        if acc.kind == AccountKind::Official && acc.local_port.is_some_and(|p| ports.contains(&p)) {
+        let hit = |p: u16| ports.contains(&p) || split_port(p).is_some_and(|s| ports.contains(&s));
+        if acc.kind == AccountKind::Official && acc.local_port.is_some_and(hit) {
             let _ = crate::accounts::terminate_account_processes(acc);
         }
     }
@@ -2363,6 +2645,9 @@ fn terminate_sessions_on_ports(state: &AppState, ports: &[u16]) {
         if acc.local_port.is_some_and(|p| ports.contains(&p)) {
             let _ = crate::antigravity::terminate_service_account_chrome(acc);
         }
+    }
+    if antigravity_split_port(state).is_some_and(|p| ports.contains(&p)) {
+        crate::ag_guard::terminate_all();
     }
 }
 
@@ -4555,6 +4840,7 @@ mod tests {
 
         let cfg = build_multi_account_config(&state, None).expect("config builds");
         assert!(verify_fail_closed(&cfg));
+        let cfg = without_split(cfg);
         assert_eq!(cfg["inbounds"].as_array().unwrap().len(), 2);
         assert_eq!(cfg["inbounds"][0]["listen"], "127.0.0.1");
         assert_eq!(cfg["inbounds"][0]["listen_port"], 2081);
@@ -4599,6 +4885,7 @@ mod tests {
         };
         let mcfg = build_multi_account_config(&magpie_state, None).expect("magpie config builds");
         assert!(verify_fail_closed(&mcfg));
+        let mcfg = without_split(mcfg);
         assert_eq!(mcfg["inbounds"].as_array().unwrap().len(), 2);
         assert_eq!(mcfg["inbounds"][0]["listen_port"], 2083);
         assert_eq!(mcfg["inbounds"][1]["listen_port"], 2084);
@@ -4638,6 +4925,7 @@ mod tests {
             build_multi_account_or_standby_config(&state, None).expect("builds homeport socks cfg");
         assert!(!is_standby);
         assert!(verify_fail_closed(&cfg));
+        let cfg = without_split(cfg);
         assert_eq!(cfg["inbounds"].as_array().unwrap().len(), 1);
         assert_eq!(cfg["inbounds"][0]["type"], "mixed");
         assert_eq!(cfg["inbounds"][0]["listen"], "127.0.0.1");
@@ -4950,6 +5238,7 @@ mod tests {
         let (cfg, refused) = build_multi_account_config_parts(&st, None).unwrap();
         let cfg = cfg.expect("the good binding is still served");
         assert!(verify_fail_closed(&cfg), "{cfg}");
+        let cfg = without_split(cfg);
         let ports: Vec<u64> = cfg["inbounds"]
             .as_array()
             .unwrap()
@@ -4966,6 +5255,103 @@ mod tests {
         assert!(build_multi_account_config(&st, None).unwrap_err().contains("安全拦截"));
         let (sb, is_standby) = build_multi_account_or_standby_config(&st, None).unwrap();
         assert!(is_standby && verify_standby_fail_closed(&sb));
+    }
+
+    #[test]
+    fn test_split_inbounds_protect_claude_and_antigravity_and_send_the_rest_to_clash() {
+        let n1 = test_vless_reality("203.0.113.70");
+        let n2 = test_vless_reality("203.0.113.71");
+        let mut st = hardened_test_state(vec![n1.clone(), n2.clone()], &[]);
+        st.accounts = vec![crate::models::AccountProfile {
+            id: "a1".into(),
+            name: "one".into(),
+            kind: AccountKind::Official,
+            alias: "one".into(),
+            node_id: Some(n1.id.clone()),
+            local_port: Some(2082),
+            browser_mode: Default::default(),
+            timezone: None,
+            share_skills: false,
+            share_claude_md: false,
+            share_agents: false,
+            config_dir: None,
+            chrome_profile_dir: None,
+            created_at: String::new(),
+        }];
+        st.service_accounts = vec![crate::models::ServiceAccount {
+            id: "ag".into(),
+            provider: ServiceProvider::Antigravity,
+            name: "ag".into(),
+            note: None,
+            email_masked: None,
+            email_hash: None,
+            node_id: Some(n2.id.clone()),
+            local_port: Some(2201),
+            timezone: None,
+            chrome_profile_dir: None,
+            created_at: String::new(),
+        }];
+        st.antigravity.active_account_id = Some("ag".into());
+        st.antigravity.gateway_port = Some(2200);
+
+        let cfg = build_multi_account_config(&st, None).expect("builds");
+        assert!(verify_fail_closed(&cfg), "{cfg}");
+        assert_eq!(split_ports(&st), vec![22082, 22200, SHELL_SPLIT_PORT]);
+
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        let of = |tag: &str| -> Vec<Value> {
+            rules.iter().filter(|r| r["inbound"] == json!([tag])).cloned().collect()
+        };
+        let acc = of("in-split-acc-one");
+        assert_eq!(acc[0]["action"], "reject");
+        assert_eq!(acc[1]["outbound"], format!("node-{}", n1.id));
+        assert_eq!(acc[2]["outbound"], "via-clash");
+        let ag = of("in-split-antigravity");
+        assert_eq!(ag[1]["outbound"], format!("node-{}", n2.id));
+        assert_eq!(ag[2]["action"], "reject", "Claude is refused on the Antigravity split");
+        assert_eq!(ag[3]["outbound"], "via-clash");
+        let shell = of("in-split-shell");
+        assert_eq!(shell[1]["action"], "reject", "no account => Claude refused");
+        assert_eq!(shell[2]["outbound"], "via-clash");
+
+        // Removing or reordering the protection, or sending a residential port to Clash, is refused.
+        let idx = |tag: &str, nth: usize| {
+            rules
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r["inbound"] == json!([tag]))
+                .nth(nth)
+                .unwrap()
+                .0
+        };
+        let tamper = |f: &dyn Fn(&mut Vec<Value>)| {
+            let mut c = cfg.clone();
+            f(c["route"]["rules"].as_array_mut().unwrap());
+            verify_fail_closed(&c)
+        };
+        let (claude, clash) = (idx("in-split-acc-one", 1), idx("in-split-acc-one", 2));
+        assert!(!tamper(&|r| {
+            r.remove(claude);
+        }));
+        assert!(!tamper(&|r| r.swap(claude, clash)));
+        assert!(!tamper(&|r| {
+            r.remove(idx("in-split-antigravity", 1));
+        }));
+        assert!(!tamper(&|r| {
+            let i = r.iter().position(|x| x["inbound"] == json!(["in-acc-one"])).unwrap();
+            r[i]["outbound"] = json!("via-clash");
+        }));
+        assert!(!tamper(&|r| r[1]["inbound"] = json!(["in-split-shell"])));
+
+        if let Some(bin) = find_singbox_binary() {
+            let tmp = std::env::temp_dir().join(format!("split-{}.json", Uuid::new_v4()));
+            fs::write(&tmp, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+            let res = check_config_with_singbox(&bin, &tmp);
+            let _ = fs::remove_file(&tmp);
+            assert!(res.is_ok(), "{res:?}");
+        }
+        // The engine's own sandbox may dial the Clash port.
+        assert!(extract_singbox_sandbox_spec(&cfg).jump_ports.contains(&normal_clash_port(&st)));
     }
 
     #[test]
@@ -5105,6 +5491,58 @@ mod tests {
             let res = check_config_with_singbox(&bin, &tmp);
             let _ = fs::remove_file(&tmp);
             assert!(res.is_ok(), "sing-box check rejected {label} config: {res:?}");
+        }
+    }
+
+    /// Ports of other providers must not reach Claude (it would link accounts sharing a node).
+    #[test]
+    fn test_non_claude_ports_reject_claude_domains() {
+        let a = test_vless_reality("203.0.113.60");
+        let mut st = hardened_test_state(vec![a.clone()], &[("a", &a.id, 12091)]);
+        st.service_accounts.push(crate::models::ServiceAccount {
+            id: "ag".into(),
+            provider: ServiceProvider::Antigravity,
+            name: "AG".into(),
+            note: None,
+            email_masked: None,
+            email_hash: None,
+            node_id: Some(a.id.clone()),
+            local_port: Some(12092),
+            timezone: None,
+            chrome_profile_dir: None,
+            created_at: String::new(),
+        });
+        st.antigravity.active_account_id = Some("ag".into());
+        st.antigravity.gateway_port = Some(12093);
+        let cfg = build_multi_account_config(&st, None).unwrap();
+        assert!(verify_fail_closed(&cfg), "{cfg}");
+
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        let block = rules
+            .iter()
+            .position(|r| {
+                r["domain_suffix"]
+                    .as_array()
+                    .is_some_and(|d| d.iter().any(|x| x == "claude.ai"))
+            })
+            .expect("claude reject rule");
+        assert_eq!(rules[block]["action"], "reject");
+        // Only the other provider's ports, never the Claude account's.
+        assert_eq!(
+            rules[block]["inbound"],
+            serde_json::json!(["in-antigravity-gateway", "in-svc-ag"])
+        );
+        // Must come before every route rule, or the traffic is already gone.
+        assert!(rules.iter().position(|r| r["action"] == "route").unwrap() > block);
+
+        let bin = crate::storage::home_dir()
+            .join("Library/Application Support/ClaudeProxyHub/bin/sing-box");
+        if bin.is_file() {
+            let tmp = std::env::temp_dir().join(format!("hub-check-svc-{}.json", Uuid::new_v4()));
+            fs::write(&tmp, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+            let res = check_config_with_singbox(&bin, &tmp);
+            let _ = fs::remove_file(&tmp);
+            assert!(res.is_ok(), "sing-box check rejected config: {res:?}");
         }
     }
 
