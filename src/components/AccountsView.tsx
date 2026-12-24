@@ -1,6 +1,8 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  ArrowDownCircle,
+  ArrowUpCircle,
   Copy,
   FileSearch,
   Globe,
@@ -26,11 +28,16 @@ import type {
   AppState,
   BrowserMode,
   EngineStatus,
+  HardwareSlot,
+  HardwareSlotComponentKey,
+  HardwareSlotSelfTestReport,
+  HardwareSlotsOverview,
   MagpieBridgeStatus,
   MagpieDiscoveredAccount,
   MultiAccountAuditReport,
   PendingLoginUrl,
 } from "../types";
+import { HardwareSlotsSection } from "./HardwareSlotsSection";
 import { NetCoffeeInlineBadges, NetCoffeeReportModal } from "./NetCoffeeReportModal";
 
 interface Props {
@@ -99,6 +106,43 @@ interface Props {
   onDeleteCheckerSite: (siteId: string) => Promise<void>;
   onCopyText: (text: string, label: string) => void;
   onGoToNodes: () => void;
+  hardwareSlotsOverview: HardwareSlotsOverview | null;
+  onPrepareHardwareSlotComponent: (
+    component: HardwareSlotComponentKey,
+    downloadProxy?: string | null
+  ) => Promise<void>;
+  onCreateHardwareSlot: (input: {
+    name: string;
+    alias: string;
+    nodeId: string;
+    timezone?: string | null;
+    browserMode?: BrowserMode;
+    joinUnifiedGroup?: boolean;
+    hideSingleProvider?: boolean;
+    startImmediately?: boolean;
+    cpus?: number | null;
+    memoryMb?: number | null;
+  }) => Promise<void>;
+  onUpgradeMagpieToHardwareSlot: (dirHash: string) => Promise<void>;
+  onSwitchHardwareSlotMode: (slotId: string, enabled: boolean) => Promise<void>;
+  onDowngradeAllHardwareSlots: () => Promise<void>;
+  onUpdateHardwareSlot: (input: {
+    id: string;
+    name: string;
+    nodeId: string | null;
+    timezone: string | null;
+    browserMode: BrowserMode;
+    joinUnifiedGroup: boolean;
+    hideSingleProvider: boolean;
+    cpus?: number | null;
+    memoryMb?: number | null;
+  }) => Promise<void>;
+  onRegenerateHardwareSlotFingerprint: (slotId: string) => Promise<void>;
+  onDeleteHardwareSlot: (slotId: string) => Promise<void>;
+  onLaunchHardwareSlotSignin: (slotId: string) => Promise<void>;
+  onOpenHardwareSlotBrowser: (slotId: string, url?: string | null) => Promise<void>;
+  onSelfTestHardwareSlot: (slotId: string) => Promise<HardwareSlotSelfTestReport>;
+  onSyncHardwareSlotMagpie: (slotId: string) => Promise<void>;
 }
 
 export const AccountsView: React.FC<Props> = ({
@@ -135,6 +179,19 @@ export const AccountsView: React.FC<Props> = ({
   onDeleteCheckerSite,
   onCopyText,
   onGoToNodes,
+  hardwareSlotsOverview,
+  onPrepareHardwareSlotComponent,
+  onCreateHardwareSlot,
+  onUpgradeMagpieToHardwareSlot,
+  onSwitchHardwareSlotMode,
+  onDowngradeAllHardwareSlots,
+  onUpdateHardwareSlot,
+  onRegenerateHardwareSlotFingerprint,
+  onDeleteHardwareSlot,
+  onLaunchHardwareSlotSignin,
+  onOpenHardwareSlotBrowser,
+  onSelfTestHardwareSlot,
+  onSyncHardwareSlotMagpie,
 }) => {
   const [engineBusy, setEngineBusy] = useState(false);
   const [autostartBusy, setAutostartBusy] = useState(false);
@@ -189,6 +246,33 @@ export const AccountsView: React.FC<Props> = ({
   const [signinTimezone, setSigninTimezone] = useState("");
   const [signinSubmitting, setSigninSubmitting] = useState(false);
 
+  useEffect(() => {
+    if (!modalOpen && !magpieSigninOpen && !pendingSwapGuard) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (pendingSwapGuard && !swapBusy) {
+        setPendingSwapGuard(null);
+      } else if (magpieSigninOpen && !signinSubmitting) {
+        setMagpieSigninOpen(false);
+      } else if (modalOpen && !submitting) {
+        setModalOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [modalOpen, magpieSigninOpen, pendingSwapGuard, submitting, signinSubmitting, swapBusy]);
+  const [hwComponentsSignal, setHwComponentsSignal] = useState(0);
+
+  const slotByMagpieDirHash = useMemo(() => {
+    const m = new Map<string, HardwareSlot>();
+    for (const s of state.hardwareSlots ?? []) {
+      if (s.sourceMagpieDirHash) {
+        m.set(s.sourceMagpieDirHash, s);
+      }
+    }
+    return m;
+  }, [state.hardwareSlots]);
+
   const runtimeMap = useMemo(() => {
     const m = new Map<string, AccountRuntimeInfo>();
     for (const r of runtime) m.set(r.accountId, r);
@@ -215,8 +299,29 @@ export const AccountsView: React.FC<Props> = ({
         m.set(mb.nodeId, list);
       }
     }
+    for (const s of state.hardwareSlots ?? []) {
+      if (s.enabled && s.nodeId) {
+        const list = m.get(s.nodeId) ?? [];
+        list.push(`硬件槽 ${s.name}`);
+        m.set(s.nodeId, list);
+      }
+    }
     return m;
-  }, [state.accounts, magpieBridge?.accounts]);
+  }, [state.accounts, magpieBridge?.accounts, state.hardwareSlots]);
+
+  // Cross-platform shared usage (Antigravity / future OpenAI — NOT a conflict with Claude!)
+  const otherProviderUsageMap = useMemo(() => {
+    const m = new Map<string, string[]>();
+    for (const sa of state.serviceAccounts ?? []) {
+      if (sa.provider !== "claude" && sa.nodeId) {
+        const list = m.get(sa.nodeId) ?? [];
+        const pLabel = sa.provider === "antigravity" ? "Antigravity" : "OpenAI";
+        list.push(`${pLabel} · ${sa.name}`);
+        m.set(sa.nodeId, list);
+      }
+    }
+    return m;
+  }, [state.serviceAccounts]);
 
   const openCreateModal = () => {
     setEditing(null);
@@ -428,6 +533,7 @@ export const AccountsView: React.FC<Props> = ({
     officialAccounts.some((a) => a.nodeId) ||
     (state.magpieBindings?.some((b) => b.nodeId) ?? false) ||
     (magpieBridge?.accounts.some((a) => a.nodeId) ?? false) ||
+    (state.serviceAccounts?.some((a) => a.nodeId) ?? false) ||
     state.nodes.some((n) => n.localSocksEnabled && n.localSocksPort !== null);
   const reportNode = reportNodeId ? nodeMap.get(reportNodeId) ?? null : null;
 
@@ -934,11 +1040,13 @@ export const AccountsView: React.FC<Props> = ({
                 const node = mb.nodeId ? nodeMap.get(mb.nodeId) : undefined;
                 const hasConflict = mb.ipConflictWith.length > 0;
                 const selfLabel = `Magpie ${mb.emailMasked}`;
+                const linkedSlot = slotByMagpieDirHash.get(mb.dirHash);
+                const linkedSlotLabel = linkedSlot ? `硬件槽 ${linkedSlot.name}` : null;
                 return (
                   <div key={mb.dirHash} className="px-4 py-3.5 space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div className="min-w-0">
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
                           <span
                             className={`w-2 h-2 rounded-full shrink-0 ${
                               mb.lapsed
@@ -956,6 +1064,11 @@ export const AccountsView: React.FC<Props> = ({
                           {mb.plan && (
                             <span className="text-[11px] font-medium text-[#86868b] uppercase">
                               {mb.plan}
+                            </span>
+                          )}
+                          {linkedSlot?.enabled && (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10.5px] font-medium">
+                              硬件槽
                             </span>
                           )}
                         </div>
@@ -995,6 +1108,17 @@ export const AccountsView: React.FC<Props> = ({
                               </span>
                             </>
                           )}
+                          {(mb.sharedWithOtherProviders?.length ?? 0) > 0 && (
+                            <>
+                              <span>·</span>
+                              <span
+                                className="inline-flex items-center px-1.5 py-0.2 rounded bg-violet-50 text-violet-700 text-[11px] font-medium"
+                                title="跨平台账号共用同一 IP 完全允许，互不冲突"
+                              >
+                                跨平台共用：{mb.sharedWithOtherProviders!.join(" / ")}
+                              </span>
+                            </>
+                          )}
                         </div>
                       </div>
 
@@ -1009,10 +1133,16 @@ export const AccountsView: React.FC<Props> = ({
                             <option value="">未绑定 IP（拒启）</option>
                             {state.nodes.map((n) => {
                               const usedBy = (nodeUsageMap.get(n.id) ?? []).filter(
-                                (u) => u !== selfLabel
+                                (u) => u !== selfLabel && u !== linkedSlotLabel
                               );
+                              const otherUsed = otherProviderUsageMap.get(n.id) ?? [];
                               const ipLabel = n.lastProbe?.exitIp ? ` · ${n.lastProbe.exitIp}` : "";
-                              const warn = usedBy.length > 0 ? " ⚠️共用" : "";
+                              const warn =
+                                usedBy.length > 0
+                                  ? " ⚠️Claude冲突"
+                                  : otherUsed.length > 0
+                                  ? " · 跨平台可共用"
+                                  : "";
                               return (
                                 <option key={n.id} value={n.id}>
                                   {n.name}
@@ -1022,6 +1152,66 @@ export const AccountsView: React.FC<Props> = ({
                               );
                             })}
                           </select>
+                          {linkedSlot?.enabled ? (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                setMagpieBusy(`hw-down-${mb.dirHash}`);
+                                try {
+                                  await onSwitchHardwareSlotMode(linkedSlot.id, false);
+                                } finally {
+                                  setMagpieBusy(null);
+                                }
+                              }}
+                              disabled={magpieBusy !== null}
+                              className="btn-press inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 text-[11.5px] font-medium disabled:opacity-50"
+                              title="一键降级回本机模式（保留硬件指纹与槽内数据）"
+                            >
+                              {magpieBusy === `hw-down-${mb.dirHash}` ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <ArrowDownCircle className="w-3 h-3" />
+                              )}
+                              降级
+                            </button>
+                          ) : mb.nodeId ? (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                if (
+                                  hardwareSlotsOverview &&
+                                  !hardwareSlotsOverview.components.allReady
+                                ) {
+                                  setHwComponentsSignal((n) => n + 1);
+                                  document
+                                    .getElementById("hardware-slots-section")
+                                    ?.scrollIntoView({ behavior: "smooth", block: "start" });
+                                  return;
+                                }
+                                setMagpieBusy(`hw-up-${mb.dirHash}`);
+                                try {
+                                  await onUpgradeMagpieToHardwareSlot(mb.dirHash);
+                                } finally {
+                                  setMagpieBusy(null);
+                                }
+                              }}
+                              disabled={magpieBusy !== null}
+                              className="btn-press inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-black/[0.04] hover:bg-black/[0.08] text-[#424245] text-[11.5px] font-medium disabled:opacity-50"
+                              title={
+                                hardwareSlotsOverview &&
+                                !hardwareSlotsOverview.components.allReady
+                                  ? "需先下载/准备硬件槽组件（点击展开组件准备）"
+                                  : "一键切换至独立硬件隔离槽（随时可无损降级回本机）"
+                              }
+                            >
+                              {magpieBusy === `hw-up-${mb.dirHash}` ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <ArrowUpCircle className="w-3 h-3" />
+                              )}
+                              {linkedSlot ? "切回硬件槽" : "硬件槽"}
+                            </button>
+                          ) : null}
                           {node && (
                             <button
                               type="button"
@@ -1061,6 +1251,28 @@ export const AccountsView: React.FC<Props> = ({
           </div>
         </section>
       )}
+
+      {/* ==================== SECTION 1.5: Advanced Hardware Isolation Slots ==================== */}
+      <HardwareSlotsSection
+        state={state}
+        overview={hardwareSlotsOverview}
+        magpieBridge={magpieBridge}
+        componentsPanelSignal={hwComponentsSignal}
+        onPrepareComponent={onPrepareHardwareSlotComponent}
+        onCreateSlot={onCreateHardwareSlot}
+        onSwitchSlotMode={onSwitchHardwareSlotMode}
+        onDowngradeAllSlots={onDowngradeAllHardwareSlots}
+        onUpdateSlot={onUpdateHardwareSlot}
+        onRegenerateFingerprint={onRegenerateHardwareSlotFingerprint}
+        onDeleteSlot={onDeleteHardwareSlot}
+        onLaunchSignin={onLaunchHardwareSlotSignin}
+        onOpenBrowser={onOpenHardwareSlotBrowser}
+        onSelfTestSlot={onSelfTestHardwareSlot}
+        onSyncMagpie={onSyncHardwareSlotMagpie}
+        onOpenNodeReport={(nid) => setReportNodeId(nid)}
+        onCopyText={onCopyText}
+        onGoToNodes={onGoToNodes}
+      />
 
       {/* ==================== SECTION 2: Standalone Official Accounts ==================== */}
       <section className="space-y-2.5">
@@ -1161,6 +1373,17 @@ export const AccountsView: React.FC<Props> = ({
                             <span className="text-sky-700">运行中 {activeCount}</span>
                           </>
                         )}
+                        {(rt?.sharedWithOtherProviders?.length ?? 0) > 0 && (
+                          <>
+                            <span>·</span>
+                            <span
+                              className="inline-flex items-center px-1.5 py-0.2 rounded bg-violet-50 text-violet-700 text-[11px] font-medium"
+                              title="跨平台账号共用同一 IP 完全允许，互不冲突"
+                            >
+                              跨平台共用：{rt!.sharedWithOtherProviders!.join(" / ")}
+                            </span>
+                          </>
+                        )}
                       </div>
                     </div>
 
@@ -1175,12 +1398,17 @@ export const AccountsView: React.FC<Props> = ({
                           const usedBy = (nodeUsageMap.get(n.id) ?? []).filter(
                             (u) => u !== acc.name
                           );
+                          const otherUsed = otherProviderUsageMap.get(n.id) ?? [];
                           const ipLabel = n.lastProbe?.exitIp ? ` · ${n.lastProbe.exitIp}` : "";
                           return (
                             <option key={n.id} value={n.id}>
                               {n.name}
                               {ipLabel}
-                              {usedBy.length > 0 ? " ⚠️共用" : ""}
+                              {usedBy.length > 0
+                                ? " ⚠️Claude冲突"
+                                : otherUsed.length > 0
+                                ? " · 跨平台可共用"
+                                : ""}
                             </option>
                           );
                         })}
@@ -1276,7 +1504,12 @@ export const AccountsView: React.FC<Props> = ({
 
       {/* Safe IP-Swap Guardrail Modal */}
       {pendingSwapGuard && (
-        <div className="fixed inset-0 z-50 bg-black/25 backdrop-blur-[2px] flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 z-50 bg-black/25 backdrop-blur-[2px] flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !swapBusy) setPendingSwapGuard(null);
+          }}
+        >
           <div className="mac-card modal-enter w-full max-w-md rounded-2xl p-5 space-y-4">
             <div className="flex items-start gap-3">
               <div className="p-2 rounded-xl bg-amber-50 text-amber-600 shrink-0">
@@ -1327,7 +1560,12 @@ export const AccountsView: React.FC<Props> = ({
 
       {/* Safe Magpie Sign-In Modal */}
       {magpieSigninOpen && (
-        <div className="fixed inset-0 z-50 bg-black/25 backdrop-blur-[2px] flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 z-50 bg-black/25 backdrop-blur-[2px] flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !signinSubmitting) setMagpieSigninOpen(false);
+          }}
+        >
           <div className="mac-card modal-enter w-full max-w-md rounded-2xl p-5 space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="text-[15.5px] font-semibold text-[#1d1d1f]">
@@ -1366,12 +1604,17 @@ export const AccountsView: React.FC<Props> = ({
                   <option value="">-- 选择独立 IP 节点 --</option>
                   {state.nodes.map((n) => {
                     const usedBy = nodeUsageMap.get(n.id) ?? [];
+                    const otherUsed = otherProviderUsageMap.get(n.id) ?? [];
                     const ipLabel = n.lastProbe?.exitIp ? ` · ${n.lastProbe.exitIp}` : "";
                     return (
                       <option key={n.id} value={n.id}>
                         {n.name}
                         {ipLabel}
-                        {usedBy.length > 0 ? ` ⚠️已被 ${usedBy.join(",")} 使用` : ""}
+                        {usedBy.length > 0
+                          ? ` ⚠️已被 Claude (${usedBy.join(",")}) 使用`
+                          : otherUsed.length > 0
+                          ? ` · 跨平台可共用（${otherUsed.join(" / ")} 在用）`
+                          : ""}
                       </option>
                     );
                   })}
@@ -1435,7 +1678,12 @@ export const AccountsView: React.FC<Props> = ({
 
       {/* Create / Edit Standalone Account Modal */}
       {modalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/25 backdrop-blur-[2px] flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 z-50 bg-black/25 backdrop-blur-[2px] flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !submitting) setModalOpen(false);
+          }}
+        >
           <div className="mac-card modal-enter w-full max-w-lg rounded-2xl p-5 space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="text-[15.5px] font-semibold text-[#1d1d1f]">
@@ -1504,10 +1752,15 @@ export const AccountsView: React.FC<Props> = ({
                     const usedBy = (nodeUsageMap.get(n.id) ?? []).filter(
                       (u) => u !== editing?.name
                     );
+                    const otherUsed = otherProviderUsageMap.get(n.id) ?? [];
                     return (
                       <option key={n.id} value={n.id}>
                         {n.name} ({n.protocol === "socks" ? "SOCKS5" : n.protocol.toUpperCase()})
-                        {usedBy.length > 0 ? ` ⚠️ 已被 ${usedBy.join(",")} 使用` : ""}
+                        {usedBy.length > 0
+                          ? ` ⚠️ 已被 Claude (${usedBy.join(",")}) 使用`
+                          : otherUsed.length > 0
+                          ? ` · 跨平台可共用（${otherUsed.join(" / ")} 在用）`
+                          : ""}
                       </option>
                     );
                   })}

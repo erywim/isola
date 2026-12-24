@@ -1,6 +1,7 @@
 export type Protocol = "vless" | "vmess" | "http" | "socks";
 export type BrowserMode = "isolated_chrome" | "copy_url";
 export type AccountKind = "magpie" | "official";
+export type ServiceProvider = "claude" | "antigravity" | "openai";
 export type CheckStatus = "ok" | "warning" | "missing";
 
 export interface CustomCheckerSite {
@@ -209,6 +210,104 @@ export interface MagpieSigninSlotStatus {
   remainingSecs: number;
 }
 
+export interface ServiceAccount {
+  id: string;
+  provider: ServiceProvider;
+  name: string;
+  note: string | null;
+  emailMasked?: string | null;
+  emailHash?: string | null;
+  nodeId: string | null;
+  localPort: number | null;
+  timezone: string | null;
+  chromeProfileDir: string | null;
+  createdAt: string;
+}
+
+export interface DiscoveredAntigravityLogin {
+  emailMasked: string;
+  emailHash: string;
+  sources: string[];
+  authMethod: string | null;
+  cliModel: string | null;
+  matchedAccountId: string | null;
+}
+
+export interface DiscoveredClashAgProxy {
+  name: string;
+  protocol: string;
+  server: string;
+  serverPort: number;
+  dialerProxy: string | null;
+  matchedHubNodeId: string | null;
+  matchedHubNodeName: string | null;
+  matchedExitIp: string | null;
+  isCurrentClashSelection: boolean;
+}
+
+export interface ExistingAntigravityDiscovery {
+  detected: boolean;
+  logins: DiscoveredAntigravityLogin[];
+  legacyClashConfigDetected: boolean;
+  legacyClashCurrentProxy: string | null;
+  currentMatchedHubNodeId: string | null;
+  currentMatchedHubNodeName: string | null;
+  currentMatchedExitIp: string | null;
+  currentClashDialerProxy: string | null;
+  clashProxies: DiscoveredClashAgProxy[];
+  unimportedClashNodeCount: number;
+  existingClashRules: string[];
+  switchScriptDetected: boolean;
+  needsAdoption: boolean;
+  summary: string;
+}
+
+export interface AntigravityRoutingConfig {
+  activeAccountId: string | null;
+  gatewayPort: number | null;
+  clashRoutingEnabled: boolean;
+  extraProcessNames: string[];
+}
+
+export interface ServiceAccountRuntimeInfo {
+  accountId: string;
+  provider: ServiceProvider;
+  portListening: boolean;
+  isActive: boolean;
+  ipConflictWith: string[];
+  sharedWithOtherProviders: string[];
+  activeChromePids: number[];
+}
+
+export interface AntigravityClashStatus {
+  clashVergeDetected: boolean;
+  clashVergeRunning: boolean;
+  clashRoutingEnabled: boolean;
+  gatewayPort: number | null;
+  gatewayListening: boolean;
+  activeAccountId: string | null;
+  activeAccountName: string | null;
+  activeNodeName: string | null;
+  activeExitIp: string | null;
+  scriptInjected: boolean;
+  injectedScriptCount: number;
+  totalScriptCount: number;
+  runtimeEffective: boolean;
+  clashMode: string;
+  findProcessMode: string | null;
+  tunEnabled: boolean | null;
+  mihomoGroupNow: string | null;
+  mihomoGroupAll: string[];
+  mihomoApiReachable: boolean;
+  runningDesktopPids: number[];
+  runningCliPids: number[];
+  antigravityAppInstalled: boolean;
+  agyCliInstalled: boolean;
+  discovery?: ExistingAntigravityDiscovery;
+  detail: string;
+  checkedAt: string;
+}
+
 export interface MagpieDiscoveredAccount {
   dirHash: string;
   emailMasked: string;
@@ -228,6 +327,7 @@ export interface MagpieDiscoveredAccount {
   magpieCurrentProxy: string | null;
   activeClaudePids: number[];
   ipConflictWith: string[];
+  sharedWithOtherProviders?: string[];
 }
 
 export interface MagpieBridgeStatus {
@@ -259,6 +359,9 @@ export interface AppState {
   magpieBindings?: MagpieAccountBinding[];
   magpieAutoGuard?: boolean;
   magpieSigninSlot?: MagpieSigninSlot | null;
+  serviceAccounts?: ServiceAccount[];
+  antigravity?: AntigravityRoutingConfig;
+  hardwareSlots?: HardwareSlot[];
 }
 
 export interface AccountRuntimeInfo {
@@ -270,6 +373,7 @@ export interface AccountRuntimeInfo {
   cliCommand: string;
   wrapperInstalled: boolean;
   ipConflictWith: string[];
+  sharedWithOtherProviders?: string[];
   activeClaudePids: number[];
   activeChromePids: number[];
   mcpCount: number;
@@ -340,6 +444,14 @@ export interface EngineStatus {
   autoReassignedNotes: string[];
 }
 
+export interface GuardHealth {
+  pfOk: boolean;
+  pfDetail: string;
+  clashOk: boolean | null;
+  clashDetail: string | null;
+  warnings: string[];
+}
+
 export interface PreflightItem {
   id: string;
   title: string;
@@ -387,6 +499,33 @@ export interface FirewallLiveStatus {
   legacyRulesFileExists: boolean;
 }
 
+export interface PfGuardStatus {
+  daemonInstalled: boolean;
+  scriptInstalled: boolean;
+  statusFilePresent: boolean;
+  statusOk: boolean;
+  statusTs: number | null;
+  statusAgeSecs: number | null;
+  fresh: boolean;
+  pfEnabled: boolean;
+  anchorLoaded: boolean;
+  canaryRefused: boolean;
+  active: boolean;
+  detail: string;
+}
+
+export interface ClashGuardStatus {
+  vergeDetected: boolean;
+  vergeDir: string | null;
+  injected: boolean;
+  injectedScriptCount: number;
+  totalScriptCount: number;
+  runtimeConfigFound: boolean;
+  effective: boolean;
+  otherClashClient: string | null;
+  detail: string;
+}
+
 export interface PreflightReport {
   items: PreflightItem[];
   allCriticalReady: boolean;
@@ -420,6 +559,11 @@ export interface PreflightReport {
   unguardedShellCount: number;
   legacyNodesRemaining: number;
   firewall: FirewallLiveStatus;
+  pfGuard: PfGuardStatus;
+  clashGuard: ClashGuardStatus;
+  browserBrokerLoaded: boolean;
+  singboxSandboxActive: boolean;
+  singboxSandboxDetail: string;
 }
 
 export interface DiagnosticCheck {
@@ -477,5 +621,118 @@ export interface MultiAccountAuditReport {
   allKeychainsUnique: boolean;
   magpieIsolated: boolean;
   summary: string;
+  checkedAt: string;
+}
+
+export type HardwareSlotComponentKey =
+  | "docker"
+  | "start_docker"
+  | "singbox_linux"
+  | "magpie_linux"
+  | "claude_linux"
+  | "images"
+  | "all";
+
+export interface HardwareFingerprint {
+  machineId: string;
+  hostname: string;
+  macAddress: string;
+  linuxUser: string;
+  sysVendor: string;
+  productName: string;
+  boardVendor: string;
+  boardName: string;
+  biosVendor: string;
+  biosVersion: string;
+  biosDate: string;
+  productUuid: string;
+  productSerial: string;
+  cpus: number;
+  memoryMb: number;
+}
+
+export interface HardwareSlot {
+  id: string;
+  name: string;
+  alias: string;
+  nodeId: string | null;
+  gatewayPort: number | null;
+  subnetOctet: number;
+  timezone: string | null;
+  browserMode: BrowserMode;
+  fingerprint: HardwareFingerprint;
+  gatewayKey?: string;
+  magpieProviderId: string;
+  magpieGroupId: string | null;
+  hideSingleProvider: boolean;
+  sourceMagpieDirHash: string | null;
+  sourceMagpieEmail: string | null;
+  enabled: boolean;
+  createdAt: string;
+}
+
+export interface HardwareSlotComponentStatus {
+  dockerAppInstalled: boolean;
+  dockerCliPath: string | null;
+  dockerRunning: boolean;
+  dockerArch: string | null;
+  dockerVersion: string | null;
+  singboxLinuxReady: boolean;
+  singboxLinuxVersion: string | null;
+  magpieLinuxReady: boolean;
+  magpieLinuxVersion: string | null;
+  claudeLinuxReady: boolean;
+  claudeLinuxVersion: string | null;
+  egressImageReady: boolean;
+  slotImageReady: boolean;
+  allReady: boolean;
+  downloadProxyHint: string | null;
+  anthropicProxyReady: boolean;
+}
+
+export interface HardwareSlotRuntime {
+  slotId: string;
+  enabled: boolean;
+  egressRunning: boolean;
+  slotRunning: boolean;
+  networkInternalVerified: boolean;
+  gatewayListening: boolean;
+  magpieRegistered: boolean;
+  magpieGroupJoined: boolean;
+  loggedIn: boolean;
+  loggedInEmailMasked: string | null;
+  nodeName: string | null;
+  exitIp: string | null;
+  ipConflictWith: string[];
+  sharedWithOtherProviders: string[];
+  detail: string;
+}
+
+export interface HardwareSlotSelfTestReport {
+  slotId: string;
+  ok: boolean;
+  directEgressBlocked: boolean;
+  proxiedExitIp: string | null;
+  expectedExitIp: string | null;
+  telemetryBlocked: boolean;
+  machineIdVerified: boolean;
+  hostnameVerified: boolean;
+  macVerified: boolean;
+  dmiVerified: boolean;
+  gatewayHealthy: boolean;
+  observedMachineId: string | null;
+  observedHostname: string | null;
+  observedMac: string | null;
+  summary: string;
+  checkedAt: string;
+}
+
+export interface HardwareSlotsOverview {
+  components: HardwareSlotComponentStatus;
+  slots: HardwareSlotRuntime[];
+  activeCount: number;
+  totalCount: number;
+  hostMagpieInstalled: boolean;
+  hostMagpieRunning: boolean;
   checkedAt: string;
 }

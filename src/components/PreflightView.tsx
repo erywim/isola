@@ -28,6 +28,9 @@ interface Props {
     clashPort?: number | null
   ) => Promise<ActionFeedback>;
   onGoToAccounts: () => void;
+  antigravityNeedsAdoption?: boolean;
+  antigravityDiscoverySummary?: string | null;
+  onGoToAntigravity?: () => void;
 }
 
 export const PreflightView: React.FC<Props> = ({
@@ -39,12 +42,16 @@ export const PreflightView: React.FC<Props> = ({
   onImportLegacy,
   onQuickSetupNode,
   onGoToAccounts,
+  antigravityNeedsAdoption = false,
+  antigravityDiscoverySummary = null,
+  onGoToAntigravity,
 }) => {
   const [mode, setMode] = useState<"wizard" | "detail">("wizard");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [downloadProxy, setDownloadProxy] = useState("");
   const [proxyTouched, setProxyTouched] = useState(false);
+  const [step2Open, setStep2Open] = useState(false);
   const [step3Open, setStep3Open] = useState(false);
 
   const [quickLink, setQuickLink] = useState("");
@@ -57,14 +64,14 @@ export const PreflightView: React.FC<Props> = ({
 
   useEffect(() => {
     if (!preflight) return;
+    const clashNeedsWait =
+      Boolean(preflight.clashGuard?.vergeDetected) && !preflight.clashGuard?.effective;
     const waiting =
-      (preflight.luluInstalled && !preflight.luluExtensionActive) ||
-      preflight.firewall?.luluDisabled === true ||
+      !preflight.pfGuard?.active ||
+      clashNeedsWait ||
+      !preflight.browserBrokerLoaded ||
       !preflight.claudeCliInstalled ||
-      engine?.autostartDisabledBySystem === true ||
-      (preflight.luluExtensionActive &&
-        !preflight.luluRulesActive &&
-        preflight.luluRulesGenerated);
+      engine?.autostartDisabledBySystem === true;
     if (!waiting) return;
     const timer = setInterval(() => {
       void onRefresh();
@@ -118,21 +125,17 @@ export const PreflightView: React.FC<Props> = ({
 
   const hasBoundNode = (state?.nodes.length ?? 0) > 0;
   const step1Done = Boolean(preflight?.singboxReady && hasBoundNode && engine?.running);
-  const step2Done = Boolean(
-    preflight?.luluInstalled &&
-      preflight?.luluExtensionActive &&
-      preflight?.firewall?.luluDisabled !== true
-  );
+  const pfOk = Boolean(preflight?.pfGuard?.active);
+  const clashVergeDetected = Boolean(preflight?.clashGuard?.vergeDetected);
+  const clashOk = !clashVergeDetected || Boolean(preflight?.clashGuard?.effective);
+  const brokerOk = Boolean(preflight?.browserBrokerLoaded);
+  const sbSandboxOk = Boolean(preflight?.singboxSandboxActive);
+  const step2Done = Boolean(pfOk && clashOk && brokerOk && (!engine?.running || sbSandboxOk));
   const step3Done = Boolean(
     preflight?.claudeCliInstalled &&
       preflight?.shellPathReady &&
-      preflight?.luluRulesActive &&
       (preflight?.unguardedShellCount ?? 0) === 0 &&
       preflight?.shimInstalled
-  );
-  const fw = preflight?.firewall;
-  const passiveModeDanger = Boolean(
-    fw?.luluPassiveMode === true && fw?.luluRulesReadable && !fw?.claudePublicBlocked
   );
 
   return (
@@ -260,6 +263,25 @@ export const PreflightView: React.FC<Props> = ({
         </div>
       )}
 
+      {/* Compact Existing Antigravity Setup Adoption Strip */}
+      {antigravityNeedsAdoption && onGoToAntigravity && (
+        <div className="rounded-xl px-4 py-2.5 bg-white border border-black/[0.06] flex flex-wrap items-center justify-between gap-3 text-[12.5px]">
+          <div className="flex items-center gap-2 text-[#515154] min-w-0 flex-1">
+            <Sparkles className="w-4 h-4 text-[#0071e3] shrink-0" />
+            <span className="truncate">
+              检测到本机已有 Antigravity 账号与配置
+              {antigravityDiscoverySummary ? ` · ${antigravityDiscoverySummary}` : ""}
+            </span>
+          </div>
+          <button
+            onClick={onGoToAntigravity}
+            className="btn-press inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-[#0071e3] text-white text-[12px] font-medium shrink-0"
+          >
+            去接管 <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* ==================== MODE A: CALM 4-STEP WIZARD ==================== */}
       {mode === "wizard" ? (
         <div className="mac-card rounded-2xl overflow-hidden divide-y divide-black/[0.06]">
@@ -300,7 +322,7 @@ export const PreflightView: React.FC<Props> = ({
                   </button>
                 ) : hasBoundNode && !engine?.running ? (
                   <div className="flex items-center justify-between gap-3 text-[12.5px] text-[#6e6e73]">
-                    <span>已有 {state?.nodes.length} 个节点，前往「账号与 IP」启动代理引擎即可。</span>
+                    <span>已有 {state?.nodes.length} 个节点，前往「Claude 配置」或「Antigravity 配置」启动代理引擎即可。</span>
                     <button
                       onClick={onGoToAccounts}
                       className="btn-press inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-[#0071e3] text-white text-[12px] font-medium shrink-0"
@@ -347,10 +369,14 @@ export const PreflightView: React.FC<Props> = ({
             )}
           </div>
 
-          {/* STEP 2 */}
+          {/* STEP 2: Built-in Kernel Guards (L2 pf + L3 Clash + L4 sing-box sandbox + broker) */}
           <div className="px-4 py-3.5 space-y-2.5">
             <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => setStep2Open((v) => !v)}
+                className="flex items-center gap-3 text-left"
+              >
                 <span
                   className={`w-6 h-6 rounded-full flex items-center justify-center text-[12px] font-semibold shrink-0 ${
                     step2Done
@@ -363,62 +389,153 @@ export const PreflightView: React.FC<Props> = ({
                   {step2Done ? "✓" : "2"}
                 </span>
                 <span className="text-[14px] font-medium text-[#1d1d1f]">
-                  系统防火墙（LuLu）
+                  内置内核物理防护（免第三方防火墙）
                 </span>
-              </div>
-              {step2Done && (
-                <span className="text-[12px] text-emerald-700 font-medium">
-                  {fw?.extensionKind === "little_snitch" && !fw?.luluAppInstalled
-                    ? "Little Snitch 已生效"
-                    : "已生效"}
-                </span>
-              )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setStep2Open((v) => !v)}
+                className="inline-flex items-center gap-1 text-[12px] font-medium text-[#6e6e73]"
+              >
+                {step2Done ? (
+                  <span className="text-emerald-700">已生效</span>
+                ) : (
+                  <span>待启用</span>
+                )}
+                <ChevronDown
+                  className={`w-3.5 h-3.5 transition-transform ${
+                    !step2Done || step2Open ? "rotate-180" : ""
+                  }`}
+                />
+              </button>
             </div>
 
-            {passiveModeDanger && (
-              <div className="ml-9 rounded-lg px-3 py-2 bg-rose-50 text-[12px] text-rose-800">
-                LuLu 处于被动模式但尚未导入 claude 阻断规则，请先完成第 3 步规则导入。
-              </div>
-            )}
-
-            {!step2Done && (
-              <div className="pl-9 flex flex-wrap items-center gap-2.5">
-                {fw?.luluDisabled === true ? (
-                  <button
-                    onClick={() => handleAction("open_lulu_activation")}
-                    disabled={busyId !== null}
-                    className="btn-press px-3.5 py-1.5 rounded-lg bg-rose-600 text-white text-[12.5px] font-medium"
-                  >
-                    LuLu 已暂停，点击重新启用
-                  </button>
-                ) : !preflight?.luluInstalled ? (
-                  <button
-                    onClick={() => handleAction("install_lulu")}
-                    disabled={busyId !== null}
-                    className="btn-press inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#0071e3] text-white text-[12.5px] font-medium disabled:opacity-50"
-                  >
-                    {busyId === "install_lulu" ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Download className="w-3.5 h-3.5" />
+            {(!step2Done || step2Open) && (
+              <div className="pl-9 divide-y divide-black/[0.05] text-[12.5px]">
+                {/* 2a. L2 pf guard */}
+                <div className="py-2 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-[#424245]">L2 系统级断网护栏 (pf)</div>
+                    {!pfOk && preflight?.pfGuard?.detail && (
+                      <div className="text-[11.5px] text-[#86868b] mt-0.5">
+                        {preflight.pfGuard.detail}
+                      </div>
                     )}
-                    {busyId === "install_lulu" ? "安装中..." : "一键安装 LuLu"}
-                  </button>
-                ) : (
-                  <>
+                  </div>
+                  {pfOk ? (
+                    <span className="text-emerald-700 shrink-0">内核拦截中</span>
+                  ) : (
                     <button
-                      onClick={() => handleAction("open_lulu_activation")}
+                      onClick={() =>
+                        handleAction(
+                          preflight?.pfGuard?.daemonInstalled
+                            ? "repair_pf_guard"
+                            : "install_pf_guard"
+                        )
+                      }
                       disabled={busyId !== null}
-                      className="btn-press px-3.5 py-1.5 rounded-lg bg-[#0071e3] text-white text-[12.5px] font-medium"
+                      className="btn-press px-2.5 py-1 rounded-lg bg-[#0071e3] text-white text-[12px] font-medium shrink-0 disabled:opacity-50"
                     >
-                      去系统设置开启扩展
+                      {busyId === "install_pf_guard" || busyId === "repair_pf_guard"
+                        ? "授权中..."
+                        : preflight?.pfGuard?.daemonInstalled
+                        ? "一键修复护栏"
+                        : "一键安装（输一次密码）"}
                     </button>
-                    <span className="inline-flex items-center gap-1 text-[12px] text-amber-700">
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      等待授权...
+                  )}
+                </div>
+
+                {/* 2b. L3 Clash guard */}
+                <div className="py-2 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-[#424245]">L3 Clash Claude 拦截规则</div>
+                    {(!clashOk || preflight?.clashGuard?.otherClashClient) &&
+                      preflight?.clashGuard?.detail && (
+                        <div
+                          className={`text-[11.5px] mt-0.5 ${
+                            !clashOk ? "text-rose-700" : "text-amber-700"
+                          }`}
+                        >
+                          {preflight.clashGuard.detail}
+                        </div>
+                      )}
+                  </div>
+                  {!clashVergeDetected ? (
+                    <span
+                      className={`shrink-0 ${
+                        preflight?.clashGuard?.otherClashClient
+                          ? "text-amber-700"
+                          : "text-emerald-700"
+                      }`}
+                    >
+                      {preflight?.clashGuard?.otherClashClient ? "需手动配置" : "无需配置"}
                     </span>
-                  </>
-                )}
+                  ) : clashOk ? (
+                    <span className="text-emerald-700 shrink-0">已生效（规则模式）</span>
+                  ) : (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        onClick={() => handleAction("apply_clash_guard")}
+                        disabled={busyId !== null}
+                        className="btn-press px-2 py-1 rounded-lg bg-black/[0.05] hover:bg-black/[0.09] text-[#424245] text-[12px] font-medium disabled:opacity-50"
+                      >
+                        {busyId === "apply_clash_guard" ? "写入中..." : "仅写入"}
+                      </button>
+                      <button
+                        onClick={() => handleAction("apply_and_restart_clash_guard")}
+                        disabled={busyId !== null}
+                        className="btn-press px-2.5 py-1 rounded-lg bg-[#0071e3] text-white text-[12px] font-medium disabled:opacity-50"
+                      >
+                        {busyId === "apply_and_restart_clash_guard"
+                          ? "重启 Clash 中..."
+                          : preflight?.clashGuard?.injected
+                          ? "一键重启 Clash 生效"
+                          : "一键写入并重启 Clash"}
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* 2c. L4 sing-box sandbox */}
+                <div className="py-2 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-[#424245]">L4 sing-box 内核网络沙箱 (sandbox-exec)</div>
+                    {!sbSandboxOk && preflight?.singboxSandboxDetail && (
+                      <div className="text-[11.5px] text-[#86868b] mt-0.5">
+                        {preflight.singboxSandboxDetail}
+                      </div>
+                    )}
+                  </div>
+                  {sbSandboxOk ? (
+                    <span className="text-emerald-700 shrink-0">已生效</span>
+                  ) : engine?.running ? (
+                    <button
+                      onClick={() => handleAction("reload_singbox_sandbox")}
+                      disabled={busyId !== null}
+                      className="btn-press px-2.5 py-1 rounded-lg bg-[#0071e3] text-white text-[12px] font-medium shrink-0 disabled:opacity-50"
+                    >
+                      {busyId === "reload_singbox_sandbox" ? "重载中..." : "重载并启用沙箱"}
+                    </button>
+                  ) : (
+                    <span className="text-[#86868b] shrink-0">启动引擎后自动启用</span>
+                  )}
+                </div>
+
+                {/* 2d. Browser broker */}
+                <div className="py-2 flex items-center justify-between gap-3">
+                  <span className="text-[#424245]">沙箱外浏览器中转 (LaunchAgent)</span>
+                  {brokerOk ? (
+                    <span className="text-emerald-700 shrink-0">已加载</span>
+                  ) : (
+                    <button
+                      onClick={() => handleAction("ensure_browser_broker")}
+                      disabled={busyId !== null}
+                      className="btn-press px-2.5 py-1 rounded-lg bg-[#0071e3] text-white text-[12px] font-medium shrink-0 disabled:opacity-50"
+                    >
+                      {busyId === "ensure_browser_broker" ? "注册中..." : "一键注册中转"}
+                    </button>
+                  )}
+                </div>
               </div>
             )}
           </div>
@@ -443,7 +560,7 @@ export const PreflightView: React.FC<Props> = ({
                   {step3Done ? "✓" : "3"}
                 </span>
                 <span className="text-[14px] font-medium text-[#1d1d1f]">
-                  CLI、隔离浏览器、LuLu 规则与垫片接管
+                  CLI、隔离浏览器、L1 沙箱垫片与后台常驻
                 </span>
               </button>
               <button
@@ -520,39 +637,7 @@ export const PreflightView: React.FC<Props> = ({
                   )}
                 </div>
 
-                {/* 3d. LuLu rules */}
-                <div className="py-2 flex items-center justify-between gap-3">
-                  <span className="text-[#424245]">LuLu 防漏规则</span>
-                  <div className="flex items-center gap-2">
-                    {preflight?.luluRulesActive && (
-                      <span className="text-emerald-700">
-                        {preflight.luluRulesHardened ? "已强化生效" : "已生效"}
-                      </span>
-                    )}
-                    {preflight?.luluRulesGenerated && !preflight?.luluRulesActive && (
-                      <button
-                        onClick={() => handleAction("copy_lulu_rules_path")}
-                        disabled={busyId !== null}
-                        className="btn-press px-2.5 py-1 rounded-lg bg-[#0071e3] text-white text-[12px] font-medium"
-                      >
-                        复制规则路径
-                      </button>
-                    )}
-                    <button
-                      onClick={() => handleAction("generate_and_reveal_lulu_rules")}
-                      disabled={busyId !== null || !preflight?.claudeCliInstalled}
-                      className={`btn-press px-2.5 py-1 rounded-lg text-[12px] font-medium disabled:opacity-40 ${
-                        !preflight?.luluRulesActive && !preflight?.luluRulesGenerated
-                          ? "bg-[#0071e3] text-white"
-                          : "bg-black/[0.05] text-[#424245]"
-                      }`}
-                    >
-                      {preflight?.luluRulesActive ? "更新规则" : "生成规则"}
-                    </button>
-                  </div>
-                </div>
-
-                {/* 3e. Shell proxy pollution */}
+                {/* 3d. Shell proxy pollution */}
                 <div className="py-2 flex items-center justify-between gap-3">
                   <span className="text-[#424245]">Shell 代理冲突</span>
                   {(preflight?.unguardedShellCount ?? 0) === 0 ? (
@@ -633,7 +718,7 @@ export const PreflightView: React.FC<Props> = ({
                 4
               </span>
               <span className="text-[14px] font-medium text-[#1d1d1f]">
-                前往「账号与 IP」绑定并开始使用
+                前往「Claude 配置」/「Antigravity 配置」绑定并开始使用
               </span>
             </div>
             <button
@@ -648,7 +733,7 @@ export const PreflightView: React.FC<Props> = ({
         /* ==================== MODE B: FULL CHECKLIST ==================== */
         <div className="space-y-4">
           <div className="flex items-center justify-between gap-3 px-1 text-[12px] text-[#6e6e73]">
-            <span>下载加速代理（仅用于下载 LuLu / Chrome，绝不用于 claude.ai）</span>
+            <span>下载加速代理（仅用于下载 sing-box / Chrome，绝不用于 claude.ai）</span>
             <input
               value={effectiveProxy}
               onChange={(e) => {
@@ -720,21 +805,23 @@ export const PreflightView: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Collapsible LuLu Manual Authorization Guide */}
+      {/* Collapsible Built-in 4-Layer Kernel Protection Guide */}
       <details className="rounded-xl px-4 py-2.5 bg-black/[0.025] text-[12px] text-[#6e6e73]">
         <summary className="cursor-pointer font-medium text-[#424245] select-none">
-          LuLu 防火墙手动授权说明
+          内置四层内核物理防泄露架构（免装 LuLu）
         </summary>
         <ol className="mt-2 space-y-1 list-decimal list-inside leading-relaxed">
           <li>
-            启用扩展：<strong>系统设置 → 通用 → 登录项与扩展 → 端点安全扩展</strong> 开启 LuLu。
+            <strong>L1 进程树内核沙箱 (sandbox-exec)</strong>：经垫片启动的 Claude 及全部 MCP / Bash 子进程只能连接当前账号专属本地端口，内核直接拒绝一切直连、DNS 与 Clash 本地端口。
           </li>
           <li>
-            导入规则：顶部菜单栏 <strong>LuLu → Rules → Import</strong>，按{" "}
-            <kbd className="px-1 py-0.5 rounded bg-black/[0.06] text-[11px]">⌘⇧G</kbd> 粘贴规则路径。
+            <strong>L2 系统级断网护栏 (pf)</strong>：root 守护进程常驻拦截本机所有进程直连 Anthropic 官方 IP 段，即使绕过垫片也无法直连。
           </li>
           <li>
-            确认 <code className="font-mono">claude</code> 的 <code className="font-mono">*:* Block</code> 规则生效后，再考虑开启被动模式。
+            <strong>L3 Clash 拦截规则</strong>：在 Clash Verge 置顶 REJECT 全部 Claude / Anthropic 域名，启动前自动校验是否处于「规则模式」，防止误切全局模式泄露。
+          </li>
+          <li>
+            <strong>L4 sing-box 内核网络沙箱 (sandbox-exec)</strong>：代理引擎自身同样运行在内核网络沙箱内，全跳板模式下零公网直连与零本机 DNS，仅放行已配置端口。
           </li>
         </ol>
       </details>

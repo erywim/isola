@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Activity,
   Copy,
@@ -315,25 +315,55 @@ export const NodesView: React.FC<Props> = ({
   const [editSocksEnabled, setEditSocksEnabled] = useState(false);
   const [editSocksPort, setEditSocksPort] = useState("");
 
-  // Map nodeId -> bound account labels (both standalone & Magpie)
+  useEffect(() => {
+    if (!editing) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setEditing(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [editing]);
+
+  // Map nodeId -> structured per-provider occupancy badges (Claude / Antigravity / future OpenAI)
   const boundMap = useMemo(() => {
-    const m = new Map<string, string[]>();
+    const m = new Map<
+      string,
+      { provider: "claude" | "antigravity" | "openai"; label: string; active?: boolean }[]
+    >();
     for (const acc of state.accounts) {
       if (acc.kind === "official" && acc.nodeId) {
         const list = m.get(acc.nodeId) ?? [];
-        list.push(acc.name);
+        list.push({ provider: "claude", label: `Claude · ${acc.name}` });
         m.set(acc.nodeId, list);
       }
     }
     for (const b of state.magpieBindings ?? []) {
       if (b.nodeId) {
         const list = m.get(b.nodeId) ?? [];
-        list.push(b.label);
+        list.push({ provider: "claude", label: `Claude · ${b.label}` });
         m.set(b.nodeId, list);
       }
     }
+    const activeAgId = state.antigravity?.activeAccountId;
+    for (const sa of state.serviceAccounts ?? []) {
+      if (sa.nodeId) {
+        const list = m.get(sa.nodeId) ?? [];
+        const pLabel =
+          sa.provider === "antigravity"
+            ? "Antigravity"
+            : sa.provider === "openai"
+            ? "OpenAI"
+            : "Claude";
+        list.push({
+          provider: sa.provider,
+          label: `${pLabel} · ${sa.name}`,
+          active: sa.provider === "antigravity" && sa.id === activeAgId,
+        });
+        m.set(sa.nodeId, list);
+      }
+    }
     return m;
-  }, [state.accounts, state.magpieBindings]);
+  }, [state.accounts, state.magpieBindings, state.serviceAccounts, state.antigravity?.activeAccountId]);
 
   // Live listening status for dedicated node SOCKS5 ports
   const socksListeningMap = useMemo(() => {
@@ -863,7 +893,7 @@ export const NodesView: React.FC<Props> = ({
       ) : (
         <div className="mac-card rounded-2xl overflow-hidden divide-y divide-black/[0.05]">
           {filteredNodes.map((node) => {
-            const boundNames = boundMap.get(node.id) ?? [];
+            const boundItems = boundMap.get(node.id) ?? [];
             const probe = node.lastProbe;
             const score = probe?.ipReport?.compositeScore ?? probe?.netCoffee?.trustScore ?? null;
             const restricted = Boolean(
@@ -901,11 +931,21 @@ export const NodesView: React.FC<Props> = ({
                         · {isHomeportProxy ? "Clash 握手" : "跳板"} :{node.detourPort}
                       </span>
                     )}
-                    {boundNames.length > 0 && (
-                      <span className="px-1.5 py-0.5 rounded bg-[#0071e3]/10 text-[#0071e3] text-[11px] font-medium">
-                        {boundNames.join(" / ")}
+                    {boundItems.map((b, idx) => (
+                      <span
+                        key={idx}
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium ${
+                          b.provider === "antigravity"
+                            ? "bg-violet-500/12 text-violet-700"
+                            : b.provider === "openai"
+                            ? "bg-emerald-500/12 text-emerald-700"
+                            : "bg-[#0071e3]/10 text-[#0071e3]"
+                        }`}
+                      >
+                        {b.active && <span className="w-1.5 h-1.5 rounded-full bg-violet-600" />}
+                        {b.label}
                       </span>
-                    )}
+                    ))}
                   </div>
 
                   {/* Concise 1-line probe summary + Local SOCKS5 endpoint chip */}
@@ -1080,7 +1120,12 @@ export const NodesView: React.FC<Props> = ({
 
       {/* Node Settings Modal */}
       {editing && (
-        <div className="fixed inset-0 z-50 bg-black/25 backdrop-blur-[2px] flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 z-50 bg-black/25 backdrop-blur-[2px] flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setEditing(null);
+          }}
+        >
           <div className="mac-card modal-enter w-full max-w-md rounded-2xl p-5 space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="text-[15px] font-semibold text-[#1d1d1f] flex items-center gap-2">

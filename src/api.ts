@@ -2,11 +2,16 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AccountRuntimeInfo,
   ActionFeedback,
+  AntigravityClashStatus,
   AppState,
   BatchImportResult,
   BrowserMode,
   EngineStatus,
   FullDiagnosticReport,
+  GuardHealth,
+  HardwareSlotComponentKey,
+  HardwareSlotSelfTestReport,
+  HardwareSlotsOverview,
   LegacyImportResult,
   MagpieBridgeStatus,
   MultiAccountAuditReport,
@@ -14,12 +19,15 @@ import type {
   PendingLoginUrl,
   PreflightReport,
   SecurityGuardReport,
+  ServiceAccountRuntimeInfo,
+  ServiceProvider,
 } from "./types";
 
 export const api = {
   getState: () => invoke<AppState>("get_state"),
   getPreflight: () => invoke<PreflightReport>("get_preflight"),
   getEngineStatus: () => invoke<EngineStatus>("get_engine_status"),
+  getGuardHealth: () => invoke<GuardHealth>("get_guard_health"),
   startOrReloadEngine: () => invoke<EngineStatus>("start_or_reload_engine"),
   stopEngine: () => invoke<EngineStatus>("stop_engine"),
   getLogs: (maxLines = 200) => invoke<string[]>("get_logs", { maxLines }),
@@ -203,4 +211,172 @@ export const api = {
     invoke<ActionFeedback>("set_singbox_autostart", { enabled }),
   openMacosLoginItems: () => invoke<ActionFeedback>("open_macos_login_items"),
   restartApp: () => invoke<void>("restart_app"),
+
+  // Multi-provider service accounts (Antigravity / future OpenAI) & Clash Verge Antigravity routing
+  getServiceAccountsRuntime: (provider?: ServiceProvider | null) =>
+    invoke<ServiceAccountRuntimeInfo[]>("get_service_accounts_runtime", {
+      provider: provider ?? null,
+    }),
+  createServiceAccount: (input: {
+    provider: ServiceProvider;
+    name: string;
+    note?: string | null;
+    nodeId: string | null;
+    timezone?: string | null;
+    setActive?: boolean;
+  }) =>
+    invoke<AppState>("create_service_account", {
+      input: {
+        provider: input.provider,
+        name: input.name,
+        note: input.note ?? null,
+        nodeId: input.nodeId,
+        timezone: input.timezone ?? null,
+        setActive: input.setActive ?? false,
+      },
+    }),
+  updateServiceAccount: (input: {
+    id: string;
+    name: string;
+    note?: string | null;
+    nodeId: string | null;
+    timezone?: string | null;
+    terminateChromeOnNodeChange?: boolean;
+  }) =>
+    invoke<AppState>("update_service_account", {
+      input: {
+        id: input.id,
+        name: input.name,
+        note: input.note ?? null,
+        nodeId: input.nodeId,
+        timezone: input.timezone ?? null,
+        terminateChromeOnNodeChange: input.terminateChromeOnNodeChange ?? false,
+      },
+    }),
+  deleteServiceAccount: (accountId: string) =>
+    invoke<AppState>("delete_service_account", { accountId }),
+  setActiveAntigravityAccount: (accountId: string | null) =>
+    invoke<AppState>("set_active_antigravity_account", { accountId }),
+  launchServiceAccountBrowser: (accountId: string, url?: string | null) =>
+    invoke<ActionFeedback>("launch_service_account_browser", {
+      accountId,
+      url: url ?? null,
+    }),
+  terminateServiceAccountBrowser: (accountId: string) =>
+    invoke<ActionFeedback>("terminate_service_account_browser", { accountId }),
+  getAntigravityClashStatus: () =>
+    invoke<AntigravityClashStatus>("get_antigravity_clash_status"),
+  importClashAntigravityNodes: () =>
+    invoke<ActionFeedback>("import_clash_antigravity_nodes"),
+  adoptExistingAntigravitySetup: (
+    importMissingNodes = true,
+    enableClashRouting = true
+  ) =>
+    invoke<ActionFeedback>("adopt_existing_antigravity_setup", {
+      importMissingNodes,
+      enableClashRouting,
+    }),
+  applyAntigravityClashRouting: (extraProcessNames?: string[] | null) =>
+    invoke<ActionFeedback>("apply_antigravity_clash_routing", {
+      extraProcessNames: extraProcessNames ?? null,
+    }),
+  disableAntigravityClashRouting: () =>
+    invoke<ActionFeedback>("disable_antigravity_clash_routing"),
+  restartClashVergeForAntigravity: () =>
+    invoke<ActionFeedback>("restart_clash_verge_for_antigravity"),
+  testAntigravityGateway: (accountId?: string | null) =>
+    invoke<ActionFeedback>("test_antigravity_gateway", {
+      accountId: accountId ?? null,
+    }),
+
+  // Advanced opt-in Docker Hardware Isolation Slots (coexisting with local mode)
+  getHardwareSlotsOverview: () =>
+    invoke<HardwareSlotsOverview>("get_hardware_slots_overview"),
+  prepareHardwareSlotComponent: (
+    component: HardwareSlotComponentKey,
+    downloadProxy?: string | null
+  ) =>
+    invoke<ActionFeedback>("prepare_hardware_slot_component", {
+      component,
+      downloadProxy: downloadProxy?.trim() || null,
+    }),
+  createHardwareSlot: (input: {
+    name: string;
+    alias: string;
+    nodeId: string;
+    timezone?: string | null;
+    browserMode?: BrowserMode;
+    joinUnifiedGroup?: boolean;
+    hideSingleProvider?: boolean;
+    startImmediately?: boolean;
+    cpus?: number | null;
+    memoryMb?: number | null;
+  }) =>
+    invoke<ActionFeedback>("create_hardware_slot", {
+      input: {
+        name: input.name,
+        alias: input.alias,
+        nodeId: input.nodeId,
+        timezone: input.timezone?.trim() || null,
+        browserMode: input.browserMode ?? "isolated_chrome",
+        joinUnifiedGroup: input.joinUnifiedGroup ?? true,
+        hideSingleProvider: input.hideSingleProvider ?? false,
+        startImmediately: input.startImmediately ?? true,
+        cpus: input.cpus ?? null,
+        memoryMb: input.memoryMb ?? null,
+      },
+    }),
+  upgradeMagpieAccountToHardwareSlot: (
+    dirHash: string,
+    joinUnifiedGroup = true,
+    hideSingleProvider = false
+  ) =>
+    invoke<ActionFeedback>("upgrade_magpie_account_to_hardware_slot", {
+      dirHash,
+      joinUnifiedGroup,
+      hideSingleProvider,
+    }),
+  switchHardwareSlotMode: (slotId: string, enabled: boolean) =>
+    invoke<ActionFeedback>("switch_hardware_slot_mode", { slotId, enabled }),
+  downgradeAllHardwareSlots: () =>
+    invoke<ActionFeedback>("downgrade_all_hardware_slots"),
+  updateHardwareSlot: (input: {
+    id: string;
+    name: string;
+    nodeId: string | null;
+    timezone: string | null;
+    browserMode: BrowserMode;
+    joinUnifiedGroup: boolean;
+    hideSingleProvider: boolean;
+    cpus?: number | null;
+    memoryMb?: number | null;
+  }) =>
+    invoke<ActionFeedback>("update_hardware_slot", {
+      input: {
+        id: input.id,
+        name: input.name,
+        nodeId: input.nodeId,
+        timezone: input.timezone?.trim() || null,
+        browserMode: input.browserMode,
+        joinUnifiedGroup: input.joinUnifiedGroup,
+        hideSingleProvider: input.hideSingleProvider,
+        cpus: input.cpus ?? null,
+        memoryMb: input.memoryMb ?? null,
+      },
+    }),
+  regenerateHardwareSlotFingerprint: (slotId: string) =>
+    invoke<ActionFeedback>("regenerate_hardware_slot_fingerprint", { slotId }),
+  deleteHardwareSlot: (slotId: string) =>
+    invoke<AppState>("delete_hardware_slot", { slotId }),
+  launchHardwareSlotSignin: (slotId: string) =>
+    invoke<ActionFeedback>("launch_hardware_slot_signin", { slotId }),
+  openHardwareSlotBrowser: (slotId: string, url?: string | null) =>
+    invoke<ActionFeedback>("open_hardware_slot_browser", {
+      slotId,
+      url: url?.trim() || null,
+    }),
+  selfTestHardwareSlot: (slotId: string) =>
+    invoke<HardwareSlotSelfTestReport>("self_test_hardware_slot", { slotId }),
+  syncHardwareSlotMagpie: (slotId: string) =>
+    invoke<ActionFeedback>("sync_hardware_slot_magpie", { slotId }),
 };
