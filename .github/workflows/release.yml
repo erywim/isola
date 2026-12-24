@@ -1,0 +1,115 @@
+name: Release macOS App
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag name (e.g. v0.1.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-apple-darwin
+            label: apple-silicon
+          - arch: x86_64
+            target: x86_64-apple-darwin
+            label: intel
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build macOS bundle (${{ matrix.target }})
+        run: pnpm tauri build --target ${{ matrix.target }} --bundles app,dmg
+
+      - name: Package .app archive and rename DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="src-tauri/target/${{ matrix.target }}/release/bundle"
+          OUT_DIR="release-assets"
+          mkdir -p "$OUT_DIR"
+
+          APP_PATH="$BUNDLE_DIR/macos/Isola.app"
+          if [ -d "$APP_PATH" ]; then
+            ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$OUT_DIR/Isola-macos-${{ matrix.label }}.app.zip"
+          fi
+
+          DMG_PATH=$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name '*.dmg' | head -n 1 || true)
+          if [ -n "$DMG_PATH" ] && [ -f "$DMG_PATH" ]; then
+            cp "$DMG_PATH" "$OUT_DIR/Isola-macos-${{ matrix.label }}.dmg"
+          fi
+
+          ls -lh "$OUT_DIR"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: isola-${{ matrix.label }}
+          path: release-assets/*
+
+  publish-release:
+    needs: build-macos
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: shasum -a 256 * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*
+          body: |
+            ### macOS Installation Note
+            Community builds are unsigned / un-notarized. After moving `Isola.app` to `/Applications`, clear the macOS quarantine attribute once:
+
+            ```bash
+            xattr -cr /Applications/Isola.app
+            ```
+
+            On first launch, open the **Preflight** tab to download the official architecture-matched `sing-box` binary from SagerNet Releases.
