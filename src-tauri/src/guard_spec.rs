@@ -1,0 +1,69 @@
+//! Shared constants for the fail-closed network guard layers.
+//!
+//! Layer model (goal: a single failure => no network, never a direct connection):
+//! - L1 per-process-tree kernel sandbox (`sandbox-exec`, generated in the shim): Claude and every
+//!   child process may only open outbound sockets to `localhost:<own account port>` (+ unix sockets).
+//!   Only covers processes launched through the shim/app; it protects against mistakes and ordinary
+//!   tools, not against deliberately hostile code (that is what L2/L3 are for).
+//! - L2 system pf guard (root LaunchDaemon): the backstop against hostile code / unsandboxed apps.
+//!   Drops every packet from ANY process on this Mac to Anthropic's published IP ranges ONLY (plus a
+//!   TEST-NET canary rule used for unprivileged liveness checks). Third-party hosts Claude Code also
+//!   talks to (Sentry / Datadog / Statsig telemetry) are NOT in these ranges.
+//! - L3 Clash guard: Claude/Anthropic domains are REJECTed inside Clash (rule mode only; launch gate
+//!   blocks startup if Clash Verge is switched to global/direct mode) so no app can reach Anthropic
+//!   through a Clash node or Clash DIRECT.
+//! - L4 sing-box + Seatbelt kernel sandbox (`sandbox-exec`): strict 1:1 inbound->outbound, no
+//!   direct/urltest/selector, final reject, and kernel-enforced socket confinement to only configured
+//!   local listen ports, direct node ports, and loopback jump ports.
+//!
+//! The shim (bash, generated in accounts.rs) hardcodes the same values; keep them in sync.
+
+/// Root-owned directory holding the pf guard script, anchor rules and status file.
+pub const PF_GUARD_DIR: &str = "/Library/Application Support/ClaudeProxyHubGuard";
+/// Root-owned, world-readable status file rewritten by the guard daemon every run.
+/// Format (one `key=value` per line): `ok=1|0`, `ts=<unix secs>`, `pf_enabled=1|0`, `anchor=1|0`.
+pub const PF_GUARD_STATUS_FILE: &str = "/Library/Application Support/ClaudeProxyHubGuard/status";
+pub const PF_GUARD_SCRIPT_FILE: &str = "/Library/Application Support/ClaudeProxyHubGuard/guard.sh";
+pub const PF_GUARD_ANCHOR_FILE: &str = "/Library/Application Support/ClaudeProxyHubGuard/anchor.conf";
+/// Root-only (600) file holding the guard's own `pfctl -E` enable-reference token.
+pub const PF_GUARD_TOKEN_FILE: &str = "/Library/Application Support/ClaudeProxyHubGuard/token";
+pub const PF_GUARD_DAEMON_LABEL: &str = "local.claude-proxy-hub.pfguard";
+pub const PF_GUARD_DAEMON_PLIST: &str = "/Library/LaunchDaemons/local.claude-proxy-hub.pfguard.plist";
+/// Sub-anchor under Apple's stock `anchor "com.apple/*"` in /etc/pf.conf (no edit of pf.conf needed).
+pub const PF_GUARD_ANCHOR: &str = "com.apple/claude-proxy-hub";
+/// Daemon re-asserts the anchor (and its own pf enable reference) every N seconds.
+pub const PF_GUARD_INTERVAL_SECS: u32 = 5;
+/// Status older than this is treated as "guard down" (several missed daemon runs).
+pub const PF_GUARD_STATUS_MAX_AGE_SECS: i64 = 30;
+
+/// TEST-NET-2 canary: the anchor contains `block return out quick proto tcp to CANARY port CANARY_PORT`.
+/// An unprivileged `nc -z` to it gets an immediate "Connection refused" only while the anchor is live;
+/// without the guard the SYN goes to an unroutable documentation address (times out, leaks nothing).
+pub const PF_CANARY_IP: &str = "198.51.100.77";
+pub const PF_CANARY_PORT: u16 = 7;
+
+/// Anthropic published inbound ranges (api.anthropic.com, claude.ai, console). No legitimate process
+/// on this Mac ever needs to connect to these directly: all Claude traffic goes to proxy servers.
+pub const ANTHROPIC_BLOCK_V4: &[&str] = &["160.79.104.0/23"];
+pub const ANTHROPIC_BLOCK_V6: &[&str] = &["2607:6bc0::/48"];
+
+/// Out-of-sandbox browser broker (LaunchAgent watching the queue dir). Chrome cannot start inside the
+/// L1 sandbox (its own seatbelt init fails), so sandboxed Claude only enqueues login URLs.
+pub const BROWSER_BROKER_LABEL: &str = "local.claude-proxy-hub.browser-broker";
+
+/// Domains REJECTed in Clash by the L3 guard.
+pub const CLAUDE_REJECT_DOMAINS: &[&str] = &[
+    "anthropic.com",
+    "claude.ai",
+    "claude.com",
+    "claudeusercontent.com",
+    "claudemcpcontent.com",
+    "claudemcpclient.com",
+];
+
+/// Well-known local proxy ports of Clash / mihomo / Surge / v2rayN / legacy docker etc.
+/// Never allocated to hub inbounds and never allowed in any sandbox profile.
+pub const KNOWN_LOCAL_PROXY_PORTS: &[u16] = &[
+    1080, 1087, 2080, 6152, 6153, 7890, 7891, 7892, 7893, 7897, 7898, 8889, 10808, 10809, 20170,
+    20171, 20172,
+];

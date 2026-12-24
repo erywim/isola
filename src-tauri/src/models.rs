@@ -30,6 +30,74 @@ pub enum AccountKind {
     Official,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceProvider {
+    Claude,
+    Antigravity,
+    Openai,
+}
+
+impl ServiceProvider {
+    pub fn label(self) -> &'static str {
+        match self {
+            ServiceProvider::Claude => "Claude",
+            ServiceProvider::Antigravity => "Antigravity",
+            ServiceProvider::Openai => "OpenAI",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            ServiceProvider::Claude => "claude",
+            ServiceProvider::Antigravity => "antigravity",
+            ServiceProvider::Openai => "openai",
+        }
+    }
+
+    pub fn default_web_url(self) -> &'static str {
+        match self {
+            ServiceProvider::Claude => "https://claude.ai",
+            ServiceProvider::Antigravity => "https://accounts.google.com",
+            ServiceProvider::Openai => "https://chatgpt.com",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceAccount {
+    pub id: String,
+    pub provider: ServiceProvider,
+    pub name: String,
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Masked email for locally discovered / adopted accounts (e.g. us***r@example.com).
+    #[serde(default)]
+    pub email_masked: Option<String>,
+    /// Deterministic 16-hex sha256(lowercase(email)) for matching local logins without storing raw tokens.
+    #[serde(default)]
+    pub email_hash: Option<String>,
+    pub node_id: Option<String>,
+    pub local_port: Option<u16>,
+    pub timezone: Option<String>,
+    pub chrome_profile_dir: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityRoutingConfig {
+    #[serde(default)]
+    pub active_account_id: Option<String>,
+    #[serde(default)]
+    pub gateway_port: Option<u16>,
+    #[serde(default)]
+    pub clash_routing_enabled: bool,
+    #[serde(default)]
+    pub extra_process_names: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomCheckerSite {
@@ -258,6 +326,10 @@ pub struct ProxyNode {
     pub local_socks_port: Option<u16>,
     pub last_probe: Option<NodeProbeResult>,
     pub created_at: String,
+    /// RFC3339 time of the last exit-affecting edit (protocol / detour / outbound change).
+    /// Binding gates require `last_probe.checked_at` to be newer than this (falls back to `created_at`).
+    #[serde(default)]
+    pub updated_at: Option<String>,
 }
 
 fn default_detour_host() -> String {
@@ -316,6 +388,9 @@ pub struct MagpieSigninSlot {
     pub timezone: String,
     pub chrome_profile_dir: String,
     pub expires_at_unix: i64,
+    /// Magpie login dir hashes that already existed when the slot was created; never auto-bound.
+    #[serde(default)]
+    pub preexisting_login_hashes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -335,6 +410,13 @@ pub struct AppState {
     pub magpie_auto_guard: bool,
     #[serde(default)]
     pub magpie_signin_slot: Option<MagpieSigninSlot>,
+    #[serde(default)]
+    pub service_accounts: Vec<ServiceAccount>,
+    #[serde(default)]
+    pub antigravity: AntigravityRoutingConfig,
+    /// Advanced opt-in Docker Hardware Isolation Slots (coexists cleanly with local mode).
+    #[serde(default)]
+    pub hardware_slots: Vec<HardwareSlot>,
 }
 
 impl ProxyNode {
@@ -353,6 +435,12 @@ impl AppState {
         cloned.nodes = self.nodes.iter().map(ProxyNode::redacted).collect();
         for b in &mut cloned.magpie_bindings {
             b.email = crate::magpie_bridge::mask_email(&b.email);
+        }
+        for s in &mut cloned.hardware_slots {
+            s.gateway_key = String::new();
+            if let Some(ref em) = s.source_magpie_email {
+                s.source_magpie_email = Some(crate::magpie_bridge::mask_email(em));
+            }
         }
         cloned
     }
@@ -392,6 +480,8 @@ pub struct MagpieDiscoveredAccount {
     pub magpie_current_proxy: Option<String>,
     pub active_claude_pids: Vec<u32>,
     pub ip_conflict_with: Vec<String>,
+    #[serde(default)]
+    pub shared_with_other_providers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -426,10 +516,107 @@ pub struct AccountRuntimeInfo {
     pub cli_command: String,
     pub wrapper_installed: bool,
     pub ip_conflict_with: Vec<String>,
+    #[serde(default)]
+    pub shared_with_other_providers: Vec<String>,
     pub active_claude_pids: Vec<u32>,
     pub active_chrome_pids: Vec<u32>,
     pub mcp_count: usize,
     pub mcp_high_risk_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceAccountRuntimeInfo {
+    pub account_id: String,
+    pub provider: ServiceProvider,
+    pub port_listening: bool,
+    pub is_active: bool,
+    pub ip_conflict_with: Vec<String>,
+    pub shared_with_other_providers: Vec<String>,
+    pub active_chrome_pids: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredAntigravityLogin {
+    pub email_masked: String,
+    pub email_hash: String,
+    #[serde(default)]
+    pub sources: Vec<String>,
+    pub auth_method: Option<String>,
+    pub cli_model: Option<String>,
+    pub matched_account_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredClashAgProxy {
+    pub name: String,
+    pub protocol: String,
+    pub server: String,
+    pub server_port: u16,
+    pub dialer_proxy: Option<String>,
+    pub matched_hub_node_id: Option<String>,
+    pub matched_hub_node_name: Option<String>,
+    pub matched_exit_ip: Option<String>,
+    pub is_current_clash_selection: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ExistingAntigravityDiscovery {
+    pub detected: bool,
+    #[serde(default)]
+    pub logins: Vec<DiscoveredAntigravityLogin>,
+    pub legacy_clash_config_detected: bool,
+    pub legacy_clash_current_proxy: Option<String>,
+    pub current_matched_hub_node_id: Option<String>,
+    pub current_matched_hub_node_name: Option<String>,
+    pub current_matched_exit_ip: Option<String>,
+    pub current_clash_dialer_proxy: Option<String>,
+    #[serde(default)]
+    pub clash_proxies: Vec<DiscoveredClashAgProxy>,
+    pub unimported_clash_node_count: usize,
+    #[serde(default)]
+    pub existing_clash_rules: Vec<String>,
+    pub switch_script_detected: bool,
+    pub needs_adoption: bool,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityClashStatus {
+    pub clash_verge_detected: bool,
+    pub clash_verge_running: bool,
+    pub clash_routing_enabled: bool,
+    pub gateway_port: Option<u16>,
+    pub gateway_listening: bool,
+    pub active_account_id: Option<String>,
+    pub active_account_name: Option<String>,
+    pub active_node_name: Option<String>,
+    pub active_exit_ip: Option<String>,
+    pub script_injected: bool,
+    pub injected_script_count: usize,
+    pub total_script_count: usize,
+    pub runtime_effective: bool,
+    pub clash_mode: String,
+    pub find_process_mode: Option<String>,
+    pub tun_enabled: Option<bool>,
+    pub mihomo_group_now: Option<String>,
+    #[serde(default)]
+    pub mihomo_group_all: Vec<String>,
+    pub mihomo_api_reachable: bool,
+    #[serde(default)]
+    pub running_desktop_pids: Vec<u32>,
+    #[serde(default)]
+    pub running_cli_pids: Vec<u32>,
+    pub antigravity_app_installed: bool,
+    pub agy_cli_installed: bool,
+    #[serde(default)]
+    pub discovery: ExistingAntigravityDiscovery,
+    pub detail: String,
+    pub checked_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -621,6 +808,63 @@ pub struct PreflightReport {
     pub unguarded_shell_count: usize,
     pub legacy_nodes_remaining: usize,
     pub firewall: FirewallLiveStatus,
+    /// L2 root pf guard live status.
+    #[serde(default)]
+    pub pf_guard: PfGuardStatus,
+    /// L3 Clash Verge REJECT-rule guard status.
+    #[serde(default)]
+    pub clash_guard: ClashGuardStatus,
+    /// Out-of-sandbox browser broker LaunchAgent loaded.
+    #[serde(default)]
+    pub browser_broker_loaded: bool,
+    /// L4 sing-box kernel network sandbox (`sandbox-exec`) active & in sync.
+    #[serde(default)]
+    pub singbox_sandbox_active: bool,
+    #[serde(default)]
+    pub singbox_sandbox_detail: String,
+}
+
+/// L2 system pf guard (root LaunchDaemon) status, readable without privileges.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PfGuardStatus {
+    /// `/Library/LaunchDaemons/<label>.plist` exists.
+    pub daemon_installed: bool,
+    /// Root guard script exists.
+    pub script_installed: bool,
+    pub status_file_present: bool,
+    /// `ok=1` in the status file.
+    pub status_ok: bool,
+    pub status_ts: Option<i64>,
+    pub status_age_secs: Option<i64>,
+    /// Status file age <= PF_GUARD_STATUS_MAX_AGE_SECS.
+    pub fresh: bool,
+    pub pf_enabled: bool,
+    pub anchor_loaded: bool,
+    /// Unprivileged canary connect got an immediate RST ("Connection refused").
+    pub canary_refused: bool,
+    /// fresh && status_ok && canary_refused
+    pub active: bool,
+    pub detail: String,
+}
+
+/// L3 Clash Verge Rev guard status.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClashGuardStatus {
+    pub verge_detected: bool,
+    pub verge_dir: Option<String>,
+    /// Global `Script.js` contains our marker block with every current guard rule.
+    pub injected: bool,
+    /// Number of Verge script enhancement files (global + per-profile) carrying the guard block.
+    pub injected_script_count: usize,
+    pub total_script_count: usize,
+    pub runtime_config_found: bool,
+    /// Generated runtime `clash-verge.yaml` starts with all of our REJECT rules.
+    pub effective: bool,
+    /// Non-Verge local proxy client detected (ClashX / Mihomo Party / Surge / Shadowrocket / V2RayU ...): manual rules needed.
+    pub other_clash_client: Option<String>,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -694,5 +938,159 @@ pub struct MultiAccountAuditReport {
     pub all_keychains_unique: bool,
     pub magpie_isolated: bool,
     pub summary: String,
+    pub checked_at: String,
+}
+
+// ============================================================================
+// Advanced Opt-in Docker Hardware Isolation Slots (Coexisting with Local Mode)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareFingerprint {
+    /// Deterministic 32-hex lowercase Linux /etc/machine-id
+    pub machine_id: String,
+    /// Realistic workstation UTS hostname (never a raw Docker container hash)
+    pub hostname: String,
+    /// Realistic consumer NIC vendor OUI MAC address (never Docker's 02:42:ac:*)
+    pub mac_address: String,
+    /// Realistic Linux username for the slot
+    pub linux_user: String,
+    pub sys_vendor: String,
+    pub product_name: String,
+    pub board_vendor: String,
+    pub board_name: String,
+    pub bios_vendor: String,
+    pub bios_version: String,
+    pub bios_date: String,
+    pub product_uuid: String,
+    pub product_serial: String,
+    #[serde(default = "default_slot_cpus")]
+    pub cpus: f64,
+    #[serde(default = "default_slot_memory_mb")]
+    pub memory_mb: u64,
+}
+
+fn default_slot_cpus() -> f64 {
+    2.0
+}
+
+fn default_slot_memory_mb() -> u64 {
+    1024
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareSlot {
+    pub id: String,
+    pub name: String,
+    /// Slug for container/network/Magpie provider naming (`cph-slot-<alias>`)
+    pub alias: String,
+    pub node_id: Option<String>,
+    /// Host loopback port (127.0.0.1:13425+) exposing the slot's Magpie gateway to host Magpie
+    pub gateway_port: Option<u16>,
+    /// Isolated `--internal` Docker subnet 3rd octet (`172.30.<octet>.0/29`)
+    #[serde(default = "default_slot_subnet_octet")]
+    pub subnet_octet: u8,
+    pub timezone: Option<String>,
+    #[serde(default)]
+    pub browser_mode: BrowserMode,
+    pub fingerprint: HardwareFingerprint,
+    /// Per-slot `sk-magpie-...` gateway secret (redacted before IPC to WebView)
+    #[serde(default)]
+    pub gateway_key: String,
+    /// Provider ID registered in host Magpie (`cph-slot-<alias>`)
+    pub magpie_provider_id: String,
+    /// Optional unified Magpie routing group ID (e.g. `cph-hw-claude`)
+    #[serde(default)]
+    pub magpie_group_id: Option<String>,
+    #[serde(default)]
+    pub hide_single_provider: bool,
+    /// If upgraded from an existing local Magpie binding, keeps its dir_hash for lossless 1-click downgrade
+    #[serde(default)]
+    pub source_magpie_dir_hash: Option<String>,
+    #[serde(default)]
+    pub source_magpie_email: Option<String>,
+    /// True = active hardware isolation slot; False = downgraded/standby (identity & volume preserved)
+    #[serde(default)]
+    pub enabled: bool,
+    pub created_at: String,
+}
+
+fn default_slot_subnet_octet() -> u8 {
+    20
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareSlotComponentStatus {
+    pub docker_app_installed: bool,
+    pub docker_cli_path: Option<String>,
+    pub docker_running: bool,
+    pub docker_arch: Option<String>,
+    pub docker_version: Option<String>,
+    pub singbox_linux_ready: bool,
+    pub singbox_linux_version: Option<String>,
+    pub magpie_linux_ready: bool,
+    pub magpie_linux_version: Option<String>,
+    pub claude_linux_ready: bool,
+    pub claude_linux_version: Option<String>,
+    pub egress_image_ready: bool,
+    pub slot_image_ready: bool,
+    pub all_ready: bool,
+    pub download_proxy_hint: Option<String>,
+    pub anthropic_proxy_ready: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareSlotRuntime {
+    pub slot_id: String,
+    pub enabled: bool,
+    pub egress_running: bool,
+    pub slot_running: bool,
+    pub network_internal_verified: bool,
+    pub gateway_listening: bool,
+    pub magpie_registered: bool,
+    pub magpie_group_joined: bool,
+    pub logged_in: bool,
+    pub logged_in_email_masked: Option<String>,
+    pub node_name: Option<String>,
+    pub exit_ip: Option<String>,
+    pub ip_conflict_with: Vec<String>,
+    pub shared_with_other_providers: Vec<String>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareSlotSelfTestReport {
+    pub slot_id: String,
+    pub ok: bool,
+    pub direct_egress_blocked: bool,
+    pub proxied_exit_ip: Option<String>,
+    pub expected_exit_ip: Option<String>,
+    pub telemetry_blocked: bool,
+    pub machine_id_verified: bool,
+    pub hostname_verified: bool,
+    pub mac_verified: bool,
+    pub dmi_verified: bool,
+    pub gateway_healthy: bool,
+    pub observed_machine_id: Option<String>,
+    pub observed_hostname: Option<String>,
+    pub observed_mac: Option<String>,
+    pub summary: String,
+    pub checked_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareSlotsOverview {
+    pub components: HardwareSlotComponentStatus,
+    pub slots: Vec<HardwareSlotRuntime>,
+    pub active_count: usize,
+    pub total_count: usize,
+    pub host_magpie_installed: bool,
+    pub host_magpie_running: bool,
     pub checked_at: String,
 }

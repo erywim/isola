@@ -12,6 +12,42 @@ fn is_valid_uuid(s: &str) -> bool {
     Uuid::parse_str(s.trim()).is_ok()
 }
 
+/// Local-network-only DNS suffixes (RFC 6762 / RFC 8375 / common router & corporate defaults).
+const LOCAL_NAME_SUFFIXES: &[&str] = &[
+    "localhost",
+    "local",
+    "internal",
+    "lan",
+    "home.arpa",
+    "localdomain",
+    "home",
+    "corp",
+    "intranet",
+    "private",
+];
+
+/// `true` when `label` is a number in any `inet_aton` spelling (decimal, octal `0177`, hex `0x7f`).
+fn is_inet_aton_numeric_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if let Some(hex) = label.strip_prefix("0x").or_else(|| label.strip_prefix("0X")) {
+        return hex.chars().all(|c| c.is_ascii_hexdigit());
+    }
+    label.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Hosts like `127.1`, `2130706433`, `0x7f000001`, `0177.0.0.1`, `1.2.3.4.5` are resolved by
+/// `getaddrinfo`/`inet_aton` (or rejected) in surprising ways — never trust them as public servers.
+fn is_non_canonical_ipv4_spelling(h: &str) -> bool {
+    let labels: Vec<&str> = h.split('.').collect();
+    if labels.iter().all(|l| is_inet_aton_numeric_label(l)) {
+        // Only a canonical dotted-quad (no leading zeros, each octet <= 255) is acceptable.
+        return h.parse::<std::net::Ipv4Addr>().is_err();
+    }
+    false
+}
+
 pub fn is_private_or_local_host(host: &str) -> bool {
     let h = host
         .trim()
@@ -19,21 +55,83 @@ pub fn is_private_or_local_host(host: &str) -> bool {
         .trim_end_matches(']')
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    if h.is_empty()
-        || h == "localhost"
-        || h.ends_with(".localhost")
-        || h.ends_with(".local")
-        || h.ends_with(".internal")
+    if h.is_empty() {
+        return true;
+    }
+    if LOCAL_NAME_SUFFIXES
+        .iter()
+        .any(|s| h == *s || h.ends_with(&format!(".{s}")))
     {
         return true;
     }
     if let Ok(ip) = h.parse::<std::net::IpAddr>() {
         return is_private_ip(ip);
     }
+    if is_non_canonical_ipv4_spelling(&h) {
+        return true;
+    }
+    // Single-label names (e.g. `router`, `nas`) only resolve via LAN search domains / mDNS.
+    if !h.contains('.') {
+        return true;
+    }
     false
 }
 
-fn is_private_ip(ip: std::net::IpAddr) -> bool {
+fn cidr_contains(cidr: &str, ip: std::net::IpAddr) -> bool {
+    let Some((net, len)) = cidr.split_once('/') else {
+        return false;
+    };
+    let Ok(len) = len.parse::<u32>() else {
+        return false;
+    };
+    match (net.parse::<std::net::IpAddr>(), ip) {
+        (Ok(std::net::IpAddr::V4(n)), std::net::IpAddr::V4(a)) if len <= 32 => {
+            let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
+            (u32::from(n) & mask) == (u32::from(a) & mask)
+        }
+        (Ok(std::net::IpAddr::V6(n)), std::net::IpAddr::V6(a)) if len <= 128 => {
+            let mask = if len == 0 { 0 } else { u128::MAX << (128 - len) };
+            (u128::from(n) & mask) == (u128::from(a) & mask)
+        }
+        _ => false,
+    }
+}
+
+/// `true` when `host` is (a subdomain of) a Claude/Anthropic domain in
+/// `guard_spec::CLAUDE_REJECT_DOMAINS`, or an IP literal inside `ANTHROPIC_BLOCK_V4/V6`
+/// (IPv4-mapped IPv6 included). No DNS lookup. A proxy node must never point at these:
+/// sing-box would dial Anthropic straight from this Mac.
+pub fn is_anthropic_host(host: &str) -> bool {
+    use crate::guard_spec::{ANTHROPIC_BLOCK_V4, ANTHROPIC_BLOCK_V6, CLAUDE_REJECT_DOMAINS};
+    let h = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if CLAUDE_REJECT_DOMAINS
+        .iter()
+        .any(|d| h == *d || h.ends_with(&format!(".{d}")))
+    {
+        return true;
+    }
+    let Ok(ip) = h.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let ip = match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(v6)),
+        v4 => v4,
+    };
+    ANTHROPIC_BLOCK_V4
+        .iter()
+        .chain(ANTHROPIC_BLOCK_V6.iter())
+        .any(|c| cidr_contains(c, ip))
+}
+
+pub fn is_private_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => is_private_ipv4(v4),
         std::net::IpAddr::V6(v6) => {
@@ -41,13 +139,28 @@ fn is_private_ip(ip: std::net::IpAddr) -> bool {
                 return is_private_ipv4(mapped);
             }
             let segs = v6.segments();
+            // ::/96 (unspecified, loopback ::1 and deprecated IPv4-compatible ::a.b.c.d)
+            if segs[..6].iter().all(|s| *s == 0) {
+                return true;
+            }
+            // NAT64 well-known prefix 64:ff9b::/96 embedding a private IPv4
+            if segs[0] == 0x64 && segs[1] == 0xff9b && segs[2..6].iter().all(|s| *s == 0) {
+                let o = v6.octets();
+                return is_private_ipv4(std::net::Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || (segs[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
                 || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || (segs[0] & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
         }
     }
+}
+
+fn is_clash_fake_ip_v4(v4: std::net::Ipv4Addr) -> bool {
+    let oct = v4.octets();
+    oct[0] == 198 && (oct[1] & 0xfe) == 18 // 198.18.0.0/15
 }
 
 fn is_private_ipv4(v4: std::net::Ipv4Addr) -> bool {
@@ -59,7 +172,81 @@ fn is_private_ipv4(v4: std::net::Ipv4Addr) -> bool {
         || v4.is_unspecified()
         || v4.is_multicast()
         || (oct[0] == 100 && (oct[1] & 0xc0) == 64) // 100.64.0.0/10 CGNAT
-        || oct[0] == 0
+        || oct[0] == 0 // 0.0.0.0/8
+        || is_clash_fake_ip_v4(v4) // 198.18.0.0/15 benchmarking / Clash fake-ip
+        || oct[0] >= 240 // 240.0.0.0/4 reserved (+ broadcast)
+        || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0) // 192.0.0.0/24 IETF protocol
+}
+
+fn resolved_addr_is_private(ip: std::net::IpAddr) -> bool {
+    // System DNS under Clash/mihomo fake-ip (TUN) answers EVERY domain with 198.18.0.0/15; the
+    // real dial is mapped back to the domain inside Clash, so a fake-ip answer alone is not a
+    // local/LAN target. Literal 198.18.x.x server addresses are still rejected above.
+    let v4 = match ip {
+        std::net::IpAddr::V4(v4) => Some(v4),
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+    };
+    if v4.map(is_clash_fake_ip_v4).unwrap_or(false) {
+        return false;
+    }
+    is_private_ip(ip)
+}
+
+fn resolve_cache() -> &'static std::sync::Mutex<HashMap<String, (std::time::Instant, bool)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (std::time::Instant, bool)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// DNS-rebinding guard: `true` if ANY address `host` resolves to is loopback/LAN/reserved.
+/// IP literals are classified directly (no lookup). Resolution failure/timeout => `false`
+/// (sing-box cannot dial it either; the config stays fail-closed). Results are cached for 5 min
+/// and lookups are bounded to ~2.5s so status polling never hangs on a dead resolver.
+pub fn resolves_to_private(host: &str, port: u16) -> bool {
+    use std::net::ToSocketAddrs;
+    let h = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if h.is_empty() {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return is_private_ip(ip);
+    }
+    if is_private_or_local_host(&h) {
+        return true;
+    }
+    let key = format!("{h}:{port}");
+    let ttl = std::time::Duration::from_secs(300);
+    if let Ok(cache) = resolve_cache().lock() {
+        if let Some((at, verdict)) = cache.get(&key) {
+            if at.elapsed() < ttl {
+                return *verdict;
+            }
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let lookup_host = h.clone();
+    std::thread::spawn(move || {
+        let res = (lookup_host.as_str(), port)
+            .to_socket_addrs()
+            .map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>());
+        let _ = tx.send(res);
+    });
+    let verdict = match rx.recv_timeout(std::time::Duration::from_millis(2500)) {
+        Ok(Ok(addrs)) => {
+            let v = addrs.into_iter().any(resolved_addr_is_private);
+            if let Ok(mut cache) = resolve_cache().lock() {
+                cache.insert(key, (std::time::Instant::now(), v));
+            }
+            v
+        }
+        _ => false,
+    };
+    verdict
 }
 
 fn is_ip_literal(host: &str) -> bool {
@@ -124,6 +311,9 @@ pub fn parse_vmess(raw: &str) -> Result<ProxyNode, String> {
     if port == 0 {
         return Err("VMess 端口不能为 0".to_string());
     }
+    if resolves_to_private(&add, port) {
+        return Err(format!("VMess 服务器域名解析到了内网/回环地址，已拒绝: {add}"));
+    }
 
     let uuid = val_str(&obj, "id");
     if !is_valid_uuid(&uuid) {
@@ -175,6 +365,11 @@ pub fn parse_vmess(raw: &str) -> Result<ProxyNode, String> {
         _ => String::new(),
     };
     let tls = val_str(&obj, "tls").to_ascii_lowercase();
+    if tls != "tls" && (scy == "none" || scy == "zero") {
+        return Err(format!(
+            "安全限制：VMess 加密方式为 {scy} 且未启用 TLS，流量为明文，已拒绝导入"
+        ));
+    }
     let sni = val_str(&obj, "sni");
     let alpn = val_str(&obj, "alpn");
     let fp = val_str(&obj, "fp");
@@ -321,6 +516,7 @@ pub fn parse_vmess(raw: &str) -> Result<ProxyNode, String> {
         local_socks_port: None,
         last_probe: None,
         created_at: Utc::now().to_rfc3339(),
+        updated_at: None,
     })
 }
 
@@ -355,6 +551,9 @@ pub fn parse_vless(raw: &str) -> Result<ProxyNode, String> {
         .ok_or_else(|| "VLESS 缺少端口".to_string())?;
     if port == 0 {
         return Err("VLESS 端口不能为 0".to_string());
+    }
+    if resolves_to_private(&server, port) {
+        return Err(format!("VLESS 服务器域名解析到了内网/回环地址，已拒绝: {server}"));
     }
 
     let mut q: HashMap<String, String> = HashMap::new();
@@ -480,7 +679,11 @@ pub fn parse_vless(raw: &str) -> Result<ProxyNode, String> {
             }
             outbound.insert("tls".into(), Value::Object(tls_obj));
         }
-        "none" => {}
+        "none" | "" => {
+            return Err(
+                "安全限制：VLESS 未启用 TLS/REALITY（security=none），流量为明文，已拒绝导入".to_string(),
+            )
+        }
         other => return Err(format!("不支持的 VLESS security: {other}")),
     }
 
@@ -549,11 +752,13 @@ pub fn parse_vless(raw: &str) -> Result<ProxyNode, String> {
         local_socks_port: None,
         last_probe: None,
         created_at: Utc::now().to_rfc3339(),
+        updated_at: None,
     })
 }
 
-/// Build an HTTP or SOCKS5 residential exit proxy node (Homeport relay pattern:
-/// local Clash handles encrypted transport handshake; remote residential proxy provides the clean exit IP).
+/// Build an HTTP or SOCKS5 residential exit proxy node (Homeport relay pattern: the hop to the
+/// residential proxy goes through local Clash per Clash's own rules/mode — possibly DIRECT, NOT
+/// encrypted unless the exit itself uses TLS; the remote residential proxy provides the exit IP).
 #[allow(clippy::too_many_arguments)]
 pub fn build_residential_proxy_node(
     name: Option<String>,
@@ -585,6 +790,11 @@ pub fn build_residential_proxy_node(
     }
     if server_port == 0 {
         return Err("代理端口必须在 1-65535 之间".to_string());
+    }
+    if resolves_to_private(&clean_server, server_port) {
+        return Err(format!(
+            "代理服务器域名解析到了内网/回环地址，已拒绝: {clean_server}"
+        ));
     }
 
     let clean_user = username.map(|u| u.trim()).filter(|u| !u.is_empty());
@@ -651,6 +861,7 @@ pub fn build_residential_proxy_node(
         local_socks_port,
         last_probe: None,
         created_at: Utc::now().to_rfc3339(),
+        updated_at: None,
     })
 }
 
@@ -1031,6 +1242,75 @@ mod tests {
         assert!(is_private_or_local_host("100.64.1.2"));
         assert!(!is_private_or_local_host("fcdn.example.com"));
         assert!(!is_private_or_local_host("fd-us1.example.com"));
+    }
+
+    #[test]
+    fn test_anthropic_host_classification() {
+        for h in [
+            "api.anthropic.com", "ANTHROPIC.COM.", "claude.ai", "x.claude.com",
+            "a.claudeusercontent.com", "160.79.104.10", "160.79.105.255", "[2607:6bc0::10]",
+            "2607:6bc0:0:ffff::1", "::ffff:160.79.104.1",
+        ] {
+            assert!(is_anthropic_host(h), "{h:?} must be classified as Anthropic");
+        }
+        for h in [
+            "notanthropic.com", "anthropic.com.example.net", "claude.aim", "160.79.106.1",
+            "160.79.103.255", "2607:6bc1::1", "203.0.113.10", "example.com",
+        ] {
+            assert!(!is_anthropic_host(h), "{h:?} must not be classified as Anthropic");
+        }
+    }
+
+    #[test]
+    fn test_private_host_classification_hardened() {
+        for h in [
+            "router.lan", "nas.home.arpa", "box.localdomain", "x.home", "vpn.corp", "LAN",
+            "printer", "0.1.2.3", "100.127.255.1", "198.18.0.1", "198.19.255.254",
+            "240.0.0.1", "255.255.255.255", "224.0.0.251", "239.1.1.1", "fc00::1", "fd12::3",
+            "fe80::1", "[fe80::1]", "::", "::1", "[::1]", "::ffff:10.0.0.1", "::ffff:192.168.1.1",
+            "::127.0.0.1", "64:ff9b::7f00:1", "127.1", "2130706433", "0x7f000001", "0177.0.0.1",
+            "0x7f.0.0.1", "127.0.0.01", "1.2.3.4.5", "192.168.1.1.", "",
+        ] {
+            assert!(is_private_or_local_host(h), "{h:?} must be private/unsafe");
+        }
+        for h in [
+            "203.0.113.10", "198.51.100.88", "8.8.8.8", "2606:4700::1111", "example.com",
+            "cafe.be", "dead.beef.io", "198.20.0.1", "100.128.0.1", "us1.example.co.uk",
+        ] {
+            assert!(!is_private_or_local_host(h), "{h:?} must be public");
+        }
+        // IP literals are classified without a DNS lookup
+        assert!(resolves_to_private("127.0.0.1", 443));
+        assert!(resolves_to_private("[::1]", 443));
+        assert!(!resolves_to_private("203.0.113.10", 443));
+        assert!(resolves_to_private("localhost", 443));
+        // Resolution failure => false (sing-box cannot dial it either)
+        assert!(!resolves_to_private("does-not-exist.invalid", 443));
+    }
+
+    #[test]
+    fn test_reject_cleartext_vless_and_vmess_at_import() {
+        let vless_none = "vless://00000000-0000-4000-8000-000000000001@203.0.113.10:443?type=tcp&encryption=none#plain";
+        assert!(parse_link(vless_none).is_err());
+        let vless_explicit_none = "vless://00000000-0000-4000-8000-000000000001@203.0.113.10:443?type=ws&security=none&encryption=none#plain";
+        assert!(parse_link(vless_explicit_none).is_err());
+        for (scy, tls, ok) in [
+            ("none", "", false),
+            ("zero", "", false),
+            ("none", "tls", true),
+            ("auto", "", true),
+            ("chacha20-poly1305", "", true),
+        ] {
+            let obj = json!({
+                "v": "2", "add": "203.0.113.20", "port": "443",
+                "id": "00000000-0000-4000-8000-000000000001", "aid": "0", "scy": scy,
+                "net": "tcp", "tls": tls
+            });
+            let b64 = base64::engine::general_purpose::STANDARD.encode(obj.to_string());
+            assert_eq!(parse_link(&format!("vmess://{b64}")).is_ok(), ok, "scy={scy} tls={tls}");
+        }
+        assert!(parse_link("http://u:p@127.1:8080").is_err());
+        assert!(parse_link("vless://00000000-0000-4000-8000-000000000001@0x7f000001:443?security=reality&pbk=EXAMPLE_PUBLIC_KEY_PLACEHOLDER_000000000001&sni=a.com").is_err());
     }
 
     #[test]

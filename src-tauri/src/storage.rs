@@ -11,8 +11,8 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::models::{
-    default_checker_sites, AccountKind, AccountProfile, AppState, BrowserMode,
-    LegacyEnvironmentInfo, LegacyImportResult, Protocol, ProxyNode,
+    default_checker_sites, AccountKind, AccountProfile, AntigravityRoutingConfig, AppState,
+    BrowserMode, LegacyEnvironmentInfo, LegacyImportResult, Protocol, ProxyNode,
 };
 use crate::parser::is_private_or_local_host;
 
@@ -45,6 +45,10 @@ pub fn singbox_config_path() -> PathBuf {
     hub_root().join("sing-box").join("config.json")
 }
 
+pub fn singbox_sandbox_profile_path() -> PathBuf {
+    hub_root().join("sing-box").join("sandbox.sb")
+}
+
 pub fn singbox_log_path() -> PathBuf {
     hub_root().join("logs").join("sing-box.log")
 }
@@ -69,6 +73,18 @@ pub fn pending_login_path() -> PathBuf {
     hub_root().join("runtime").join("last-login-url.json")
 }
 
+pub fn slots_root() -> PathBuf {
+    hub_root().join("slots")
+}
+
+pub fn slot_assets_dir() -> PathBuf {
+    slots_root().join("assets")
+}
+
+pub fn slot_dir(slot_id: &str) -> PathBuf {
+    slots_root().join(slot_id)
+}
+
 pub fn ensure_hub_dirs() -> Result<(), String> {
     let root = hub_root();
     for sub in [
@@ -82,6 +98,9 @@ pub fn ensure_hub_dirs() -> Result<(), String> {
         "runtime/magpie-open-shim",
         "lulu",
         "accounts",
+        "service-accounts",
+        "slots",
+        "slots/assets",
         "backups",
     ] {
         let p = if sub.is_empty() {
@@ -157,6 +176,9 @@ pub fn default_state() -> AppState {
         magpie_bindings: Vec::new(),
         magpie_auto_guard: false,
         magpie_signin_slot: None,
+        service_accounts: Vec::new(),
+        antigravity: AntigravityRoutingConfig::default(),
+        hardware_slots: Vec::new(),
     }
 }
 
@@ -201,45 +223,101 @@ pub fn is_port_listening(port: u16) -> bool {
     .is_ok()
 }
 
-pub fn allocate_port(state: &AppState) -> Result<u16, String> {
-    let mut used: Vec<u16> = state
-        .accounts
-        .iter()
-        .filter_map(|a| a.local_port)
-        .collect();
+/// Every loopback port the hub itself already hands out (account / Magpie / sign-in slot / service accounts / Antigravity gateway / node SOCKS).
+pub fn hub_used_ports(state: &AppState) -> HashSet<u16> {
+    let mut used: HashSet<u16> = state.accounts.iter().filter_map(|a| a.local_port).collect();
     used.extend(state.magpie_bindings.iter().filter_map(|b| b.local_port));
+    used.extend(state.service_accounts.iter().filter_map(|a| a.local_port));
+    if let Some(gw) = state.antigravity.gateway_port {
+        used.insert(gw);
+    }
     used.extend(state.nodes.iter().filter_map(|n| n.local_socks_port));
     if let Some(ref slot) = state.magpie_signin_slot {
-        used.push(slot.local_port);
+        used.insert(slot.local_port);
     }
+    used.extend(state.hardware_slots.iter().filter_map(|s| s.gateway_port));
+    used
+}
+
+/// Ports that must NEVER become a hub inbound: well-known local proxy ports (Clash/mihomo/Surge/
+/// v2rayN/legacy docker…, see `guard_spec::KNOWN_LOCAL_PROXY_PORTS`) and every node's Clash jump
+/// (`detour_port`). Binding one of them would either steal or shadow the user's other proxy.
+pub fn is_reserved_local_port(state: &AppState, port: u16) -> bool {
+    port == 0
+        || crate::guard_spec::KNOWN_LOCAL_PROXY_PORTS.contains(&port)
+        || state.nodes.iter().any(|n| n.detour_port == port)
+}
+
+fn first_free_port(
+    state: &AppState,
+    ranges: impl Iterator<Item = u16>,
+    extra_used: &HashSet<u16>,
+) -> Option<u16> {
+    let used = hub_used_ports(state);
+    ranges.into_iter().find(|p| {
+        !used.contains(p)
+            && !extra_used.contains(p)
+            && !is_reserved_local_port(state, *p)
+            && !is_port_listening(*p)
+    })
+}
+
+/// Pick a free account/Magpie port (2081..2199, then 12081..12999) skipping hub-used, reserved
+/// (known proxy / detour) and currently-listening ports. `extra_used` lets callers reserve ports
+/// they are handing out in the same batch.
+pub fn allocate_port_excluding(state: &AppState, extra_used: &HashSet<u16>) -> Result<u16, String> {
     // Start at 2081 (avoids legacy Docker sing-box on 2080), fallback to 12081..12999 if crowded
-    for port in (2081u16..=2199).chain(12081u16..=12999) {
-        if !used.contains(&port) && !is_port_listening(port) {
-            return Ok(port);
-        }
-    }
-    Err("2081-2199 与 12081-12999 本地端口均被占用".to_string())
+    first_free_port(state, (2081u16..=2199).chain(12081u16..=12999), extra_used)
+        .ok_or_else(|| "2081-2199 与 12081-12999 本地端口均被占用".to_string())
+}
+
+pub fn allocate_port(state: &AppState) -> Result<u16, String> {
+    allocate_port_excluding(state, &HashSet::new())
+}
+
+/// Pick a free port for non-Claude service accounts / gateways (Antigravity, future OpenAI):
+/// 2200..=2299, then 12200..=12999, skipping hub-used, reserved and listening ports.
+pub fn allocate_service_port_excluding(
+    state: &AppState,
+    extra_used: &HashSet<u16>,
+) -> Result<u16, String> {
+    first_free_port(state, (2200u16..=2299).chain(12200u16..=12999), extra_used)
+        .ok_or_else(|| "2200-2299 与 12200-12999 本地服务端口均被占用".to_string())
+}
+
+pub fn allocate_service_port(state: &AppState) -> Result<u16, String> {
+    allocate_service_port_excluding(state, &HashSet::new())
+}
+
+/// Same as [`allocate_socks_port`] but also skipping `extra_used`.
+pub fn allocate_socks_port_excluding(
+    state: &AppState,
+    extra_used: &HashSet<u16>,
+) -> Result<u16, String> {
+    // 10808/10809 (v2rayN / Clash Verge mixed ports) lie in this range and are skipped as reserved.
+    first_free_port(state, (10801u16..=10999).chain(13801u16..=13999), extra_used)
+        .ok_or_else(|| "10801-10999 与 13801-13999 本地 SOCKS5 端口均被占用".to_string())
 }
 
 /// Allocate a dedicated loopback port (10801..10999) for exposing a node as a local SOCKS5/HTTP gateway
 /// for fingerprint browsers (AdsPower / BitBrowser) or other local apps.
 pub fn allocate_socks_port(state: &AppState) -> Result<u16, String> {
-    let mut used: Vec<u16> = state
-        .accounts
-        .iter()
-        .filter_map(|a| a.local_port)
-        .collect();
-    used.extend(state.magpie_bindings.iter().filter_map(|b| b.local_port));
-    used.extend(state.nodes.iter().filter_map(|n| n.local_socks_port));
-    if let Some(ref slot) = state.magpie_signin_slot {
-        used.push(slot.local_port);
-    }
-    for port in (10801u16..=10999).chain(13801u16..=13999) {
-        if !used.contains(&port) && !is_port_listening(port) {
-            return Ok(port);
-        }
-    }
-    Err("10801-10999 与 13801-13999 本地 SOCKS5 端口均被占用".to_string())
+    allocate_socks_port_excluding(state, &HashSet::new())
+}
+
+/// Allocate a dedicated loopback port (13425..=13599) for a Docker hardware isolation slot's
+/// `remote-magpie` gateway endpoint.
+pub fn allocate_slot_gateway_port(state: &AppState) -> Result<u16, String> {
+    first_free_port(state, 13425u16..=13599, &HashSet::new())
+        .ok_or_else(|| "13425-13599 本地硬件槽网关端口均被占用".to_string())
+}
+
+/// Allocate a unique 3rd octet (20..=240) for the slot's `--internal` Docker subnet `172.30.<n>.0/29`.
+pub fn allocate_slot_subnet_octet(state: &AppState) -> Result<u8, String> {
+    let used: HashSet<u8> = state.hardware_slots.iter().map(|s| s.subnet_octet).collect();
+    (20u8..=240)
+        .find(|o| !used.contains(o))
+        .ok_or_else(|| "硬件隔离槽私网子网段 (172.30.20..240.0/29) 已满".to_string())
 }
 
 pub fn allocate_ephemeral_port() -> Result<u16, String> {
@@ -389,6 +467,7 @@ fn extract_legacy_nodes_from_config(cfg_path: &Path) -> Result<Vec<ProxyNode>, S
             local_socks_port: None,
             last_probe: None,
             created_at: Utc::now().to_rfc3339(),
+            updated_at: None,
         };
 
         let key = node_dedup_key(&candidate);
@@ -573,5 +652,51 @@ mod tests {
         assert_eq!(nodes[1].name, "Node-02");
         assert!(nodes[1].detour_enabled);
         assert_eq!(nodes[1].detour_port, 7897);
+    }
+
+    #[test]
+    fn test_port_allocation_skips_known_proxy_and_detour_ports() {
+        let mut st = default_state();
+        let mut template = ProxyNode {
+            id: "n".into(),
+            name: "n".into(),
+            protocol: Protocol::Socks,
+            server: "203.0.113.1".into(),
+            server_port: 1080,
+            raw_link: String::new(),
+            outbound_json: json!({}),
+            detour_enabled: false,
+            detour_host: "127.0.0.1".into(),
+            detour_port: 7897,
+            local_socks_enabled: true,
+            local_socks_port: None,
+            last_probe: None,
+            created_at: String::new(),
+            updated_at: None,
+        };
+        // Occupy 10801..=10807 so the next candidate would be Clash/v2rayN's 10808.
+        for p in 10801u16..=10807 {
+            template.id = format!("n{p}");
+            template.local_socks_port = Some(p);
+            st.nodes.push(template.clone());
+        }
+        // A node whose Clash jump is 10810 must also be skipped.
+        template.id = "jumpy".into();
+        template.local_socks_enabled = false;
+        template.local_socks_port = None;
+        template.detour_port = 10810;
+        st.nodes.push(template.clone());
+        let p = allocate_socks_port(&st).unwrap();
+        assert!(p > 10807 && p != 10808 && p != 10809 && p != 10810, "got {p}");
+        assert!(!crate::guard_spec::KNOWN_LOCAL_PROXY_PORTS.contains(&p));
+
+        template.id = "jump2081".into();
+        template.detour_port = 2081;
+        st.nodes.push(template);
+        let ap = allocate_port(&st).unwrap();
+        assert_ne!(ap, 2081);
+        assert!(is_reserved_local_port(&st, 2081));
+        assert!(is_reserved_local_port(&st, 7890));
+        assert!(!is_reserved_local_port(&st, 2099));
     }
 }
