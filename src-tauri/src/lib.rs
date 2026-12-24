@@ -1,4 +1,7 @@
 pub mod accounts;
+pub mod antigravity;
+pub mod guard_spec;
+pub mod hardware_slots;
 pub mod installer;
 pub mod ip_checkers;
 pub mod magpie_bridge;
@@ -37,6 +40,10 @@ use crate::installer::{
     restore_previous_shim, run_full_diagnostics, run_preflight, set_autostart_launch_agent,
     stop_legacy_docker_proxy, verify_firewall_ready_for_launch,
 };
+use crate::installer::{
+    apply_and_restart_clash_guard, apply_clash_guard, install_pf_guard, run_automatic_maintenance,
+    uninstall_pf_guard,
+};
 use crate::magpie_bridge::{
     get_binding_active_claude_pids, harden_magpie_for_bridge, inspect_magpie_bridge_status,
     magpie_config_dir, mask_email, prepare_and_launch_magpie_signin,
@@ -45,11 +52,31 @@ use crate::magpie_bridge::{
     terminate_magpie_binding_processes, try_auto_bind_completed_signin, HELD_DEFAULT_EMAIL,
     HELD_DEFAULT_KEY,
 };
+use crate::antigravity::{
+    adopt_existing_antigravity_into_state, apply_antigravity_clash_routing as apply_ag_clash,
+    cleanup_deleted_service_account, get_service_account_chrome_pids,
+    get_service_accounts_runtime_info, import_clash_antigravity_nodes_into_state,
+    inspect_antigravity_clash_status, open_service_account_browser,
+    remove_antigravity_clash_routing as remove_ag_clash, restart_clash_verge_and_verify,
+    run_antigravity_http_probe, sanitize_extra_process_names,
+    sync_antigravity_clash_scripts_if_enabled, terminate_service_account_chrome,
+};
+use crate::hardware_slots::{
+    build_slot_images, cleanup_deleted_hardware_slot, download_linux_claude, download_linux_magpie,
+    download_linux_singbox, generate_hardware_fingerprint, generate_slot_gateway_key,
+    inspect_hardware_slots_overview, install_docker_desktop, launch_hardware_slot_signin_terminal,
+    open_hardware_slot_browser as open_hw_slot_browser, prepare_all_slot_components,
+    register_slot_in_host_magpie, run_hardware_slot_self_test, sanitize_slot_alias,
+    slot_provider_id, start_docker_desktop, start_hardware_slot_containers,
+    stop_hardware_slot_containers, unregister_slot_from_host_magpie, DEFAULT_UNIFIED_GROUP_ID,
+};
 use crate::models::{
-    AccountKind, AccountProfile, AccountRuntimeInfo, ActionFeedback, AppState, BatchImportResult,
-    BrowserMode, CustomCheckerSite, EngineStatus, FullDiagnosticReport, LegacyImportResult,
-    MagpieAccountBinding, MagpieBridgeStatus, MultiAccountAuditReport, NodeProbeResult,
-    PendingLoginUrl, PreflightReport, Protocol, SecurityGuardReport,
+    AccountKind, AccountProfile, AccountRuntimeInfo, ActionFeedback, AntigravityClashStatus,
+    AppState, BatchImportResult, BrowserMode, CustomCheckerSite, EngineStatus,
+    FullDiagnosticReport, HardwareSlot, HardwareSlotSelfTestReport, HardwareSlotsOverview,
+    LegacyImportResult, MagpieAccountBinding, MagpieBridgeStatus, MultiAccountAuditReport,
+    NodeProbeResult, PendingLoginUrl, PreflightReport, Protocol, SecurityGuardReport,
+    ServiceAccount, ServiceAccountRuntimeInfo, ServiceProvider,
 };
 use crate::parser::{build_residential_proxy_node, parse_link, parse_links_batch};
 use crate::singbox::{
@@ -58,7 +85,8 @@ use crate::singbox::{
     terminate_inspector_process, SingboxManager,
 };
 use crate::storage::{
-    allocate_port, allocate_socks_port, home_dir, hub_root, import_legacy_nodes_from_claude_proxy,
+    allocate_port, allocate_service_port, allocate_slot_gateway_port, allocate_slot_subnet_octet,
+    allocate_socks_port, home_dir, hub_root, import_legacy_nodes_from_claude_proxy,
     is_port_listening, load_state, save_state, shim_bin_path,
 };
 
@@ -77,6 +105,78 @@ pub struct ManagedState {
     pub singbox: SingboxManager,
     pub embedded_viewer: Mutex<EmbeddedViewerSession>,
     pub last_magpie_guard_run: Mutex<Option<Instant>>,
+    /// Warnings from the last run_automatic_maintenance (startup / engine reload), shown in the UI banner.
+    pub last_maintenance_warnings: Mutex<Vec<String>>,
+    /// Current watchdog alert (replaced every tick, so it clears once the takeover is gone).
+    pub watchdog_alert: Mutex<Option<String>>,
+}
+
+/// Cheap guard health for the 4 s UI poll (no canary): L2 pf guard + L3 Clash guard + maintenance warnings.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuardHealth {
+    pub pf_ok: bool,
+    pub pf_detail: String,
+    pub clash_ok: Option<bool>,
+    pub clash_detail: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Local port currently used by every official account / Magpie binding (by id), plus the sign-in slot.
+type SessionPorts = (HashMap<String, u16>, Option<crate::models::MagpieSigninSlot>);
+
+fn capture_session_ports(state: &AppState) -> SessionPorts {
+    let mut ports = HashMap::new();
+    for a in &state.accounts {
+        if let (AccountKind::Official, Some(p)) = (&a.kind, a.local_port) {
+            ports.insert(a.id.clone(), p);
+        }
+    }
+    for b in &state.magpie_bindings {
+        if let Some(p) = b.local_port {
+            ports.insert(b.id.clone(), p);
+        }
+    }
+    for sa in &state.service_accounts {
+        if let Some(p) = sa.local_port {
+            ports.insert(sa.id.clone(), p);
+        }
+    }
+    (ports, state.magpie_signin_slot.clone())
+}
+
+/// After auto_resolve_port_conflicts: kill the sessions still pinned to a port that was just reassigned
+/// (the old port may be held by a foreign program, or be handed to another account later).
+/// Call OUTSIDE the state lock.
+fn terminate_sessions_on_moved_ports(before: &SessionPorts, after: &AppState) -> Result<(), String> {
+    let (ports, slot) = before;
+    for a in &after.accounts {
+        if let Some(old) = ports.get(&a.id) {
+            if a.local_port != Some(*old) {
+                terminate_account_processes(a)?;
+            }
+        }
+    }
+    for b in &after.magpie_bindings {
+        if let Some(old) = ports.get(&b.id) {
+            if b.local_port != Some(*old) {
+                terminate_magpie_binding_processes(&b.id)?;
+            }
+        }
+    }
+    for sa in &after.service_accounts {
+        if let Some(old) = ports.get(&sa.id) {
+            if sa.local_port != Some(*old) {
+                let _ = terminate_service_account_chrome(sa);
+            }
+        }
+    }
+    if let (Some(old), Some(new)) = (slot, after.magpie_signin_slot.as_ref()) {
+        if old.local_port != new.local_port {
+            crate::magpie_bridge::kill_signin_slot_browser(old);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -332,11 +432,31 @@ fn validate_custom_socks_port(
         .as_ref()
         .map(|s| s.local_port == port)
         .unwrap_or(false);
+    let collide_svc = state
+        .service_accounts
+        .iter()
+        .any(|a| a.local_port == Some(port))
+        || state.antigravity.gateway_port == Some(port);
     let collide_node = state.nodes.iter().any(|n| {
         ignore_node_id.map(|id| n.id != id).unwrap_or(true) && n.local_socks_port == Some(port)
     });
-    if collide_acc || collide_mb || collide_slot || collide_node {
+    if collide_acc || collide_mb || collide_slot || collide_svc || collide_node {
         return Err(format!("端口 {port} 已被本软件内其他账号或节点占用，请换一个端口"));
+    }
+    if crate::guard_spec::KNOWN_LOCAL_PROXY_PORTS.contains(&port) {
+        return Err(format!(
+            "安全限制：端口 {port} 是 Clash / v2rayN / Surge 等代理软件的常用端口，禁止作为本地 SOCKS5 端口，请换一个端口"
+        ));
+    }
+    if state.nodes.iter().any(|n| n.detour_port == port) {
+        return Err(format!(
+            "安全限制：端口 {port} 已被用作节点的 Clash 跳板端口，禁止作为本地 SOCKS5 端口，请换一个端口"
+        ));
+    }
+    if crate::singbox::is_port_held_by_external_process(port) {
+        return Err(format!(
+            "端口 {port} 正被本机其他程序监听（非本软件的 sing-box），请换一个端口"
+        ));
     }
     Ok(port)
 }
@@ -357,6 +477,10 @@ fn auto_reload_if_running(mgr: &ManagedState, snapshot: &AppState) -> Result<(),
                 .map(|s| s.expires_at_unix > now_unix)
                 .unwrap_or(false)
             || snapshot
+                .service_accounts
+                .iter()
+                .any(|a| a.node_id.is_some())
+            || snapshot
                 .nodes
                 .iter()
                 .any(|n| n.local_socks_enabled && n.local_socks_port.is_some());
@@ -365,6 +489,10 @@ fn auto_reload_if_running(mgr: &ManagedState, snapshot: &AppState) -> Result<(),
         } else {
             mgr.singbox.stop()
         }
+    } else if crate::singbox::launch_agent_plist_path().is_file() {
+        // Engine stopped, but the LaunchAgent (RunAtLoad) may start it at next login:
+        // rewrite config.json now so it never starts with a stale port->node mapping.
+        mgr.singbox.persist_config_only(snapshot)
     } else {
         Ok(())
     }
@@ -403,16 +531,43 @@ fn get_engine_status(mgr: State<'_, ManagedState>) -> Result<EngineStatus, Strin
 }
 
 #[tauri::command]
+fn get_guard_health(mgr: State<'_, ManagedState>) -> Result<GuardHealth, String> {
+    let (pf_ok, pf_detail) = crate::installer::pf_guard_quick_status();
+    let clash = crate::installer::clash_guard_quick_status();
+    let mut warnings = mgr
+        .last_maintenance_warnings
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone();
+    if let Some(alert) = mgr.watchdog_alert.lock().ok().and_then(|a| a.clone()) {
+        warnings.insert(0, alert);
+    }
+    Ok(GuardHealth {
+        pf_ok,
+        pf_detail,
+        clash_ok: clash.as_ref().map(|(ok, _)| *ok),
+        clash_detail: clash.map(|(_, d)| d),
+        warnings,
+    })
+}
+
+#[tauri::command]
 fn start_or_reload_engine(mgr: State<'_, ManagedState>) -> Result<EngineStatus, String> {
-    let (snapshot, notes) = {
+    let (snapshot, notes, before) = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let before = capture_session_ports(&guard);
         let notes = auto_resolve_port_conflicts(&mut guard)?;
         if !notes.is_empty() {
             save_state(&guard)?;
         }
         sync_runtime_scripts(&guard)?;
-        (guard.clone(), notes)
+        (guard.clone(), notes, before)
     };
+    terminate_sessions_on_moved_ports(&before, &snapshot)?;
+    let warnings = run_automatic_maintenance(&snapshot, false);
+    if let Ok(mut last) = mgr.last_maintenance_warnings.lock() {
+        *last = warnings;
+    }
     let mut st = mgr.singbox.start_or_reload(&snapshot)?;
     st.auto_reassigned_notes = notes;
     Ok(st)
@@ -522,6 +677,7 @@ fn add_residential_node(
         (guard.clone(), input.local_socks_enabled)
     };
 
+    let _ = sync_antigravity_clash_scripts_if_enabled(&snapshot);
     if need_start_socks {
         mgr.singbox.start_or_reload(&snapshot)?;
     } else {
@@ -731,6 +887,8 @@ async fn test_node_local_socks(
     node_id: String,
     mgr: State<'_, ManagedState>,
 ) -> Result<ActionFeedback, String> {
+    // The probe curls api.anthropic.com outside the L1 sandbox: require the L2 pf guard first.
+    verify_firewall_ready_for_launch()?;
     let (snapshot, node_name, port, detour_enabled, detour_host, detour_port, is_proxy_proto) = {
         let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
         let node = guard
@@ -768,9 +926,9 @@ async fn test_node_local_socks(
         synced_just_now = true;
     }
 
-    if !is_port_listening(port) {
+    if !crate::singbox::hub_owns_port(port) {
         return Err(format!(
-            "本地 SOCKS5 端口 127.0.0.1:{port} 未在监听，请确认代理引擎已运行。"
+            "本地 SOCKS5 端口 127.0.0.1:{port} 未由本软件的 sing-box 监听（未在监听或被其他程序占用），已取消测试。请确认代理引擎已运行。"
         ));
     }
 
@@ -943,6 +1101,7 @@ fn update_node(input: UpdateNodeInput, mgr: State<'_, ManagedState>) -> Result<A
         save_state(&guard)?;
         (guard.clone(), next_socks_enabled)
     };
+    let _ = sync_antigravity_clash_scripts_if_enabled(&snapshot);
     if enabled_socks {
         mgr.singbox.start_or_reload(&snapshot)?;
     } else {
@@ -953,7 +1112,7 @@ fn update_node(input: UpdateNodeInput, mgr: State<'_, ManagedState>) -> Result<A
 
 #[tauri::command]
 fn delete_node(node_id: String, mgr: State<'_, ManagedState>) -> Result<AppState, String> {
-    let (snapshot, touched_magpie) = {
+    let (snapshot, touched_magpie, stopped_slots) = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
         guard.nodes.retain(|n| n.id != node_id);
         for acc in &mut guard.accounts {
@@ -976,13 +1135,33 @@ fn delete_node(node_id: String, mgr: State<'_, ManagedState>) -> Result<AppState
         {
             guard.magpie_signin_slot = None;
         }
+        for sa in &mut guard.service_accounts {
+            if sa.node_id.as_deref() == Some(node_id.as_str()) {
+                sa.node_id = None;
+            }
+        }
+        let mut stopped_slots: Vec<HardwareSlot> = Vec::new();
+        for s in &mut guard.hardware_slots {
+            if s.node_id.as_deref() == Some(node_id.as_str()) {
+                s.node_id = None;
+                if s.enabled {
+                    s.enabled = false;
+                    stopped_slots.push(s.clone());
+                }
+            }
+        }
         save_state(&guard)?;
         sync_runtime_scripts(&guard)?;
-        (guard.clone(), touched_mb)
+        (guard.clone(), touched_mb, stopped_slots)
     };
+    for s in &stopped_slots {
+        stop_hardware_slot_containers(s);
+        unregister_slot_from_host_magpie(s, &snapshot.hardware_slots);
+    }
     if touched_magpie && magpie_config_dir().join("providers.json").is_file() {
         let _ = sync_magpie_providers_proxies(&snapshot);
     }
+    let _ = sync_antigravity_clash_scripts_if_enabled(&snapshot);
     auto_reload_if_running(&mgr, &snapshot)?;
     Ok(snapshot.redacted_for_ui())
 }
@@ -1058,6 +1237,7 @@ async fn open_node_checker_browsers(
     urls: Option<Vec<String>>,
     mgr: State<'_, ManagedState>,
 ) -> Result<ActionFeedback, String> {
+    verify_firewall_ready_for_launch()?;
     let (mut node, existing_listening_port, target_urls) = {
         let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
         let n = guard
@@ -1072,7 +1252,7 @@ async fn open_node_checker_browsers(
             .find(|a| {
                 a.kind == AccountKind::Official
                     && a.node_id.as_deref() == Some(node_id.as_str())
-                    && a.local_port.map(is_port_listening).unwrap_or(false)
+                    && a.local_port.map(crate::singbox::hub_owns_port).unwrap_or(false)
             })
             .and_then(|a| a.local_port)
             .or_else(|| {
@@ -1081,13 +1261,13 @@ async fn open_node_checker_browsers(
                     .iter()
                     .find(|b| {
                         b.node_id.as_deref() == Some(node_id.as_str())
-                            && b.local_port.map(is_port_listening).unwrap_or(false)
+                            && b.local_port.map(crate::singbox::hub_owns_port).unwrap_or(false)
                     })
                     .and_then(|b| b.local_port)
             })
             .or_else(|| {
                 if n.local_socks_enabled {
-                    n.local_socks_port.filter(|p| is_port_listening(*p))
+                    n.local_socks_port.filter(|p| crate::singbox::hub_owns_port(*p))
                 } else {
                     None
                 }
@@ -1169,7 +1349,19 @@ async fn open_node_checker_browsers(
         if !is_live_config_in_sync(&snap) {
             mgr.singbox.start_or_reload(&snap)?;
         }
-        return open_checkers_in_isolated_browser(port, &timezone, &node.name, target_urls, None);
+        if !crate::singbox::hub_owns_port(port) {
+            return Err(format!(
+                "安全拦截：端口 127.0.0.1:{port} 已不由本软件的 sing-box 监听（未在监听或被其他程序占用），已取消打开复核网页。"
+            ));
+        }
+        return open_checkers_in_isolated_browser(
+            port,
+            &timezone,
+            &node.name,
+            target_urls,
+            None,
+            None,
+        );
     }
 
     let (port, pid, tmp_cfg) = mgr.singbox.spawn_inspector_proxy(&node)?;
@@ -1181,7 +1373,14 @@ async fn open_node_checker_browsers(
         }
     });
 
-    open_checkers_in_isolated_browser(port, &timezone, &node.name, target_urls, Some(on_exit))
+    open_checkers_in_isolated_browser(
+        port,
+        &timezone,
+        &node.name,
+        target_urls,
+        Some(pid),
+        Some(on_exit),
+    )
 }
 
 #[tauri::command]
@@ -1271,6 +1470,7 @@ async fn embed_open_checker_view(
     app: AppHandle,
     mgr: State<'_, ManagedState>,
 ) -> Result<EmbeddedViewInfo, String> {
+    verify_firewall_ready_for_launch()?;
     check_macos_webview_proxy_supported()?;
     let parsed_url = validate_checker_https_url(&url)?;
     let url_key = parsed_url.to_string();
@@ -1292,8 +1492,16 @@ async fn embed_open_checker_view(
     let existing_session = {
         let sess = mgr.embedded_viewer.lock().map_err(|e| e.to_string())?;
         if sess.node_id.as_deref() == Some(node_id.as_str()) {
+            // Main sing-box port: must still be owned by hub sing-box; ephemeral inspector port: listening.
+            let reuse_ok = |p: u16| {
+                if sess.ephemeral_proxy.is_some() {
+                    is_port_listening(p)
+                } else {
+                    crate::singbox::hub_owns_port(p)
+                }
+            };
             sess.port
-                .filter(|p| is_port_listening(*p))
+                .filter(|p| reuse_ok(*p))
                 .map(|p| (p, sess.timezone.clone()))
         } else {
             None
@@ -1320,7 +1528,7 @@ async fn embed_open_checker_view(
                 .find(|a| {
                     a.kind == AccountKind::Official
                         && a.node_id.as_deref() == Some(node_id.as_str())
-                        && a.local_port.map(is_port_listening).unwrap_or(false)
+                        && a.local_port.map(crate::singbox::hub_owns_port).unwrap_or(false)
                 })
                 .and_then(|a| a.local_port)
                 .or_else(|| {
@@ -1329,13 +1537,23 @@ async fn embed_open_checker_view(
                         .iter()
                         .find(|b| {
                             b.node_id.as_deref() == Some(node_id.as_str())
-                                && b.local_port.map(is_port_listening).unwrap_or(false)
+                                && b.local_port.map(crate::singbox::hub_owns_port).unwrap_or(false)
                         })
                         .and_then(|b| b.local_port)
                 })
                 .or_else(|| {
+                    guard
+                        .service_accounts
+                        .iter()
+                        .find(|a| {
+                            a.node_id.as_deref() == Some(node_id.as_str())
+                                && a.local_port.map(crate::singbox::hub_owns_port).unwrap_or(false)
+                        })
+                        .and_then(|a| a.local_port)
+                })
+                .or_else(|| {
                     if n.local_socks_enabled {
-                        n.local_socks_port.filter(|p| is_port_listening(*p))
+                        n.local_socks_port.filter(|p| crate::singbox::hub_owns_port(*p))
                     } else {
                         None
                     }
@@ -1404,6 +1622,11 @@ async fn embed_open_checker_view(
             let snap = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
             if !is_live_config_in_sync(&snap) {
                 mgr.singbox.start_or_reload(&snap)?;
+            }
+            if !crate::singbox::hub_owns_port(p) {
+                return Err(format!(
+                    "安全拦截：端口 127.0.0.1:{p} 已不由本软件的 sing-box 监听（未在监听或被其他程序占用），已阻止加载内嵌网页。"
+                ));
             }
             (p, None)
         } else {
@@ -1760,6 +1983,31 @@ fn update_account(
 
 #[tauri::command]
 fn delete_account(account_id: String, mgr: State<'_, ManagedState>) -> Result<AppState, String> {
+    // Close this account's running Claude sessions / isolated Chrome BEFORE its port is freed: otherwise
+    // they keep their in-memory token/cookies and reach Anthropic via whichever account gets the port next.
+    let pre = {
+        let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        guard
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+            .ok_or_else(|| "未找到该账号".to_string())?
+    };
+    if pre.kind == AccountKind::Magpie {
+        return Err("内置 Magpie 共存项不可删除".to_string());
+    }
+    terminate_account_processes(&pre)?;
+    let (left_claude, left_chrome) = get_account_active_pids(&pre);
+    if !left_claude.is_empty() || !left_chrome.is_empty() {
+        return Err(format!(
+            "账号「{}」仍有 {} 个 Claude 会话 / {} 个隔离 Chrome 进程未能结束，已取消删除，请手动关闭后重试。",
+            pre.name,
+            left_claude.len(),
+            left_chrome.len()
+        ));
+    }
+
     let (snapshot, removed) = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
         let target = guard
@@ -1939,7 +2187,7 @@ async fn quick_setup_first_node(
         .unwrap_or(false);
     node.last_probe = Some(probe);
 
-    let snapshot = {
+    let (snapshot, before) = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
         let node_id = node.id.clone();
         guard.nodes.push(node);
@@ -1976,11 +2224,13 @@ async fn quick_setup_first_node(
                 guard.default_account_id = new_id;
             }
         }
+        let before = capture_session_ports(&guard);
         let _ = auto_resolve_port_conflicts(&mut guard)?;
         save_state(&guard)?;
         sync_runtime_scripts(&guard)?;
-        guard.clone()
+        (guard.clone(), before)
     };
+    terminate_sessions_on_moved_ports(&before, &snapshot)?;
 
     mgr.singbox.start_or_reload(&snapshot)?;
 
@@ -2021,6 +2271,24 @@ async fn execute_preflight_action(
         "enable_autostart" => set_autostart_launch_agent(true, &snapshot, &mgr.singbox),
         "disable_autostart" => set_autostart_launch_agent(false, &snapshot, &mgr.singbox),
         "open_login_items_settings" => open_login_items_settings(),
+        "install_pf_guard" | "repair_pf_guard" => install_pf_guard(),
+        "uninstall_pf_guard" => uninstall_pf_guard(),
+        "apply_clash_guard" => apply_clash_guard(),
+        "apply_and_restart_clash_guard" => {
+            tokio::task::spawn_blocking(move || apply_and_restart_clash_guard(&snapshot))
+                .await
+                .map_err(|e| format!("重启 Clash Verge 线程异常: {e}"))?
+        }
+        "reload_singbox_sandbox" => start_or_reload_engine(mgr).map(|_| ActionFeedback {
+            ok: true,
+            message: "已重载 sing-box 并启用 L4 内核网络沙箱 (sandbox-exec)".into(),
+            detail: None,
+        }),
+        "ensure_browser_broker" => crate::accounts::ensure_browser_broker_agent().map(|_| ActionFeedback {
+            ok: true,
+            message: "浏览器中转 LaunchAgent 已注册".into(),
+            detail: None,
+        }),
         "open_chrome_download" => {
             open_external_url("https://www.google.com/chrome/", "Chrome 下载页面")
         }
@@ -2090,10 +2358,12 @@ pub struct BindMagpieAccountInput {
 
 #[tauri::command]
 fn get_magpie_bridge_status(mgr: State<'_, ManagedState>) -> Result<MagpieBridgeStatus, String> {
-    let (snapshot, newly_bound, should_reconcile) = {
+    let (snapshot, newly_bound, should_reconcile, ports_before) = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
         let bound_label = try_auto_bind_completed_signin(&mut guard);
+        let mut ports_before = None;
         if bound_label.is_some() {
+            ports_before = Some(capture_session_ports(&guard));
             let _ = auto_resolve_port_conflicts(&mut guard);
             let _ = save_state(&guard);
             let _ = sync_runtime_scripts(&guard);
@@ -2110,9 +2380,19 @@ fn get_magpie_bridge_status(mgr: State<'_, ManagedState>) -> Result<MagpieBridge
                 }
             }
         }
-        (guard.clone(), bound_label, run_guard)
+        (guard.clone(), bound_label, run_guard, ports_before)
     };
 
+    if let Some(before) = ports_before {
+        // Background poll: surface a failure in the guard banner instead of dropping it.
+        if let Err(e) = terminate_sessions_on_moved_ports(&before, &snapshot) {
+            if let Ok(mut w) = mgr.last_maintenance_warnings.lock() {
+                if !w.contains(&e) {
+                    w.push(e);
+                }
+            }
+        }
+    }
     if newly_bound.is_some() {
         let _ = auto_reload_if_running(&mgr, &snapshot);
         if magpie_config_dir().join("providers.json").is_file() {
@@ -2228,7 +2508,7 @@ fn bind_magpie_account(
         }
     }
 
-    let snapshot = {
+    let (snapshot, before) = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
         let clean_tz = input
             .timezone
@@ -2313,11 +2593,13 @@ fn bind_magpie_account(
             });
         }
 
+        let before = capture_session_ports(&guard);
         let _ = auto_resolve_port_conflicts(&mut guard)?;
         save_state(&guard)?;
         sync_runtime_scripts(&guard)?;
-        guard.clone()
+        (guard.clone(), before)
     };
+    terminate_sessions_on_moved_ports(&before, &snapshot)?;
 
     auto_reload_if_running(&mgr, &snapshot)?;
     if magpie_config_dir().join("providers.json").is_file() {
@@ -2334,7 +2616,7 @@ fn start_magpie_safe_signin(
     timezone: Option<String>,
     mgr: State<'_, ManagedState>,
 ) -> Result<ActionFeedback, String> {
-    // 1. Fail-closed prerequisite checks: LuLu active AND our global shim mounted!
+    // 1. Fail-closed prerequisite checks: L2 pf + L3 Clash rule-mode guard AND our global shim mounted!
     verify_firewall_ready_for_launch()?;
     let cli_link = home_dir().join(".local").join("bin").join("claude");
     let shim_ok = std::fs::read_link(&cli_link)
@@ -2347,9 +2629,10 @@ fn start_magpie_safe_signin(
         );
     }
 
-    let (snapshot, slot, node_name) = {
+    let (snapshot, slot, node_name, before) = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
         let slot = prepare_and_launch_magpie_signin(&mut guard, &node_id, browser_mode, timezone)?;
+        let before = capture_session_ports(&guard);
         let _ = auto_resolve_port_conflicts(&mut guard)?;
         save_state(&guard)?;
         sync_runtime_scripts(&guard)?;
@@ -2360,8 +2643,9 @@ fn start_magpie_safe_signin(
             .map(|n| n.name.clone())
             .unwrap_or_else(|| slot.node_id.clone());
         let latest_slot = guard.magpie_signin_slot.clone().unwrap_or(slot);
-        (guard.clone(), latest_slot, nname)
+        (guard.clone(), latest_slot, nname, before)
     };
+    terminate_sessions_on_moved_ports(&before, &snapshot)?;
 
     // Ensure sing-box is listening on the slot's dedicated port BEFORE spawning Magpie login!
     mgr.singbox.start_or_reload(&snapshot)?;
@@ -2381,6 +2665,16 @@ fn start_magpie_safe_signin(
 
 #[tauri::command]
 fn cancel_magpie_signin(mgr: State<'_, ManagedState>) -> Result<MagpieBridgeStatus, String> {
+    // Close the sign-in Chrome before its port is freed and possibly handed to another node.
+    let slot = mgr
+        .app_state
+        .lock()
+        .map_err(|e| e.to_string())?
+        .magpie_signin_slot
+        .clone();
+    if let Some(slot) = slot.as_ref() {
+        crate::magpie_bridge::kill_signin_slot_browser(slot);
+    }
     let snapshot = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
         guard.magpie_signin_slot = None;
@@ -2419,14 +2713,16 @@ fn set_singbox_autostart(
     enabled: bool,
     mgr: State<'_, ManagedState>,
 ) -> Result<ActionFeedback, String> {
-    let snapshot = {
+    let (snapshot, before) = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let before = capture_session_ports(&guard);
         let _ = auto_resolve_port_conflicts(&mut guard)?;
         guard.auto_start_engine = enabled;
         save_state(&guard)?;
         sync_runtime_scripts(&guard)?;
-        guard.clone()
+        (guard.clone(), before)
     };
+    terminate_sessions_on_moved_ports(&before, &snapshot)?;
     set_autostart_launch_agent(enabled, &snapshot, &mgr.singbox)
 }
 
@@ -2438,6 +2734,80 @@ fn open_macos_login_items() -> Result<ActionFeedback, String> {
 #[tauri::command]
 fn restart_app(app: AppHandle, mgr: State<'_, ManagedState>) {
     restart_app_inner(&app, &mgr);
+}
+
+fn show_and_focus_main_window(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.show();
+    }
+    // Always use `get_window("main")` instead of `get_webview_window("main")`:
+    // when an embedded child checker webview is attached, `is_webview_window()` is false
+    // and `get_webview_window("main")` returns `None`!
+    if let Some(win) = app.get_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn hide_all_windows(app: &AppHandle) {
+    let mgr = app.state::<ManagedState>();
+    close_embedded_session_inner(app, &mgr);
+    mgr.singbox.cleanup_inspector_only();
+    for (_, win) in app.windows() {
+        if win.is_fullscreen().unwrap_or(false) {
+            let _ = win.set_fullscreen(false);
+        }
+        let _ = win.hide();
+    }
+}
+
+/// One watchdog pass (see the thread in setup()).
+fn watchdog_tick(handle: &AppHandle) {
+    let mgr = handle.state::<ManagedState>();
+    let st = mgr
+        .app_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut alert = None;
+    let foreign = crate::singbox::kill_sessions_on_foreign_ports(&st);
+    if !foreign.is_empty() {
+        let list = foreign.iter().map(|p| p.to_string()).collect::<Vec<_>>().join("、");
+        alert = Some(format!(
+            "看门狗：端口 {list} 正被非本软件的程序占用，已强制结束使用这些端口的 Claude 会话与浏览器（防止流量经该程序发出）。请查明占用程序后重启引擎。"
+        ));
+    }
+    // In-app checker view: its port must stay held by the hub sing-box / its own inspector.
+    let viewer = mgr.embedded_viewer.lock().ok().and_then(|v| {
+        v.port.map(|p| (p, v.ephemeral_proxy.as_ref().map(|(pid, _)| *pid)))
+    });
+    if let Some((port, inspector_pid)) = viewer {
+        if crate::singbox::port_taken_by_foreign(port, inspector_pid) {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            if crate::singbox::port_taken_by_foreign(port, inspector_pid) {
+                close_embedded_session_inner(handle, &mgr);
+                alert.get_or_insert_with(|| {
+                    format!("看门狗：内嵌检测页的端口 {port} 被其他程序占用，已关闭内嵌检测页。")
+                });
+            }
+        }
+    }
+    if let Ok(mut a) = mgr.watchdog_alert.lock() {
+        *a = alert;
+    }
+    let mut notes = crate::installer::redirect_ide_bundled_claude();
+    notes.extend(crate::installer::repoint_global_shim_if_needed());
+    if !notes.is_empty() {
+        if let Ok(mut w) = mgr.last_maintenance_warnings.lock() {
+            for n in notes {
+                if !w.contains(&n) {
+                    w.push(n);
+                }
+            }
+        }
+    }
 }
 
 fn restart_app_inner(app: &AppHandle, mgr: &ManagedState) {
@@ -2455,6 +2825,1452 @@ fn remove_account_mcp(
 ) -> Result<ActionFeedback, String> {
     let snapshot = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
     remove_account_mcp_server(&account_id, &server_name, &snapshot)
+}
+
+// ============================================================================
+// Multi-Provider Service Accounts (Antigravity / future OpenAI) & Clash Verge Routing
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateServiceAccountInput {
+    pub provider: ServiceProvider,
+    pub name: String,
+    pub note: Option<String>,
+    pub node_id: Option<String>,
+    pub timezone: Option<String>,
+    #[serde(default)]
+    pub set_active: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateServiceAccountInput {
+    pub id: String,
+    pub name: String,
+    pub note: Option<String>,
+    pub node_id: Option<String>,
+    pub timezone: Option<String>,
+    #[serde(default)]
+    pub terminate_chrome_on_node_change: bool,
+}
+
+#[tauri::command]
+fn get_service_accounts_runtime(
+    provider: Option<ServiceProvider>,
+    mgr: State<'_, ManagedState>,
+) -> Result<Vec<ServiceAccountRuntimeInfo>, String> {
+    let snapshot = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
+    Ok(get_service_accounts_runtime_info(&snapshot, provider))
+}
+
+#[tauri::command]
+fn create_service_account(
+    input: CreateServiceAccountInput,
+    mgr: State<'_, ManagedState>,
+) -> Result<AppState, String> {
+    if input.provider == ServiceProvider::Claude {
+        return Err("Claude 账号请使用 Claude 配置页的创建入口".into());
+    }
+    let name = input.name.trim().to_string();
+    if name.is_empty() {
+        return Err("账号名称不能为空".into());
+    }
+    let clean_note = input
+        .note
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let next_node_id = input
+        .node_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (snapshot, should_start) = {
+        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        if let Some(ref nid) = next_node_id {
+            if !guard.nodes.iter().any(|n| &n.id == nid) {
+                return Err("未找到目标代理节点".into());
+            }
+        }
+        let clean_tz = input
+            .timezone
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                next_node_id.as_deref().and_then(|nid| {
+                    guard
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == nid)
+                        .and_then(|n| n.last_probe.as_ref())
+                        .and_then(|p| p.timezone.clone())
+                })
+            });
+
+        // Allocate fixed Antigravity gateway port on first Antigravity account if not yet assigned
+        if input.provider == ServiceProvider::Antigravity && guard.antigravity.gateway_port.is_none()
+        {
+            let gw = allocate_service_port(&guard)?;
+            guard.antigravity.gateway_port = Some(gw);
+        }
+
+        let port = allocate_service_port(&guard)?;
+        let id = Uuid::new_v4().to_string();
+        let chrome_dir = hub_root()
+            .join("service-accounts")
+            .join(input.provider.slug())
+            .join(&id)
+            .join("chrome")
+            .to_string_lossy()
+            .to_string();
+
+        let new_id = id.clone();
+        guard.service_accounts.push(ServiceAccount {
+            id,
+            provider: input.provider,
+            name,
+            note: clean_note,
+            email_masked: None,
+            email_hash: None,
+            node_id: next_node_id.clone(),
+            local_port: Some(port),
+            timezone: clean_tz,
+            chrome_profile_dir: Some(chrome_dir),
+            created_at: Utc::now().to_rfc3339(),
+        });
+
+        if input.provider == ServiceProvider::Antigravity
+            && (input.set_active || guard.antigravity.active_account_id.is_none())
+        {
+            guard.antigravity.active_account_id = Some(new_id);
+        }
+
+        save_state(&guard)?;
+        (guard.clone(), next_node_id.is_some())
+    };
+
+    if should_start {
+        if mgr.singbox.status(&snapshot).running {
+            mgr.singbox.start_or_reload(&snapshot)?;
+        } else {
+            let _ = mgr.singbox.start_or_reload(&snapshot);
+        }
+    } else {
+        auto_reload_if_running(&mgr, &snapshot)?;
+    }
+    Ok(snapshot.redacted_for_ui())
+}
+
+#[tauri::command]
+fn update_service_account(
+    input: UpdateServiceAccountInput,
+    mgr: State<'_, ManagedState>,
+) -> Result<AppState, String> {
+    let name = input.name.trim().to_string();
+    if name.is_empty() {
+        return Err("账号名称不能为空".into());
+    }
+    let clean_note = input
+        .note
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let next_node_id = input
+        .node_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let pre_acc = {
+        let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        if let Some(ref nid) = next_node_id {
+            if !guard.nodes.iter().any(|n| &n.id == nid) {
+                return Err("未找到目标代理节点".into());
+            }
+        }
+        guard
+            .service_accounts
+            .iter()
+            .find(|a| a.id == input.id)
+            .cloned()
+            .ok_or_else(|| "未找到该服务账号".to_string())?
+    };
+
+    if pre_acc.node_id != next_node_id {
+        let chrome_pids = get_service_account_chrome_pids(&pre_acc);
+        if !chrome_pids.is_empty() {
+            if !input.terminate_chrome_on_node_change {
+                return Err(format!(
+                    "ACTIVE_SESSIONS:{} 账号「{}」当前仍有 {} 个运行中的隔离 Chrome 窗口。为避免中途切 IP 串号，请先关闭该 Chrome 窗口后再切换节点。",
+                    pre_acc.provider.label(),
+                    pre_acc.name,
+                    chrome_pids.len()
+                ));
+            }
+            terminate_service_account_chrome(&pre_acc)?;
+        }
+    }
+
+    let snapshot = {
+        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let clean_tz = input
+            .timezone
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                next_node_id.as_deref().and_then(|nid| {
+                    guard
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == nid)
+                        .and_then(|n| n.last_probe.as_ref())
+                        .and_then(|p| p.timezone.clone())
+                })
+            });
+        let need_port = guard
+            .service_accounts
+            .iter()
+            .find(|a| a.id == input.id)
+            .map(|a| a.local_port.is_none())
+            .unwrap_or(false);
+        let allocated_port = if need_port {
+            Some(allocate_service_port(&guard)?)
+        } else {
+            None
+        };
+        let acc = guard
+            .service_accounts
+            .iter_mut()
+            .find(|a| a.id == input.id)
+            .ok_or_else(|| "未找到该服务账号".to_string())?;
+        acc.name = name;
+        acc.note = clean_note;
+        acc.node_id = next_node_id;
+        acc.timezone = clean_tz;
+        if let Some(p) = allocated_port {
+            acc.local_port = Some(p);
+        }
+        save_state(&guard)?;
+        guard.clone()
+    };
+
+    auto_reload_if_running(&mgr, &snapshot)?;
+    Ok(snapshot.redacted_for_ui())
+}
+
+#[tauri::command]
+fn delete_service_account(
+    account_id: String,
+    mgr: State<'_, ManagedState>,
+) -> Result<AppState, String> {
+    let pre = {
+        let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        guard
+            .service_accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+            .ok_or_else(|| "未找到该服务账号".to_string())?
+    };
+    terminate_service_account_chrome(&pre)?;
+    let left_chrome = get_service_account_chrome_pids(&pre);
+    if !left_chrome.is_empty() {
+        return Err(format!(
+            "账号「{}」仍有 {} 个隔离 Chrome 窗口未能结束，已取消删除，请手动关闭后重试。",
+            pre.name,
+            left_chrome.len()
+        ));
+    }
+
+    let (snapshot, removed) = {
+        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let target = guard
+            .service_accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+            .ok_or_else(|| "未找到该服务账号".to_string())?;
+        guard.service_accounts.retain(|a| a.id != account_id);
+        if guard.antigravity.active_account_id.as_deref() == Some(account_id.as_str()) {
+            guard.antigravity.active_account_id = guard
+                .service_accounts
+                .iter()
+                .find(|a| a.provider == ServiceProvider::Antigravity)
+                .map(|a| a.id.clone());
+        }
+        save_state(&guard)?;
+        (guard.clone(), target)
+    };
+
+    cleanup_deleted_service_account(&removed);
+    auto_reload_if_running(&mgr, &snapshot)?;
+    Ok(snapshot.redacted_for_ui())
+}
+
+#[tauri::command]
+fn set_active_antigravity_account(
+    account_id: Option<String>,
+    mgr: State<'_, ManagedState>,
+) -> Result<AppState, String> {
+    let clean_id = account_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (snapshot, should_reload) = {
+        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        if let Some(ref aid) = clean_id {
+            if !guard
+                .service_accounts
+                .iter()
+                .any(|a| &a.id == aid && a.provider == ServiceProvider::Antigravity)
+            {
+                return Err("未找到目标 Antigravity 账号".into());
+            }
+            if guard.antigravity.gateway_port.is_none() {
+                let gw = allocate_service_port(&guard)?;
+                guard.antigravity.gateway_port = Some(gw);
+            }
+        }
+        guard.antigravity.active_account_id = clean_id;
+        save_state(&guard)?;
+        let has_active_node = guard
+            .antigravity
+            .active_account_id
+            .as_deref()
+            .and_then(|aid| guard.service_accounts.iter().find(|a| a.id == aid))
+            .and_then(|a| a.node_id.as_ref())
+            .is_some();
+        (guard.clone(), has_active_node)
+    };
+
+    // Hot-reload sing-box immediately so 127.0.0.1:<gateway_port> switches IP with ZERO Clash restart!
+    if should_reload {
+        mgr.singbox.start_or_reload(&snapshot)?;
+    } else {
+        auto_reload_if_running(&mgr, &snapshot)?;
+    }
+    Ok(snapshot.redacted_for_ui())
+}
+
+#[tauri::command]
+fn launch_service_account_browser(
+    account_id: String,
+    url: Option<String>,
+    mgr: State<'_, ManagedState>,
+) -> Result<ActionFeedback, String> {
+    let (snapshot, acc, node) = {
+        let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let acc = guard
+            .service_accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+            .ok_or_else(|| "未找到该服务账号".to_string())?;
+        let nid = acc
+            .node_id
+            .as_deref()
+            .ok_or_else(|| "请先为该账号绑定一个独立 IP 节点".to_string())?;
+        let node = guard
+            .nodes
+            .iter()
+            .find(|n| n.id == nid)
+            .cloned()
+            .ok_or_else(|| "该账号绑定的节点已不存在，请重新绑定".to_string())?;
+        (guard.clone(), acc, node)
+    };
+
+    let port = acc
+        .local_port
+        .ok_or_else(|| "该账号尚未分配本地代理端口".to_string())?;
+    if !is_live_config_in_sync(&snapshot) || !is_port_listening(port) {
+        mgr.singbox.start_or_reload(&snapshot)?;
+    }
+    open_service_account_browser(&acc, &node, url.as_deref())
+}
+
+#[tauri::command]
+fn terminate_service_account_browser(
+    account_id: String,
+    mgr: State<'_, ManagedState>,
+) -> Result<ActionFeedback, String> {
+    let acc = {
+        let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        guard
+            .service_accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+            .ok_or_else(|| "未找到该服务账号".to_string())?
+    };
+    let count = terminate_service_account_chrome(&acc)?;
+    Ok(ActionFeedback {
+        ok: true,
+        message: format!("已安全结束「{}」的 {count} 个隔离 Chrome 窗口", acc.name),
+        detail: Some("现在可以安全切换该账号的 IP 节点。".into()),
+    })
+}
+
+#[tauri::command]
+fn get_antigravity_clash_status(
+    mgr: State<'_, ManagedState>,
+) -> Result<AntigravityClashStatus, String> {
+    let snapshot = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
+    Ok(inspect_antigravity_clash_status(&snapshot))
+}
+
+#[tauri::command]
+fn import_clash_antigravity_nodes(
+    mgr: State<'_, ManagedState>,
+) -> Result<ActionFeedback, String> {
+    let (imported, skipped, errors) = {
+        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let res = import_clash_antigravity_nodes_into_state(&mut guard)?;
+        if res.0 > 0 {
+            save_state(&guard)?;
+        }
+        res
+    };
+    if imported == 0 && skipped == 0 && errors.is_empty() {
+        return Ok(ActionFeedback {
+            ok: true,
+            message: "未在 Clash Verge 现有配置中找到可导入的 Antigravity 节点".into(),
+            detail: None,
+        });
+    }
+    let mut details = Vec::new();
+    if skipped > 0 {
+        details.push(format!("跳过 {skipped} 个已在节点池中的节点"));
+    }
+    if !errors.is_empty() {
+        details.push(format!("{} 个节点未导入：{}", errors.len(), errors.join("；")));
+    }
+    Ok(ActionFeedback {
+        ok: imported > 0 || errors.is_empty(),
+        message: if imported > 0 {
+            format!("成功从 Clash Verge 导入 {imported} 个 Antigravity 节点到公共 IP 节点池")
+        } else {
+            format!("Clash Verge 中的 {skipped} 个 Antigravity 节点均已在节点池中，无需重复导入")
+        },
+        detail: if details.is_empty() {
+            None
+        } else {
+            Some(details.join(" · "))
+        },
+    })
+}
+
+#[tauri::command]
+fn adopt_existing_antigravity_setup(
+    import_missing_nodes: Option<bool>,
+    enable_clash_routing: Option<bool>,
+    mgr: State<'_, ManagedState>,
+) -> Result<ActionFeedback, String> {
+    let do_import = import_missing_nodes.unwrap_or(true);
+    let do_clash = enable_clash_routing.unwrap_or(true);
+
+    let (snapshot, outcome, before) = {
+        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let before = capture_session_ports(&guard);
+        let outcome = adopt_existing_antigravity_into_state(&mut guard, do_import, do_clash)?;
+        let _ = auto_resolve_port_conflicts(&mut guard)?;
+        save_state(&guard)?;
+        (guard.clone(), outcome, before)
+    };
+    terminate_sessions_on_moved_ports(&before, &snapshot)?;
+
+    // Start/reload sing-box so fixed gateway port is immediately live on the matched node
+    let has_active_node = snapshot
+        .antigravity
+        .active_account_id
+        .as_deref()
+        .and_then(|aid| snapshot.service_accounts.iter().find(|a| a.id == aid))
+        .and_then(|a| a.node_id.as_ref())
+        .is_some();
+    if has_active_node {
+        mgr.singbox.start_or_reload(&snapshot)?;
+    }
+
+    let mut clash_note = String::new();
+    if do_clash && snapshot.antigravity.clash_routing_enabled {
+        match apply_ag_clash(&snapshot) {
+            Ok(fb) => clash_note = fb.message,
+            Err(e) => clash_note = format!("写入 Clash 规则提示：{e}"),
+        }
+    }
+
+    let mut parts = Vec::new();
+    if outcome.imported_nodes > 0 {
+        parts.push(format!("导入 {} 个旧节点", outcome.imported_nodes));
+    }
+    if !outcome.adopted_accounts.is_empty() {
+        parts.push(format!("接管账号：{}", outcome.adopted_accounts.join("、")));
+    }
+    if let Some(ref node_name) = outcome.matched_node_name {
+        parts.push(format!("已保持原出口节点「{node_name}」（免切 IP · 免重登）"));
+    }
+    if !clash_note.is_empty() {
+        parts.push(clash_note);
+    }
+    if let Some(ref warn) = outcome.dialer_mismatch_warning {
+        parts.push(warn.clone());
+    }
+
+    Ok(ActionFeedback {
+        ok: true,
+        message: "已完成本机现有 Antigravity 配置与已登录账号接管".into(),
+        detail: Some(parts.join("；")),
+    })
+}
+
+#[tauri::command]
+fn apply_antigravity_clash_routing(
+    extra_process_names: Option<Vec<String>>,
+    mgr: State<'_, ManagedState>,
+) -> Result<ActionFeedback, String> {
+    let (snapshot, before) = {
+        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        if let Some(names) = extra_process_names {
+            guard.antigravity.extra_process_names = sanitize_extra_process_names(&names);
+        }
+        guard.antigravity.clash_routing_enabled = true;
+        if guard.antigravity.gateway_port.is_none() {
+            let gw = allocate_service_port(&guard)?;
+            guard.antigravity.gateway_port = Some(gw);
+        }
+        let before = capture_session_ports(&guard);
+        let _ = auto_resolve_port_conflicts(&mut guard)?;
+        save_state(&guard)?;
+        (guard.clone(), before)
+    };
+    terminate_sessions_on_moved_ports(&before, &snapshot)?;
+
+    // Ensure sing-box listens on the gateway port if an active Antigravity account is bound
+    let has_active_node = snapshot
+        .antigravity
+        .active_account_id
+        .as_deref()
+        .and_then(|aid| snapshot.service_accounts.iter().find(|a| a.id == aid))
+        .and_then(|a| a.node_id.as_ref())
+        .is_some();
+    if has_active_node {
+        let _ = mgr.singbox.start_or_reload(&snapshot);
+    }
+
+    apply_ag_clash(&snapshot)
+}
+
+#[tauri::command]
+fn disable_antigravity_clash_routing(
+    mgr: State<'_, ManagedState>,
+) -> Result<ActionFeedback, String> {
+    {
+        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        guard.antigravity.clash_routing_enabled = false;
+        save_state(&guard)?;
+    }
+    remove_ag_clash()
+}
+
+#[tauri::command]
+async fn restart_clash_verge_for_antigravity(
+    mgr: State<'_, ManagedState>,
+) -> Result<ActionFeedback, String> {
+    let snapshot = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
+    tokio::task::spawn_blocking(move || restart_clash_verge_and_verify(&snapshot))
+        .await
+        .map_err(|e| format!("重启 Clash Verge 任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn test_antigravity_gateway(
+    account_id: Option<String>,
+    mgr: State<'_, ManagedState>,
+) -> Result<ActionFeedback, String> {
+    let (snapshot, label, port, detour_enabled, detour_host, detour_port, is_proxy_proto) = {
+        let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let target_acc = match account_id
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            Some(aid) => guard
+                .service_accounts
+                .iter()
+                .find(|a| a.id == aid)
+                .cloned()
+                .ok_or_else(|| "未找到目标 Antigravity 账号".to_string())?,
+            None => {
+                let active_id = guard
+                    .antigravity
+                    .active_account_id
+                    .as_deref()
+                    .ok_or_else(|| "请先创建并激活一个 Antigravity 账号".to_string())?;
+                guard
+                    .service_accounts
+                    .iter()
+                    .find(|a| a.id == active_id && a.provider == ServiceProvider::Antigravity)
+                    .cloned()
+                    .ok_or_else(|| "当前激活的 Antigravity 账号不存在".to_string())?
+            }
+        };
+        let nid = target_acc
+            .node_id
+            .as_deref()
+            .ok_or_else(|| format!("账号「{}」尚未绑定 IP 节点，请先选择节点", target_acc.name))?;
+        let node = guard
+            .nodes
+            .iter()
+            .find(|n| n.id == nid)
+            .ok_or_else(|| "绑定的节点已不存在".to_string())?;
+        let (lbl, p) = if account_id
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .is_some()
+        {
+            let p = target_acc
+                .local_port
+                .ok_or_else(|| "该账号尚未分配本地代理端口".to_string())?;
+            (format!("{}（{}）", target_acc.name, node.name), p)
+        } else {
+            let gw = guard
+                .antigravity
+                .gateway_port
+                .ok_or_else(|| "尚未分配 Antigravity 固定网关端口".to_string())?;
+            (
+                format!("Antigravity 固定网关 · {}（{}）", target_acc.name, node.name),
+                gw,
+            )
+        };
+        (
+            guard.clone(),
+            lbl,
+            p,
+            node.detour_enabled,
+            node.detour_host.clone(),
+            node.detour_port,
+            matches!(node.protocol, Protocol::Http | Protocol::Socks),
+        )
+    };
+
+    if detour_enabled && is_proxy_proto && !is_port_listening(detour_port) {
+        return Err(format!(
+            "未检测到本地 Clash 跳板端口 {detour_host}:{detour_port}，请先启动 Clash 后再测。"
+        ));
+    }
+
+    let mut synced_just_now = false;
+    if !is_live_config_in_sync(&snapshot) || !is_port_listening(port) {
+        mgr.singbox.start_or_reload(&snapshot)?;
+        synced_just_now = true;
+    }
+
+    if !crate::singbox::hub_owns_port(port) {
+        return Err(format!(
+            "本地端口 127.0.0.1:{port} 未由本软件内置 sing-box 独占监听，已取消测试。"
+        ));
+    }
+
+    match run_antigravity_http_probe(port).await {
+        Ok(rep) => {
+            let sync_note = if synced_just_now {
+                "已先自动同步重载引擎 · "
+            } else {
+                ""
+            };
+            Ok(ActionFeedback {
+                ok: true,
+                message: format!(
+                    "{label} 实测通过 · 出口 IP {} ({}ms)",
+                    rep.exit_ip, rep.elapsed_ms
+                ),
+                detail: Some(format!(
+                    "{sync_note}HTTP CONNECT 127.0.0.1:{port} ✓ · Google {} ✓ · Gemini API {} ✓",
+                    rep.google_status, rep.gemini_status
+                )),
+            })
+        }
+        Err(err) => Ok(ActionFeedback {
+            ok: false,
+            message: format!("{label} 实测未通过 (127.0.0.1:{port})"),
+            detail: Some(err),
+        }),
+    }
+}
+
+// ============================================================================
+// Advanced Opt-In Docker Hardware Isolation Slots Commands
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateHardwareSlotInput {
+    pub name: String,
+    pub alias: String,
+    pub node_id: String,
+    pub timezone: Option<String>,
+    #[serde(default)]
+    pub browser_mode: BrowserMode,
+    #[serde(default)]
+    pub join_unified_group: bool,
+    #[serde(default)]
+    pub hide_single_provider: bool,
+    #[serde(default = "default_true_flag")]
+    pub start_immediately: bool,
+    #[serde(default)]
+    pub cpus: Option<f64>,
+    #[serde(default)]
+    pub memory_mb: Option<u64>,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateHardwareSlotInput {
+    pub id: String,
+    pub name: String,
+    pub node_id: Option<String>,
+    pub timezone: Option<String>,
+    pub browser_mode: BrowserMode,
+    pub join_unified_group: bool,
+    pub hide_single_provider: bool,
+    pub cpus: Option<f64>,
+    pub memory_mb: Option<u64>,
+}
+
+#[tauri::command]
+fn get_hardware_slots_overview(
+    mgr: State<'_, ManagedState>,
+) -> Result<HardwareSlotsOverview, String> {
+    let snapshot = {
+        let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        guard.clone()
+    };
+    Ok(inspect_hardware_slots_overview(&snapshot))
+}
+
+#[tauri::command]
+async fn prepare_hardware_slot_component(
+    component: String,
+    download_proxy: Option<String>,
+    mgr: State<'_, ManagedState>,
+) -> Result<ActionFeedback, String> {
+    let snapshot = {
+        let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        guard.clone()
+    };
+    let px = download_proxy.as_deref();
+    match component.trim() {
+        "docker" => install_docker_desktop(&snapshot, px).await,
+        "start_docker" => start_docker_desktop().await,
+        "singbox_linux" => download_linux_singbox(&snapshot, px).await,
+        "magpie_linux" => download_linux_magpie(&snapshot, px).await,
+        "claude_linux" => download_linux_claude(&snapshot, &mgr.singbox).await,
+        "images" => build_slot_images(&snapshot, px).await,
+        "all" => prepare_all_slot_components(&snapshot, &mgr.singbox, px).await,
+        other => Err(format!("未知的硬件槽组件操作: {other}")),
+    }
+}
+
+#[tauri::command]
+async fn create_hardware_slot(
+    input: CreateHardwareSlotInput,
+    mgr: State<'_, ManagedState>,
+) -> Result<ActionFeedback, String> {
+    let clean_alias = sanitize_slot_alias(&input.alias)?;
+    let clean_name = input.name.trim().to_string();
+    if clean_name.is_empty() {
+        return Err("硬件隔离槽名称不能为空".to_string());
+    }
+
+    let (slot, node, all_slots_snapshot) = {
+        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        if guard.hardware_slots.iter().any(|s| s.alias == clean_alias) {
+            return Err(format!("硬件槽别名 '{clean_alias}' 已存在，请换一个别名"));
+        }
+        let node = guard
+            .nodes
+            .iter()
+            .find(|n| n.id == input.node_id)
+            .cloned()
+            .ok_or_else(|| "未找到指定的代理节点".to_string())?;
+        if let Some(ref probe) = node.last_probe {
+            if let Some(ref cc) = probe.country {
+                if let Some(rname) = restricted_region_name(cc) {
+                    return Err(format!(
+                        "安全拦截：节点「{}」出口位于受限地区（{rname}），禁止绑定 Claude 硬件隔离槽！",
+                        node.name
+                    ));
+                }
+            }
+        }
+        let gw_port = allocate_slot_gateway_port(&guard)?;
+        let subnet_octet = allocate_slot_subnet_octet(&guard)?;
+        let mut fp = generate_hardware_fingerprint(&guard.hardware_slots, &clean_alias);
+        if let Some(c) = input.cpus {
+            fp.cpus = c.clamp(0.5, 8.0);
+        }
+        if let Some(m) = input.memory_mb {
+            fp.memory_mb = m.clamp(512, 8192);
+        }
+        let tz = input
+            .timezone
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| node.last_probe.as_ref().and_then(|p| p.timezone.clone()));
+        let slot = HardwareSlot {
+            id: format!("hw-{}", &Uuid::new_v4().simple().to_string()[..10]),
+            name: clean_name.clone(),
+            alias: clean_alias.clone(),
+            node_id: Some(node.id.clone()),
+            gateway_port: Some(gw_port),
+            subnet_octet,
+            timezone: tz,
+            browser_mode: input.browser_mode,
+            fingerprint: fp,
+            gateway_key: generate_slot_gateway_key(),
+            magpie_provider_id: slot_provider_id(&clean_alias),
+            magpie_group_id: input
+                .join_unified_group
+                .then(|| DEFAULT_UNIFIED_GROUP_ID.to_string()),
+            hide_single_provider: input.hide_single_provider,
+            source_magpie_dir_hash: None,
+            source_magpie_email: None,
+            enabled: false,
+            created_at: Utc::now().to_rfc3339(),
+        };
+        guard.hardware_slots.push(slot.clone());
+        save_state(&guard)?;
+        (slot, node, guard.hardware_slots.clone())
+    };
+
+    if !input.start_immediately {
+        return Ok(ActionFeedback {
+            ok: true,
+            message: format!("已创建硬件隔离槽「{}」（待命状态）", slot.name),
+            detail: Some(format!(
+                "已分配独立硬件指纹 ({} / {})，可随时一键启用。",
+                slot.fingerprint.hostname, slot.fingerprint.mac_address
+            )),
+        });
+    }
+
+    if let Err(err) = start_hardware_slot_containers(&slot, &node).await {
+        return Err(format!("已创建槽位配置，但启动隔离容器失败：{err}"));
+    }
+
+    let updated_all = {
+        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        if let Some(s) = guard.hardware_slots.iter_mut().find(|x| x.id == slot.id) {
+            s.enabled = true;
+        }
+        save_state(&guard)?;
+        guard.hardware_slots.clone()
+    };
+
+    let active_slot = updated_all
+        .iter()
+        .find(|s| s.id == slot.id)
+        .cloned()
+        .unwrap_or(slot);
+    let _ = all_slots_snapshot;
+    let magpie_note = match register_slot_in_host_magpie(&active_slot, &updated_all) {
+        Ok(true) => format!(
+            "已自动接入宿主机 Magpie（remote-magpie: {}）",
+            active_slot.magpie_provider_id
+        ),
+        Ok(false) => "未检测到宿主机 Magpie，已开放独立回环网关".to_string(),
+        Err(e) => format!("槽已启动，但注册宿主机 Magpie 失败（可稍后点同步）：{e}"),
+    };
+
+    Ok(ActionFeedback {
+        ok: true,
+        message: format!("硬件隔离槽「{}」已启动就绪", active_slot.name),
+        detail: Some(format!(
+            "回环网关 127.0.0.1:{} · 主机名 {} · MAC {} · {magpie_note}",
+            active_slot.gateway_port.unwrap_or(0),
+            active_slot.fingerprint.hostname,
+            active_slot.fingerprint.mac_address
+        )),
+    })
+}
+
+/// One-click switch (upgrade) an existing local Magpie account to a Docker Hardware Isolation Slot.
+/// Preserves the local Magpie directory & Keychain completely untouched for lossless 1-click downgrade!
+#[tauri::command]
+async fn upgrade_magpie_account_to_hardware_slot(
+    dir_hash: String,
+    join_unified_group: Option<bool>,
+    hide_single_provider: Option<bool>,
+    mgr: State<'_, ManagedState>,
+) -> Result<ActionFeedback, String> {
+    let (slot, node, binding_id_to_stop) = {
+        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let binding = guard
+            .magpie_bindings
+            .iter()
+            .find(|b| b.dir_hash == dir_hash)
+            .cloned()
+            .ok_or_else(|| {
+                "请先在上方为该 Magpie 账号绑定一个独享 IP 节点，再一键升级为硬件隔离槽。".to_string()
+            })?;
+        let node_id = binding.node_id.clone().ok_or_else(|| {
+            "该 Magpie 账号尚未绑定代理节点，请先选择独享住宅节点。".to_string()
+        })?;
+        let node = guard
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .cloned()
+            .ok_or_else(|| "绑定的代理节点不存在，请重新选择节点。".to_string())?;
+        if let Some(ref probe) = node.last_probe {
+            if let Some(ref cc) = probe.country {
+                if let Some(rname) = restricted_region_name(cc) {
+                    return Err(format!(
+                        "安全拦截：节点「{}」出口位于受限地区（{rname}），禁止用于 Claude 硬件隔离槽！",
+                        node.name
+                    ));
+                }
+            }
+        }
+
+        // Reuse existing previously-downgraded slot for this dir_hash so its hardware identity & login volume persist!
+        if let Some(existing) = guard
+            .hardware_slots
+            .iter_mut()
+            .find(|s| s.source_magpie_dir_hash.as_deref() == Some(dir_hash.as_str()))
+        {
+            existing.node_id = Some(node.id.clone());
+            if existing.timezone.is_none() {
+                existing.timezone = binding
+                    .timezone
+                    .clone()
+                    .or_else(|| node.last_probe.as_ref().and_then(|p| p.timezone.clone()));
+            }
+            if existing.gateway_key.trim().is_empty()
+                || existing.gateway_key.starts_with("sk-magpie-")
+            {
+                existing.gateway_key = generate_slot_gateway_key();
+            }
+            if let Some(j) = join_unified_group {
+                existing.magpie_group_id = j.then(|| DEFAULT_UNIFIED_GROUP_ID.to_string());
+            }
+            if let Some(h) = hide_single_provider {
+                existing.hide_single_provider = h;
+            }
+            let cloned = existing.clone();
+            save_state(&guard)?;
+            (cloned, node, binding.id)
+        } else {
+            let short_hash = &dir_hash[..dir_hash.len().min(6)];
+            let mut alias = sanitize_slot_alias(&format!("mg-{short_hash}"))
+                .unwrap_or_else(|_| format!("slot-{}", guard.hardware_slots.len() + 1));
+            let mut n = 2usize;
+            while guard.hardware_slots.iter().any(|s| s.alias == alias) {
+                alias = format!("mg-{short_hash}-{n}");
+                n += 1;
+            }
+            let gw_port = allocate_slot_gateway_port(&guard)?;
+            let subnet_octet = allocate_slot_subnet_octet(&guard)?;
+            let fp = generate_hardware_fingerprint(&guard.hardware_slots, &dir_hash);
+            let slot = HardwareSlot {
+                id: format!("hw-{}", &Uuid::new_v4().simple().to_string()[..10]),
+                name: format!("{} 硬件槽", binding.label),
+                alias: alias.clone(),
+                node_id: Some(node.id.clone()),
+                gateway_port: Some(gw_port),
+                subnet_octet,
+                timezone: binding
+                    .timezone
+                    .clone()
+                    .or_else(|| node.last_probe.as_ref().and_then(|p| p.timezone.clone())),
+                browser_mode: BrowserMode::IsolatedChrome,
+                fingerprint: fp,
+                gateway_key: generate_slot_gateway_key(),
+                magpie_provider_id: slot_provider_id(&alias),
+                magpie_group_id: join_unified_group
+                    .unwrap_or(true)
+                    .then(|| DEFAULT_UNIFIED_GROUP_ID.to_string()),
+                hide_single_provider: hide_single_provider.unwrap_or(false),
+                source_magpie_dir_hash: Some(dir_hash.clone()),
+                source_magpie_email: Some(binding.email.clone()),
+                enabled: false,
+                created_at: Utc::now().to_rfc3339(),
+            };
+            guard.hardware_slots.push(slot.clone());
+            save_state(&guard)?;
+            (slot, node, binding.id)
+        }
+    };
+
+    // Safely stop local Claude sessions for this Magpie binding first (avoids dual-endpoint RT contention)
+    let _ = terminate_magpie_binding_processes(&binding_id_to_stop);
+
+    start_hardware_slot_containers(&slot, &node).await?;
+
+    let (active_slot, all_slots) = {
+        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        if let Some(s) = guard.hardware_slots.iter_mut().find(|x| x.id == slot.id) {
+            s.enabled = true;
+        }
+        save_state(&guard)?;
+        let active = guard
+            .hardware_slots
+            .iter()
+            .find(|x| x.id == slot.id)
+            .cloned()
+            .unwrap_or(slot);
+        (active, guard.hardware_slots.clone())
+    };
+
+    let magpie_note = match register_slot_in_host_magpie(&active_slot, &all_slots) {
+        Ok(true) => format!(
+            "已接入宿主机 Magpie（{}），本机旧登录目录完好保留，随时可一键无损降级回本机。",
+            active_slot.magpie_provider_id
+        ),
+        Ok(false) => "未检测到宿主机 Magpie。".to_string(),
+        Err(e) => format!("隔离槽已启动，同步宿主机 Magpie 失败：{e}"),
+    };
+
+    Ok(ActionFeedback {
+        ok: true,
+        message: format!("已一键切换为硬件隔离槽「{}」", active_slot.name),
+        detail: Some(format!(
+            "独立主机 {} · MAC {} · 网关 :{} · {magpie_note}",
+            active_slot.fingerprint.hostname,
+            active_slot.fingerprint.mac_address,
+            active_slot.gateway_port.unwrap_or(0)
+        )),
+    })
+}
+
+/// One-click switch ON (upgrade) or OFF (downgrade back to local mode) for a single hardware slot.
+#[tauri::command]
+async fn switch_hardware_slot_mode(
+    slot_id: String,
+    enabled: bool,
+    mgr: State<'_, ManagedState>,
+) -> Result<ActionFeedback, String> {
+    if !enabled {
+        // ONE-CLICK DOWNGRADE TO LOCAL MODE: stop containers, unregister remote-magpie, preserve identity & volume,
+        // and ensure host sing-box + local Magpie proxies are healthy!
+        let (slot, snapshot) = {
+            let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+            let slot = guard
+                .hardware_slots
+                .iter_mut()
+                .find(|s| s.id == slot_id)
+                .ok_or_else(|| "未找到该硬件隔离槽".to_string())?;
+            slot.enabled = false;
+            let cloned = slot.clone();
+            save_state(&guard)?;
+            sync_runtime_scripts(&guard)?;
+            (cloned, guard.clone())
+        };
+        stop_hardware_slot_containers(&slot);
+        unregister_slot_from_host_magpie(&slot, &snapshot.hardware_slots);
+        if magpie_config_dir().join("providers.json").is_file() {
+            let _ = sync_magpie_providers_proxies(&snapshot);
+        }
+        let _ = auto_reload_if_running(&mgr, &snapshot);
+
+        return Ok(ActionFeedback {
+            ok: true,
+            message: format!("已将「{}」一键降级回本机模式", slot.name),
+            detail: Some(
+                "已停止隔离容器并从宿主机 Magpie 注销远端槽（独立硬件指纹与槽内登录卷已保留，随时可一键重新升级启用）。"
+                    .to_string(),
+            ),
+        });
+    }
+
+    // ONE-CLICK UPGRADE / ENABLE SLOT
+    let (slot, node, local_binding_to_stop) = {
+        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let idx = guard
+            .hardware_slots
+            .iter()
+            .position(|s| s.id == slot_id)
+            .ok_or_else(|| "未找到该硬件隔离槽".to_string())?;
+        if guard.hardware_slots[idx].gateway_port.is_none() {
+            let p = allocate_slot_gateway_port(&guard)?;
+            guard.hardware_slots[idx].gateway_port = Some(p);
+        }
+        if guard.hardware_slots[idx].gateway_key.trim().is_empty()
+            || guard.hardware_slots[idx].gateway_key.starts_with("sk-magpie-")
+        {
+            guard.hardware_slots[idx].gateway_key = generate_slot_gateway_key();
+        }
+        let slot = guard.hardware_slots[idx].clone();
+        let node_id = slot
+            .node_id
+            .as_deref()
+            .ok_or_else(|| "该硬件隔离槽尚未绑定代理节点，请先编辑绑定节点。".to_string())?;
+        let node = guard
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .cloned()
+            .ok_or_else(|| "绑定的代理节点不存在，请重新选择节点。".to_string())?;
+        let local_bid = slot.source_magpie_dir_hash.as_ref().and_then(|h| {
+            guard
+                .magpie_bindings
+                .iter()
+                .find(|b| &b.dir_hash == h)
+                .map(|b| b.id.clone())
+        });
+        save_state(&guard)?;
+        (slot, node, local_bid)
+    };
+
+    if let Some(bid) = local_binding_to_stop {
+        let _ = terminate_magpie_binding_processes(&bid);
+    }
+
+    start_hardware_slot_containers(&slot, &node).await?;
+
+    let (active_slot, all_slots) = {
+        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        if let Some(s) = guard.hardware_slots.iter_mut().find(|x| x.id == slot_id) {
+            s.enabled = true;
+        }
+        save_state(&guard)?;
+        let active = guard
+            .hardware_slots
+            .iter()
+            .find(|x| x.id == slot_id)
+            .cloned()
+            .unwrap_or(slot);
+        (active, guard.hardware_slots.clone())
+    };
+
+    let reg_note = match register_slot_in_host_magpie(&active_slot, &all_slots) {
+        Ok(true) => format!("已重新注册到宿主机 Magpie（{}）", active_slot.magpie_provider_id),
+        Ok(false) => "宿主机未安装 Magpie，已开放独立回环网关".to_string(),
+        Err(e) => format!("容器已启动，注册宿主机 Magpie 失败：{e}"),
+    };
+
+    Ok(ActionFeedback {
+        ok: true,
+        message: format!("硬件隔离槽「{}」已一键切换启用", active_slot.name),
+        detail: Some(format!(
+            "独立主机 {} · 网关 127.0.0.1:{} · {reg_note}",
+            active_slot.fingerprint.hostname,
+            active_slot.gateway_port.unwrap_or(0)
+        )),
+    })
+}
+
+/// Global 1-click downgrade ALL hardware isolation slots back to local native / Magpie mode.
+#[tauri::command]
+fn downgrade_all_hardware_slots(mgr: State<'_, ManagedState>) -> Result<ActionFeedback, String> {
+    let (downgraded, snapshot) = {
+        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let mut list = Vec::new();
+        for s in &mut guard.hardware_slots {
+            if s.enabled {
+                s.enabled = false;
+                list.push(s.clone());
+            }
+        }
+        save_state(&guard)?;
+        sync_runtime_scripts(&guard)?;
+        (list, guard.clone())
+    };
+
+    for s in &downgraded {
+        stop_hardware_slot_containers(s);
+        unregister_slot_from_host_magpie(s, &snapshot.hardware_slots);
+    }
+    if magpie_config_dir().join("providers.json").is_file() {
+        let _ = sync_magpie_providers_proxies(&snapshot);
+    }
+    let _ = auto_reload_if_running(&mgr, &snapshot);
+
+    Ok(ActionFeedback {
+        ok: true,
+        message: format!(
+            "已将全部 {} 个活跃硬件隔离槽一键降级回本机模式",
+            downgraded.len()
+        ),
+        detail: Some(
+            "所有槽位硬件指纹与数据卷均已保留，宿主机 sing-box 与本机 Magpie 桥接已恢复正常。".to_string(),
+        ),
+    })
+}
+
+#[tauri::command]
+async fn update_hardware_slot(
+    input: UpdateHardwareSlotInput,
+    mgr: State<'_, ManagedState>,
+) -> Result<ActionFeedback, String> {
+    let clean_name = input.name.trim().to_string();
+    if clean_name.is_empty() {
+        return Err("硬件槽名称不能为空".to_string());
+    }
+
+    let (slot, maybe_node, was_enabled, all_slots) = {
+        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let node = match input.node_id.as_deref() {
+            Some(nid) if !nid.is_empty() => {
+                let n = guard
+                    .nodes
+                    .iter()
+                    .find(|x| x.id == nid)
+                    .cloned()
+                    .ok_or_else(|| "未找到目标代理节点".to_string())?;
+                if let Some(ref probe) = n.last_probe {
+                    if let Some(ref cc) = probe.country {
+                        if let Some(rname) = restricted_region_name(cc) {
+                            return Err(format!(
+                                "安全拦截：节点「{}」出口位于受限地区（{rname}），禁止绑定 Claude 硬件隔离槽！",
+                                n.name
+                            ));
+                        }
+                    }
+                }
+                Some(n)
+            }
+            _ => None,
+        };
+        let slot = guard
+            .hardware_slots
+            .iter_mut()
+            .find(|s| s.id == input.id)
+            .ok_or_else(|| "未找到该硬件隔离槽".to_string())?;
+        let was_enabled = slot.enabled;
+        slot.name = clean_name;
+        slot.node_id = node.as_ref().map(|n| n.id.clone());
+        slot.timezone = input
+            .timezone
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                node.as_ref()
+                    .and_then(|n| n.last_probe.as_ref())
+                    .and_then(|p| p.timezone.clone())
+            });
+        slot.browser_mode = input.browser_mode;
+        slot.magpie_group_id = input
+            .join_unified_group
+            .then(|| DEFAULT_UNIFIED_GROUP_ID.to_string());
+        slot.hide_single_provider = input.hide_single_provider;
+        if let Some(c) = input.cpus {
+            slot.fingerprint.cpus = c.clamp(0.5, 8.0);
+        }
+        if let Some(m) = input.memory_mb {
+            slot.fingerprint.memory_mb = m.clamp(512, 8192);
+        }
+        if slot.node_id.is_none() {
+            slot.enabled = false;
+        }
+        let cloned = slot.clone();
+        save_state(&guard)?;
+        (cloned, node, was_enabled, guard.hardware_slots.clone())
+    };
+
+    if was_enabled {
+        if let Some(ref node) = maybe_node {
+            start_hardware_slot_containers(&slot, node).await?;
+            let _ = register_slot_in_host_magpie(&slot, &all_slots);
+            return Ok(ActionFeedback {
+                ok: true,
+                message: format!("已更新并重启硬件隔离槽「{}」", slot.name),
+                detail: Some(format!("绑定节点：{}", node.name)),
+            });
+        } else {
+            stop_hardware_slot_containers(&slot);
+            unregister_slot_from_host_magpie(&slot, &all_slots);
+            return Ok(ActionFeedback {
+                ok: true,
+                message: format!("硬件隔离槽「{}」已解绑节点并自动降级停机", slot.name),
+                detail: None,
+            });
+        }
+    }
+
+    Ok(ActionFeedback {
+        ok: true,
+        message: format!("已保存硬件隔离槽「{}」配置", slot.name),
+        detail: None,
+    })
+}
+
+#[tauri::command]
+fn regenerate_hardware_slot_fingerprint(
+    slot_id: String,
+    mgr: State<'_, ManagedState>,
+) -> Result<ActionFeedback, String> {
+    let fp = {
+        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let existing_clone = guard.hardware_slots.clone();
+        let slot = guard
+            .hardware_slots
+            .iter_mut()
+            .find(|s| s.id == slot_id)
+            .ok_or_else(|| "未找到该硬件隔离槽".to_string())?;
+        if slot.enabled {
+            return Err("请先将此槽降级停机后再重新生成硬件指纹（避免在线状态切换设备身份引发风控）。".to_string());
+        }
+        let mut next_fp = generate_hardware_fingerprint(&existing_clone, &slot.alias);
+        next_fp.cpus = slot.fingerprint.cpus;
+        next_fp.memory_mb = slot.fingerprint.memory_mb;
+        slot.fingerprint = next_fp.clone();
+        let _ = crate::hardware_slots::materialize_slot_identity_files(slot);
+        save_state(&guard)?;
+        next_fp
+    };
+
+    Ok(ActionFeedback {
+        ok: true,
+        message: "已重新生成独立硬件指纹档案".to_string(),
+        detail: Some(format!(
+            "主机名 {} · MAC {} · machine-id {}… · 机型 {} {}",
+            fp.hostname,
+            fp.mac_address,
+            &fp.machine_id[..8],
+            fp.sys_vendor,
+            fp.product_name
+        )),
+    })
+}
+
+#[tauri::command]
+fn delete_hardware_slot(
+    slot_id: String,
+    mgr: State<'_, ManagedState>,
+) -> Result<AppState, String> {
+    let (removed, snapshot) = {
+        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let idx = guard
+            .hardware_slots
+            .iter()
+            .position(|s| s.id == slot_id)
+            .ok_or_else(|| "未找到该硬件隔离槽".to_string())?;
+        let removed = guard.hardware_slots.remove(idx);
+        save_state(&guard)?;
+        (removed, guard.clone())
+    };
+
+    cleanup_deleted_hardware_slot(&removed);
+    unregister_slot_from_host_magpie(&removed, &snapshot.hardware_slots);
+    Ok(snapshot.redacted_for_ui())
+}
+
+#[tauri::command]
+fn launch_hardware_slot_signin(
+    slot_id: String,
+    mgr: State<'_, ManagedState>,
+) -> Result<ActionFeedback, String> {
+    let (slot, node_name) = {
+        let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let slot = guard
+            .hardware_slots
+            .iter()
+            .find(|s| s.id == slot_id)
+            .cloned()
+            .ok_or_else(|| "未找到该硬件隔离槽".to_string())?;
+        let node_name = slot
+            .node_id
+            .as_deref()
+            .and_then(|nid| guard.nodes.iter().find(|n| n.id == nid))
+            .map(|n| n.name.clone())
+            .unwrap_or_else(|| "未命名节点".to_string());
+        (slot, node_name)
+    };
+    launch_hardware_slot_signin_terminal(&slot, &node_name)
+}
+
+#[tauri::command]
+fn open_hardware_slot_browser(
+    slot_id: String,
+    url: Option<String>,
+    mgr: State<'_, ManagedState>,
+) -> Result<ActionFeedback, String> {
+    let (slot, node) = {
+        let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let slot = guard
+            .hardware_slots
+            .iter()
+            .find(|s| s.id == slot_id)
+            .cloned()
+            .ok_or_else(|| "未找到该硬件隔离槽".to_string())?;
+        let node_id = slot
+            .node_id
+            .as_deref()
+            .ok_or_else(|| "该硬件槽尚未绑定代理节点".to_string())?;
+        let node = guard
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .cloned()
+            .ok_or_else(|| "绑定的代理节点不存在".to_string())?;
+        (slot, node)
+    };
+    let target = url
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| s.starts_with("https://"))
+        .unwrap_or("https://claude.ai");
+    open_hw_slot_browser(&slot, &node, &mgr.singbox, target)
+}
+
+#[tauri::command]
+async fn self_test_hardware_slot(
+    slot_id: String,
+    mgr: State<'_, ManagedState>,
+) -> Result<HardwareSlotSelfTestReport, String> {
+    let (slot, node) = {
+        let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let slot = guard
+            .hardware_slots
+            .iter()
+            .find(|s| s.id == slot_id)
+            .cloned()
+            .ok_or_else(|| "未找到该硬件隔离槽".to_string())?;
+        let node = slot
+            .node_id
+            .as_deref()
+            .and_then(|nid| guard.nodes.iter().find(|n| n.id == nid))
+            .cloned();
+        (slot, node)
+    };
+    run_hardware_slot_self_test(&slot, node.as_ref()).await
+}
+
+#[tauri::command]
+fn sync_hardware_slot_magpie(
+    slot_id: String,
+    mgr: State<'_, ManagedState>,
+) -> Result<ActionFeedback, String> {
+    let (slot, all_slots) = {
+        let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let slot = guard
+            .hardware_slots
+            .iter()
+            .find(|s| s.id == slot_id)
+            .cloned()
+            .ok_or_else(|| "未找到该硬件隔离槽".to_string())?;
+        (slot, guard.hardware_slots.clone())
+    };
+    if !slot.enabled {
+        return Err("该硬件隔离槽处于降级停机状态，请先启用后再同步到宿主机 Magpie。".to_string());
+    }
+    let synced = register_slot_in_host_magpie(&slot, &all_slots)?;
+    if synced {
+        Ok(ActionFeedback {
+            ok: true,
+            message: format!("已将「{}」同步注册到宿主机 Magpie", slot.name),
+            detail: Some(format!("Provider ID: {}", slot.magpie_provider_id)),
+        })
+    } else {
+        Ok(ActionFeedback {
+            ok: false,
+            message: "本机未检测到 /Applications/magpie.app".to_string(),
+            detail: None,
+        })
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2476,11 +4292,36 @@ pub fn run() {
         singbox: SingboxManager::default(),
         embedded_viewer: Mutex::new(EmbeddedViewerSession::default()),
         last_magpie_guard_run: Mutex::new(None),
+        last_maintenance_warnings: Mutex::new(Vec::new()),
+        watchdog_alert: Mutex::new(None),
     };
 
     tauri::Builder::default()
         .manage(managed)
         .setup(|app| {
+            // Automatic maintenance (telemetry purge, orphan probes, browser broker, pf guard staleness).
+            if let Some(st) = app.state::<ManagedState>().app_state.lock().ok().map(|g| g.clone()) {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    let warnings = run_automatic_maintenance(&st, true);
+                    if let Ok(mut last) = handle.state::<ManagedState>().last_maintenance_warnings.lock() {
+                        *last = warnings;
+                    }
+                });
+            }
+            // Watchdog (user-approved), every 5 s: kill sessions whose port was taken over by a
+            // foreign program (incl. the in-app checker view), re-redirect IDE-bundled claude
+            // binaries and re-point ~/.local/bin/claude. A panic in one tick never stops the loop.
+            {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    let h = handle.clone();
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        watchdog_tick(&h);
+                    }));
+                });
+            }
             // If LaunchAgent plist exists & system allows it, ensure LaunchAgent + sing-box are online on startup
             let plist_exists = crate::singbox::launch_agent_plist_path().is_file();
             if plist_exists && !crate::singbox::is_launch_agent_disabled_by_system() {
@@ -2502,7 +4343,7 @@ pub fn run() {
             let quit_item = MenuItem::with_id(
                 app,
                 "quit",
-                "退出界面（保持代理运行）",
+                "隐藏界面（后台继续保护）",
                 true,
                 None::<&str>,
             )?;
@@ -2516,10 +4357,7 @@ pub fn run() {
                 .tooltip("Claude Proxy Hub")
                 .on_menu_event(|app_handle, event| match event.id.as_ref() {
                     "show" => {
-                        if let Some(win) = app_handle.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.set_focus();
-                        }
+                        show_and_focus_main_window(app_handle);
                     }
                     "reload" => {
                         let mgr = app_handle.state::<ManagedState>();
@@ -2533,11 +4371,8 @@ pub fn run() {
                         restart_app_inner(app_handle, &mgr);
                     }
                     "quit" => {
-                        let mgr = app_handle.state::<ManagedState>();
-                        close_embedded_session_inner(app_handle, &mgr);
-                        // NEVER kill main sing-box on GUI quit: Claude depends on it staying alive!
-                        mgr.singbox.cleanup_inspector_only();
-                        app_handle.exit(0);
+                        // User-approved: never exit, only hide, so the watchdog keeps running.
+                        hide_all_windows(app_handle);
                     }
                     _ => {}
                 })
@@ -2548,11 +4383,7 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        let app_handle = tray.app_handle();
-                        if let Some(win) = app_handle.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.set_focus();
-                        }
+                        show_and_focus_main_window(tray.app_handle());
                     }
                 });
 
@@ -2566,13 +4397,18 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let _ = window.hide();
+                if window.label() == "main" {
+                    hide_all_windows(window.app_handle());
+                } else {
+                    let _ = window.hide();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
             get_state,
             get_preflight,
             get_engine_status,
+            get_guard_health,
             start_or_reload_engine,
             stop_engine,
             get_logs,
@@ -2621,26 +4457,53 @@ pub fn run() {
             set_singbox_autostart,
             open_macos_login_items,
             restart_app,
+            get_service_accounts_runtime,
+            create_service_account,
+            update_service_account,
+            delete_service_account,
+            set_active_antigravity_account,
+            launch_service_account_browser,
+            terminate_service_account_browser,
+            get_antigravity_clash_status,
+            import_clash_antigravity_nodes,
+            adopt_existing_antigravity_setup,
+            apply_antigravity_clash_routing,
+            disable_antigravity_clash_routing,
+            restart_clash_verge_for_antigravity,
+            test_antigravity_gateway,
+            get_hardware_slots_overview,
+            prepare_hardware_slot_component,
+            create_hardware_slot,
+            upgrade_magpie_account_to_hardware_slot,
+            switch_hardware_slot_mode,
+            downgrade_all_hardware_slots,
+            update_hardware_slot,
+            regenerate_hardware_slot_fingerprint,
+            delete_hardware_slot,
+            launch_hardware_slot_signin,
+            open_hardware_slot_browser,
+            self_test_hardware_slot,
+            sync_hardware_slot_magpie,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Claude Proxy Hub")
         .run(|app_handle, event| match event {
+            tauri::RunEvent::ExitRequested { code: None, api, .. } => {
+                // Cmd+Q / Dock "Quit": keep running hidden (watchdog stays alive). Programmatic
+                // exits (restart, code Some) are not affected.
+                api.prevent_exit();
+                hide_all_windows(app_handle);
+            }
             tauri::RunEvent::Exit => {
                 let mgr = app_handle.state::<ManagedState>();
                 // Leave main sing-box running independently even after GUI exits
                 mgr.singbox.cleanup_inspector_only();
             }
             #[cfg(target_os = "macos")]
-            tauri::RunEvent::Reopen {
-                has_visible_windows,
-                ..
-            } => {
-                if !has_visible_windows {
-                    if let Some(win) = app_handle.get_webview_window("main") {
-                        let _ = win.show();
-                        let _ = win.set_focus();
-                    }
-                }
+            tauri::RunEvent::Reopen { .. } => {
+                // Always restore & focus main window on Dock click (covers closed, minimized,
+                // Cmd+H hidden, or unfocused/other-Space windows).
+                show_and_focus_main_window(app_handle);
             }
             _ => {}
         });
