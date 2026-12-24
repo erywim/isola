@@ -9,14 +9,17 @@ pub mod models;
 pub mod parser;
 pub mod singbox;
 pub mod storage;
+pub mod sys_fast;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -49,7 +52,8 @@ use crate::installer::{
 use crate::magpie_bridge::{
     get_binding_active_claude_pids, harden_magpie_for_bridge, inspect_magpie_bridge_status,
     magpie_config_dir, mask_email, prepare_and_launch_magpie_signin,
-    read_default_claude_oauth_email, read_magpie_claude_logins, reconcile_magpie_drift_if_enabled,
+    read_default_claude_oauth_email, read_magpie_claude_logins,
+    reconcile_magpie_drift_from_status, reconcile_magpie_drift_if_enabled,
     spawn_magpie_signin_terminal, sync_magpie_providers_proxies,
     terminate_magpie_binding_processes, try_auto_bind_completed_signin, HELD_DEFAULT_EMAIL,
     HELD_DEFAULT_KEY,
@@ -65,13 +69,17 @@ use crate::antigravity::{
     terminate_service_account_chrome,
 };
 use crate::hardware_slots::{
-    build_slot_images, cleanup_deleted_hardware_slot, download_linux_claude, download_linux_magpie,
-    download_linux_singbox, generate_hardware_fingerprint, generate_slot_gateway_key,
-    inspect_hardware_slots_overview, install_docker_desktop, launch_hardware_slot_signin_terminal,
+    build_slot_images, cancel_hardware_slot_signin_session,
+    cleanup_all_hardware_slot_signin_sessions, cleanup_deleted_hardware_slot,
+    download_linux_claude, download_linux_magpie, download_linux_singbox,
+    generate_hardware_fingerprint, generate_slot_gateway_key, inspect_hardware_slots_overview,
+    install_docker_desktop, launch_hardware_slot_signin_terminal,
     open_hardware_slot_browser as open_hw_slot_browser, prepare_all_slot_components,
     register_slot_in_host_magpie, run_hardware_slot_self_test, sanitize_slot_alias,
     slot_provider_id, start_docker_desktop, start_hardware_slot_containers,
-    stop_hardware_slot_containers, unregister_slot_from_host_magpie, DEFAULT_UNIFIED_GROUP_ID,
+    start_hardware_slot_signin_session, stop_hardware_slot_containers,
+    submit_hardware_slot_signin_code, unregister_slot_from_host_magpie, DownloadNetworkMode,
+    HardwareSlotSigninSessionInfo, DEFAULT_UNIFIED_GROUP_ID,
 };
 use crate::models::{
     AccountKind, AccountProfile, AccountRuntimeInfo, ActionFeedback, AntigravityClashStatus,
@@ -79,19 +87,20 @@ use crate::models::{
     FullDiagnosticReport, HardwareSlot, HardwareSlotSelfTestReport, HardwareSlotsOverview,
     LegacyImportResult, MagpieAccountBinding, MagpieBridgeStatus, MultiAccountAuditReport,
     NodeProbeResult, PendingLoginUrl, PreflightReport, Protocol, SecurityGuardReport,
-    ServiceAccount, ServiceAccountRuntimeInfo, ServiceProvider,
+    ServiceAccount, ServiceAccountRuntimeInfo, ServiceProvider, StartupPermissions,
 };
 use crate::parser::{build_residential_proxy_node, parse_link, parse_links_batch};
 use crate::singbox::{
     auto_resolve_port_conflicts, check_url_via_local_proxy, is_live_config_in_sync,
     probe_node_ephemeral, read_log_tail, restricted_region_name,
-    run_lightweight_heartbeat_via_port, switch_residential_protocol, terminate_inspector_process,
-    SingboxManager, LIVE_MONITOR_INTERVAL_SECS,
+    run_lightweight_heartbeat_via_port_async, switch_residential_protocol,
+    terminate_inspector_process, SingboxManager, LIVE_MONITOR_INTERVAL_SECS,
 };
 use crate::storage::{
     allocate_port, allocate_service_port, allocate_slot_gateway_port, allocate_slot_subnet_octet,
-    allocate_socks_port, home_dir, hub_root, import_legacy_nodes_from_claude_proxy,
-    is_port_listening, load_state, save_state, shim_bin_path,
+    allocate_socks_port, allocate_socks_port_excluding, home_dir, hub_root,
+    import_legacy_nodes_from_claude_proxy, is_port_listening, load_state, save_state,
+    shim_bin_path,
 };
 
 #[derive(Default)]
@@ -106,7 +115,7 @@ pub struct EmbeddedViewerSession {
 
 pub struct ManagedState {
     pub app_state: Mutex<AppState>,
-    pub singbox: SingboxManager,
+    pub singbox: Arc<SingboxManager>,
     pub embedded_viewer: Mutex<EmbeddedViewerSession>,
     pub last_magpie_guard_run: Mutex<Option<Instant>>,
     /// Warnings from the last run_automatic_maintenance (startup / engine reload), shown in the UI banner.
@@ -119,6 +128,8 @@ pub struct ManagedState {
     pub monitor_last_notified: Mutex<HashMap<String, (bool, Instant)>>,
     /// Live health summary line inside the macOS menu bar tray menu.
     pub tray_status_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    /// Tracks whether the initially hidden main window has been revealed after first paint.
+    pub main_window_revealed: AtomicBool,
 }
 
 impl ManagedState {
@@ -139,9 +150,14 @@ fn send_macos_health_notification(title: &str, body: &str, urgent: bool) {
         } else {
             "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run"
         };
-        let _ = Command::new("/usr/bin/osascript")
-            .args(["-e", script, "--", title, body])
-            .output();
+        let t = title.to_string();
+        let b = body.to_string();
+        // Fire-and-forget on a background thread so osascript never stalls the monitor loop!
+        std::thread::spawn(move || {
+            let _ = Command::new("/usr/bin/osascript")
+                .args(["-e", script, "--", &t, &b])
+                .output();
+        });
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -215,6 +231,15 @@ fn update_tray_health_indicator(app: &AppHandle, eng: &EngineStatus) {
         )
     };
 
+    static LAST_TRAY: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
+    let tray_lock = LAST_TRAY.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = tray_lock.lock() {
+        if g.as_ref().is_some_and(|(t, m)| t == &tooltip && m == &menu_label) {
+            return;
+        }
+        *g = Some((tooltip.clone(), menu_label.clone()));
+    }
+
     if let Some(tray) = app.tray_by_id("main-tray") {
         let _ = tray.set_tooltip(Some(&tooltip));
     }
@@ -236,17 +261,17 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
         Err(_) => return mgr.singbox.status(&crate::storage::default_state()),
     };
 
-    let pre_status = mgr.singbox.status(&snapshot);
+    let mut pre_status = mgr.singbox.status(&snapshot);
     if !pre_status.running || pre_status.active_ports.is_empty() {
         mgr.singbox.set_monitor_last_sweep_now();
-        let eng = mgr.singbox.status(&snapshot);
-        update_tray_health_indicator(app, &eng);
-        let _ = app.emit("proxy-health-updated", &eng);
-        return eng;
+        pre_status.monitor_last_sweep_at = mgr.singbox.monitor_last_sweep_at();
+        update_tray_health_indicator(app, &pre_status);
+        let _ = app.emit("proxy-health-updated", &pre_status);
+        return pre_status;
     }
 
     // Deduplicate active ports by node_id (prioritize local SOCKS5 ports first so browser gateways check first)
-    let mut targets: Vec<(crate::models::ProxyNode, u16, String)> = Vec::new();
+    let mut targets: Vec<(crate::models::ProxyNode, u16, String, bool)> = Vec::new();
     let mut seen_nodes: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut ordered_ports = pre_status.active_ports.clone();
     ordered_ports.sort_by_key(|p| if p.account_id.starts_with("socks-") { 0 } else { 1 });
@@ -256,54 +281,76 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
             continue;
         }
         if let Some(node) = snapshot.nodes.iter().find(|n| n.id == pb.node_id) {
-            targets.push((node.clone(), pb.port, pb.account_name.clone()));
+            // `pb.listening` in `pre_status` was ALREADY verified against `foreign_held_ports`!
+            targets.push((node.clone(), pb.port, pb.account_name.clone(), pb.listening));
         }
     }
 
+    // Run all distinct node HTTP-204 heartbeats CONCURRENTLY via async reqwest (tiny 40ms stagger,
+    // zero `/usr/bin/curl` forks, 10x-20x faster when monitoring multiple nodes!).
+    let raw_results: Vec<(crate::models::ProxyNode, u16, String, Result<u64, String>)> =
+        tauri::async_runtime::block_on(async move {
+            let mut handles = Vec::with_capacity(targets.len());
+            for (idx, (node, port, label, port_owned)) in targets.into_iter().enumerate() {
+                handles.push(tokio::spawn(async move {
+                    if idx > 0 {
+                        tokio::time::sleep(Duration::from_millis((idx as u64) * 40)).await;
+                    }
+                    let res = if !port_owned {
+                        Err(format!(
+                            "本地端口 127.0.0.1:{port} 未由 Isola 内置 sing-box 监听"
+                        ))
+                    } else if node.detour_enabled && !is_port_listening(node.detour_port) {
+                        Err(format!(
+                            "本地 Clash 跳板端口 {}:{} 未监听，请先启动 Clash Verge",
+                            node.detour_host, node.detour_port
+                        ))
+                    } else {
+                        run_lightweight_heartbeat_via_port_async(port).await
+                    };
+                    (node, port, label, res)
+                }));
+            }
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                if let Ok(item) = h.await {
+                    out.push(item);
+                }
+            }
+            out
+        });
+
     let mut clash_live_checked: Option<crate::models::ClashDetourHealth> = None;
 
-    for (idx, (node, port, label)) in targets.into_iter().enumerate() {
-        if idx > 0 {
-            // Gently stagger heartbeats across distinct nodes to avoid synchronized bursts
-            std::thread::sleep(Duration::from_millis(350));
-        }
-
-        let probe_outcome: Result<u64, String> = if !crate::singbox::hub_owns_port(port) {
-            Err(format!("本地端口 127.0.0.1:{port} 未由 Isola 内置 sing-box 监听"))
-        } else if node.detour_enabled && !is_port_listening(node.detour_port) {
-            Err(format!(
-                "本地 Clash 跳板端口 {}:{} 未监听，请先启动 Clash Verge",
-                node.detour_host, node.detour_port
-            ))
-        } else {
-            match run_lightweight_heartbeat_via_port(port) {
-                Ok(ms) => Ok(ms),
-                Err(raw_err) => {
-                    if node.detour_enabled {
-                        // Force mihomo to test its active detour leaf (and refresh alternatives if dead!)
-                        let cd = clash_live_checked
-                            .get_or_insert_with(probe_clash_detour_live)
-                            .clone();
-                        if cd.checked && !cd.ok {
-                            Err(cd.detail.unwrap_or_else(|| {
-                                format!(
-                                    "Clash 跳板节点「{}」已离线（{}）",
-                                    cd.leaf_proxy.as_deref().unwrap_or("当前节点"),
-                                    raw_err
-                                )
-                            }))
-                        } else {
-                            Err(format!(
-                                "上游节点「{}」心跳超时/断连（{}）",
-                                node.name, raw_err
-                            ))
-                        }
+    for (node, port, label, raw_outcome) in raw_results {
+        let probe_outcome: Result<u64, String> = match raw_outcome {
+            Ok(ms) => Ok(ms),
+            Err(raw_err) => {
+                if raw_err.starts_with("本地端口 ") || raw_err.starts_with("本地 Clash 跳板端口 ") {
+                    Err(raw_err)
+                } else if node.detour_enabled {
+                    let cd = clash_live_checked
+                        .get_or_insert_with(probe_clash_detour_live)
+                        .clone();
+                    if cd.checked && !cd.ok {
+                        Err(cd.detail.unwrap_or_else(|| {
+                            format!(
+                                "Clash 跳板节点「{}」已离线（{}）",
+                                cd.leaf_proxy.as_deref().unwrap_or("当前节点"),
+                                raw_err
+                            )
+                        }))
                     } else {
                         Err(format!(
-                            "节点「{}」心跳超时/断连（{}）",
+                            "上游节点「{}」心跳超时/断连（{}）",
                             node.name, raw_err
                         ))
                     }
+                } else {
+                    Err(format!(
+                        "节点「{}」心跳超时/断连（{}）",
+                        node.name, raw_err
+                    ))
                 }
             }
         };
@@ -451,11 +498,10 @@ pub struct EmbeddedViewInfo {
 }
 
 fn check_macos_webview_proxy_supported() -> Result<(), String> {
-    let out = Command::new("/usr/bin/sw_vers")
-        .arg("-productVersion")
-        .output()
-        .map_err(|e| format!("无法检测 macOS 版本: {e}"))?;
-    let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let ver = crate::sys_fast::macos_product_version();
+    if ver.is_empty() {
+        return Err("无法检测 macOS 版本".to_string());
+    }
     let major: u32 = ver
         .split('.')
         .next()
@@ -723,8 +769,11 @@ fn validate_custom_socks_port(
 }
 
 /// Propagate reload failures loudly instead of swallowing them (prevents silent stale-IP routing!).
-fn auto_reload_if_running(mgr: &ManagedState, snapshot: &AppState) -> Result<(), String> {
-    let was_running = mgr.singbox.status(snapshot).running;
+fn auto_reload_singbox_if_running(
+    singbox: &SingboxManager,
+    snapshot: &AppState,
+) -> Result<(), String> {
+    let was_running = singbox.is_running_fast();
     if was_running {
         let now_unix = Utc::now().timestamp();
         let has_bound = snapshot
@@ -746,17 +795,21 @@ fn auto_reload_if_running(mgr: &ManagedState, snapshot: &AppState) -> Result<(),
                 .iter()
                 .any(|n| n.local_socks_enabled && n.local_socks_port.is_some());
         if has_bound || crate::singbox::is_launch_agent_loaded() {
-            mgr.singbox.start_or_reload(snapshot).map(|_| ())
+            singbox.start_or_reload(snapshot).map(|_| ())
         } else {
-            mgr.singbox.stop()
+            singbox.stop()
         }
     } else if crate::singbox::launch_agent_plist_path().is_file() {
         // Engine stopped, but the LaunchAgent (RunAtLoad) may start it at next login:
         // rewrite config.json now so it never starts with a stale port->node mapping.
-        mgr.singbox.persist_config_only(snapshot)
+        singbox.persist_config_only(snapshot)
     } else {
         Ok(())
     }
+}
+
+fn auto_reload_if_running(mgr: &ManagedState, snapshot: &AppState) -> Result<(), String> {
+    auto_reload_singbox_if_running(&mgr.singbox, snapshot)
 }
 
 fn validate_detour_host(host: &str) -> Result<String, String> {
@@ -780,21 +833,52 @@ fn get_state(mgr: State<'_, ManagedState>) -> Result<AppState, String> {
 }
 
 #[tauri::command]
-fn get_preflight(mgr: State<'_, ManagedState>) -> Result<PreflightReport, String> {
-    let snapshot = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
-    Ok(run_preflight(&snapshot))
+async fn get_startup_permissions() -> Result<StartupPermissions, String> {
+    tokio::task::spawn_blocking(|| {
+        let app_mgmt = crate::installer::inspect_app_management_status();
+        let autostart_installed = crate::singbox::launch_agent_plist_path().is_file();
+        let autostart_loaded = crate::singbox::is_launch_agent_loaded();
+        let autostart_disabled_by_system = crate::singbox::is_launch_agent_disabled_by_system();
+        StartupPermissions {
+            autostart_installed,
+            autostart_loaded,
+            autostart_disabled_by_system,
+            app_management_granted: app_mgmt.granted,
+            app_management_needs_restart: app_mgmt.needs_restart,
+            app_management_state: app_mgmt.state.to_string(),
+            app_bundle_path: app_mgmt.app_bundle_path,
+        }
+    })
+    .await
+    .map_err(|e| format!("检查启动权限线程异常: {e}"))
 }
 
 #[tauri::command]
-fn get_engine_status(mgr: State<'_, ManagedState>) -> Result<EngineStatus, String> {
-    let snapshot = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
-    Ok(mgr.singbox.status(&snapshot))
+fn reveal_main_window(app: AppHandle, mgr: State<'_, ManagedState>) {
+    if !mgr.main_window_revealed.swap(true, Ordering::AcqRel) {
+        show_and_focus_main_window(&app);
+    }
 }
 
 #[tauri::command]
-fn get_guard_health(mgr: State<'_, ManagedState>) -> Result<GuardHealth, String> {
-    let (pf_ok, pf_detail) = crate::installer::pf_guard_quick_status();
-    let clash = crate::installer::clash_guard_quick_status();
+async fn get_preflight(mgr: State<'_, ManagedState>) -> Result<PreflightReport, String> {
+    let snapshot = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
+    tokio::task::spawn_blocking(move || run_preflight(&snapshot))
+        .await
+        .map_err(|e| format!("环境检测线程异常: {e}"))
+}
+
+#[tauri::command]
+async fn get_engine_status(mgr: State<'_, ManagedState>) -> Result<EngineStatus, String> {
+    let snapshot = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
+    let singbox = Arc::clone(&mgr.singbox);
+    tokio::task::spawn_blocking(move || singbox.status(&snapshot))
+        .await
+        .map_err(|e| format!("获取引擎状态线程异常: {e}"))
+}
+
+#[tauri::command]
+async fn get_guard_health(mgr: State<'_, ManagedState>) -> Result<GuardHealth, String> {
     let mut warnings = mgr
         .last_maintenance_warnings
         .lock()
@@ -803,17 +887,23 @@ fn get_guard_health(mgr: State<'_, ManagedState>) -> Result<GuardHealth, String>
     if let Some(alert) = mgr.watchdog_alert.lock().ok().and_then(|a| a.clone()) {
         warnings.insert(0, alert);
     }
-    Ok(GuardHealth {
-        pf_ok,
-        pf_detail,
-        clash_ok: clash.as_ref().map(|(ok, _)| *ok),
-        clash_detail: clash.map(|(_, d)| d),
-        warnings,
+    tokio::task::spawn_blocking(move || {
+        let (pf_ok, pf_detail) = crate::installer::pf_guard_quick_status();
+        let clash = crate::installer::clash_guard_quick_status();
+        GuardHealth {
+            pf_ok,
+            pf_detail,
+            clash_ok: clash.as_ref().map(|(ok, _)| *ok),
+            clash_detail: clash.map(|(_, d)| d),
+            warnings,
+        }
     })
+    .await
+    .map_err(|e| format!("检查护栏健康线程异常: {e}"))
 }
 
 #[tauri::command]
-fn start_or_reload_engine(mgr: State<'_, ManagedState>) -> Result<EngineStatus, String> {
+async fn start_or_reload_engine(mgr: State<'_, ManagedState>) -> Result<EngineStatus, String> {
     let (snapshot, notes, before) = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
         let before = capture_session_ports(&guard);
@@ -824,22 +914,21 @@ fn start_or_reload_engine(mgr: State<'_, ManagedState>) -> Result<EngineStatus, 
         sync_runtime_scripts(&guard)?;
         (guard.clone(), notes, before)
     };
-    terminate_sessions_on_moved_ports(&before, &snapshot)?;
-    let warnings = run_automatic_maintenance(&snapshot, false);
+    let singbox = Arc::clone(&mgr.singbox);
+    let (st, warnings) = tokio::task::spawn_blocking(move || -> Result<(EngineStatus, Vec<String>), String> {
+        terminate_sessions_on_moved_ports(&before, &snapshot)?;
+        let warnings = run_automatic_maintenance(&snapshot, false);
+        let mut st = singbox.start_or_reload(&snapshot)?;
+        st.auto_reassigned_notes = notes;
+        Ok((st, warnings))
+    })
+    .await
+    .map_err(|e| format!("重载代理引擎线程异常: {e}"))??;
     if let Ok(mut last) = mgr.last_maintenance_warnings.lock() {
         *last = warnings;
     }
-    let mut st = mgr.singbox.start_or_reload(&snapshot)?;
-    st.auto_reassigned_notes = notes;
     mgr.wake_health_monitor();
     Ok(st)
-}
-
-#[tauri::command]
-fn stop_engine(mgr: State<'_, ManagedState>) -> Result<EngineStatus, String> {
-    mgr.singbox.stop()?;
-    let snapshot = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
-    Ok(mgr.singbox.status(&snapshot))
 }
 
 #[tauri::command]
@@ -850,12 +939,27 @@ async fn trigger_live_health_sweep(app: AppHandle) -> Result<EngineStatus, Strin
 }
 
 #[tauri::command]
-fn get_logs(max_lines: Option<usize>) -> Vec<String> {
-    read_log_tail(max_lines.unwrap_or(200))
+async fn stop_engine(mgr: State<'_, ManagedState>) -> Result<EngineStatus, String> {
+    let snapshot = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
+    let singbox = Arc::clone(&mgr.singbox);
+    tokio::task::spawn_blocking(move || {
+        singbox.stop()?;
+        Ok(singbox.status(&snapshot))
+    })
+    .await
+    .map_err(|e| format!("停止代理引擎线程异常: {e}"))?
 }
 
 #[tauri::command]
-fn import_nodes_batch(
+async fn get_logs(max_lines: Option<usize>) -> Vec<String> {
+    let n = max_lines.unwrap_or(200);
+    tokio::task::spawn_blocking(move || read_log_tail(n))
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn import_nodes_batch(
     raw_text: String,
     options: Option<ImportBatchOptions>,
     mgr: State<'_, ManagedState>,
@@ -864,10 +968,15 @@ fn import_nodes_batch(
     let detour_host = validate_detour_host(opts.detour_host.as_deref().unwrap_or("127.0.0.1"))?;
     let detour_port = opts.detour_port.filter(|p| *p > 0).unwrap_or(7897);
 
-    let (mut imported, errors) = parse_links_batch(&raw_text);
+    // Parse links + concurrent DNS validation off the UI/Tokio thread!
+    let (mut imported, errors) = tokio::task::spawn_blocking(move || parse_links_batch(&raw_text))
+        .await
+        .map_err(|e| format!("批量解析节点线程异常: {e}"))?;
+
     let mut need_reload = false;
     let snapshot_opt = if !imported.is_empty() {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let mut extra_used = std::collections::HashSet::new();
         for node in &mut imported {
             if matches!(node.protocol, Protocol::Http | Protocol::Socks) && opts.default_detour_for_proxy {
                 node.detour_enabled = true;
@@ -875,7 +984,8 @@ fn import_nodes_batch(
                 node.detour_port = detour_port;
             }
             if opts.enable_local_socks {
-                let port = allocate_socks_port(&guard)?;
+                let port = allocate_socks_port_excluding(&guard, &extra_used)?;
+                extra_used.insert(port);
                 node.local_socks_enabled = true;
                 node.local_socks_port = Some(port);
                 need_reload = true;
@@ -890,8 +1000,10 @@ fn import_nodes_batch(
 
     if need_reload {
         if let Some(snapshot) = snapshot_opt {
-            // Immediately expose the newly requested local SOCKS5 ports on sing-box; propagate any error loudly!
-            mgr.singbox.start_or_reload(&snapshot)?;
+            let singbox = Arc::clone(&mgr.singbox);
+            tokio::task::spawn_blocking(move || singbox.start_or_reload(&snapshot).map(|_| ()))
+                .await
+                .map_err(|e| format!("重载引擎线程异常: {e}"))??;
         }
     }
 
@@ -902,7 +1014,7 @@ fn import_nodes_batch(
 }
 
 #[tauri::command]
-fn add_residential_node(
+async fn add_residential_node(
     input: AddResidentialNodeInput,
     mgr: State<'_, ManagedState>,
 ) -> Result<AppState, String> {
@@ -917,17 +1029,11 @@ fn add_residential_node(
         input.detour_port
     };
 
-    let (snapshot, need_start_socks) = {
-        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
-        let socks_port = if input.local_socks_enabled {
-            match input.local_socks_port {
-                Some(p) if p > 0 => Some(validate_custom_socks_port(&guard, None, p)?),
-                _ => Some(allocate_socks_port(&guard)?),
-            }
-        } else {
-            None
-        };
-        let node = build_residential_proxy_node(
+    // Build & DNS-validate node OUTSIDE app_state lock on blocking pool!
+    let local_socks_enabled = input.local_socks_enabled;
+    let custom_socks_port = input.local_socks_port;
+    let mut node = tokio::task::spawn_blocking(move || {
+        build_residential_proxy_node(
             input.name,
             input.protocol,
             &input.server,
@@ -938,20 +1044,40 @@ fn add_residential_node(
             input.detour_enabled,
             detour_host,
             detour_port,
-            input.local_socks_enabled,
-            socks_port,
-        )?;
+            local_socks_enabled,
+            None,
+        )
+    })
+    .await
+    .map_err(|e| format!("构建节点线程异常: {e}"))??;
+
+    let snapshot = {
+        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        if local_socks_enabled {
+            let socks_port = match custom_socks_port {
+                Some(p) if p > 0 => validate_custom_socks_port(&guard, None, p)?,
+                _ => allocate_socks_port(&guard)?,
+            };
+            node.local_socks_port = Some(socks_port);
+        }
         guard.nodes.push(node);
         save_state(&guard)?;
-        (guard.clone(), input.local_socks_enabled)
+        guard.clone()
     };
 
-    let _ = sync_antigravity_clash_scripts_if_enabled(&snapshot);
-    if need_start_socks {
-        mgr.singbox.start_or_reload(&snapshot)?;
-    } else {
-        auto_reload_if_running(&mgr, &snapshot)?;
-    }
+    let singbox = Arc::clone(&mgr.singbox);
+    let snap_bg = snapshot.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let _ = sync_antigravity_clash_scripts_if_enabled(&snap_bg);
+        if local_socks_enabled {
+            singbox.start_or_reload(&snap_bg).map(|_| ())
+        } else {
+            auto_reload_singbox_if_running(&singbox, &snap_bg)
+        }
+    })
+    .await
+    .map_err(|e| format!("应用节点配置线程异常: {e}"))??;
+
     Ok(snapshot.redacted_for_ui())
 }
 
@@ -1061,13 +1187,19 @@ async fn run_quick_socks5_connectivity_check(port: u16) -> Result<String, String
 }
 
 #[tauri::command]
-fn switch_clash_detour_node(
+async fn switch_clash_detour_node(
     preferred_proxy: Option<String>,
     mgr: State<'_, ManagedState>,
 ) -> Result<ActionFeedback, String> {
-    let res = switch_clash_detour_to_healthy_node(preferred_proxy.as_deref())?;
     let snapshot = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
-    mgr.singbox.mark_detour_nodes_recovered(&snapshot);
+    let singbox = Arc::clone(&mgr.singbox);
+    let res = tokio::task::spawn_blocking(move || {
+        let res = switch_clash_detour_to_healthy_node(preferred_proxy.as_deref())?;
+        singbox.mark_detour_nodes_recovered(&snapshot);
+        Ok::<ActionFeedback, String>(res)
+    })
+    .await
+    .map_err(|e| format!("切换 Clash 跳板线程异常: {e}"))??;
     mgr.wake_health_monitor();
     Ok(res)
 }
@@ -1414,7 +1546,7 @@ fn import_legacy_nodes(mgr: State<'_, ManagedState>) -> Result<LegacyImportResul
 }
 
 #[tauri::command]
-fn update_node(input: UpdateNodeInput, mgr: State<'_, ManagedState>) -> Result<AppState, String> {
+async fn update_node(input: UpdateNodeInput, mgr: State<'_, ManagedState>) -> Result<AppState, String> {
     let detour_host = validate_detour_host(&input.detour_host)?;
     if input.detour_enabled && input.detour_port == 0 {
         return Err("启用 Clash 跳板时，端口必须在 1-65535 之间".to_string());
@@ -1475,17 +1607,23 @@ fn update_node(input: UpdateNodeInput, mgr: State<'_, ManagedState>) -> Result<A
         save_state(&guard)?;
         (guard.clone(), next_socks_enabled)
     };
-    let _ = sync_antigravity_clash_scripts_if_enabled(&snapshot);
-    if enabled_socks {
-        mgr.singbox.start_or_reload(&snapshot)?;
-    } else {
-        auto_reload_if_running(&mgr, &snapshot)?;
-    }
+    let singbox = Arc::clone(&mgr.singbox);
+    let snap_bg = snapshot.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let _ = sync_antigravity_clash_scripts_if_enabled(&snap_bg);
+        if enabled_socks {
+            singbox.start_or_reload(&snap_bg).map(|_| ())
+        } else {
+            auto_reload_singbox_if_running(&singbox, &snap_bg)
+        }
+    })
+    .await
+    .map_err(|e| format!("更新节点线程异常: {e}"))??;
     Ok(snapshot.redacted_for_ui())
 }
 
 #[tauri::command]
-fn delete_node(node_id: String, mgr: State<'_, ManagedState>) -> Result<AppState, String> {
+async fn delete_node(node_id: String, mgr: State<'_, ManagedState>) -> Result<AppState, String> {
     let (snapshot, touched_magpie, stopped_slots) = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
         guard.nodes.retain(|n| n.id != node_id);
@@ -1528,15 +1666,32 @@ fn delete_node(node_id: String, mgr: State<'_, ManagedState>) -> Result<AppState
         sync_runtime_scripts(&guard)?;
         (guard.clone(), touched_mb, stopped_slots)
     };
-    for s in &stopped_slots {
-        stop_hardware_slot_containers(s);
-        unregister_slot_from_host_magpie(s, &snapshot.hardware_slots);
-    }
-    if touched_magpie && magpie_config_dir().join("providers.json").is_file() {
-        let _ = sync_magpie_providers_proxies(&snapshot);
-    }
-    let _ = sync_antigravity_clash_scripts_if_enabled(&snapshot);
-    auto_reload_if_running(&mgr, &snapshot)?;
+    let singbox = Arc::clone(&mgr.singbox);
+    let snap_bg = snapshot.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if stopped_slots.len() > 1 {
+            std::thread::scope(|sc| {
+                for s in &stopped_slots {
+                    sc.spawn(move || stop_hardware_slot_containers(s));
+                }
+            });
+            for s in &stopped_slots {
+                unregister_slot_from_host_magpie(s, &snap_bg.hardware_slots);
+            }
+        } else {
+            for s in &stopped_slots {
+                stop_hardware_slot_containers(s);
+                unregister_slot_from_host_magpie(s, &snap_bg.hardware_slots);
+            }
+        }
+        if touched_magpie && magpie_config_dir().join("providers.json").is_file() {
+            let _ = sync_magpie_providers_proxies(&snap_bg);
+        }
+        let _ = sync_antigravity_clash_scripts_if_enabled(&snap_bg);
+        auto_reload_singbox_if_running(&singbox, &snap_bg)
+    })
+    .await
+    .map_err(|e| format!("删除节点线程异常: {e}"))??;
     Ok(snapshot.redacted_for_ui())
 }
 
@@ -2436,9 +2591,13 @@ fn set_default_account(
 }
 
 #[tauri::command]
-fn get_accounts_runtime(mgr: State<'_, ManagedState>) -> Result<Vec<AccountRuntimeInfo>, String> {
+async fn get_accounts_runtime(
+    mgr: State<'_, ManagedState>,
+) -> Result<Vec<AccountRuntimeInfo>, String> {
     let snapshot = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
-    Ok(get_accounts_runtime_info(&snapshot))
+    tokio::task::spawn_blocking(move || get_accounts_runtime_info(&snapshot))
+        .await
+        .map_err(|e| format!("读取账号运行态线程异常: {e}"))
 }
 
 #[tauri::command]
@@ -2459,7 +2618,7 @@ fn launch_account_terminal(
             return Err("请先为该账号绑定一个独立 IP 节点".to_string());
         }
         verify_firewall_ready_for_launch()?;
-        if !mgr.singbox.status(&snapshot).running {
+        if !mgr.singbox.is_running_fast() {
             mgr.singbox.start_or_reload(&snapshot)?;
         }
     }
@@ -2492,7 +2651,7 @@ fn launch_account_browser(
             return Err("请先为该账号绑定一个独立 IP 节点".to_string());
         }
         verify_firewall_ready_for_launch()?;
-        if !mgr.singbox.status(&snapshot).running {
+        if !mgr.singbox.is_running_fast() {
             mgr.singbox.start_or_reload(&snapshot)?;
         }
     }
@@ -2606,9 +2765,14 @@ async fn quick_setup_first_node(
         sync_runtime_scripts(&guard)?;
         (guard.clone(), before)
     };
-    terminate_sessions_on_moved_ports(&before, &snapshot)?;
-
-    mgr.singbox.start_or_reload(&snapshot)?;
+    let singbox = Arc::clone(&mgr.singbox);
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        terminate_sessions_on_moved_ports(&before, &snapshot)?;
+        singbox.start_or_reload(&snapshot)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("初始化引擎线程异常: {e}"))??;
 
     Ok(ActionFeedback {
         ok: true,
@@ -2631,49 +2795,52 @@ async fn execute_preflight_action(
     let clean_proxy = download_proxy
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let singbox = Arc::clone(&mgr.singbox);
     match action_id.as_str() {
         "install_singbox" => install_singbox_binary(clean_proxy.as_deref()).await,
         "install_lulu" => install_lulu_app(&snapshot, clean_proxy.as_deref()).await,
         "install_chrome" => install_chrome_app(&snapshot, clean_proxy.as_deref()).await,
-        "open_lulu_activation" => open_lulu_and_privacy_settings(),
-        "generate_and_reveal_lulu_rules" => generate_lulu_rules(&snapshot, true),
-        "copy_lulu_rules_path" => copy_lulu_rules_path(&snapshot),
-        "install_claude_cli" => install_claude_cli_in_terminal(&snapshot),
-        "fix_shell_path" => fix_shell_path(),
-        "isolate_shell_proxies" => isolate_shell_proxy_lines(),
-        "install_shim" => install_global_shim(&snapshot),
-        "restore_previous_shim" => restore_previous_shim(),
-        "stop_legacy_docker" => stop_legacy_docker_proxy(),
-        "enable_autostart" => set_autostart_launch_agent(true, &snapshot, &mgr.singbox),
-        "disable_autostart" => set_autostart_launch_agent(false, &snapshot, &mgr.singbox),
-        "open_login_items_settings" => open_login_items_settings(),
-        "open_app_management_settings" => open_app_management_settings(),
-        "reveal_app_in_finder" => reveal_current_app_in_finder(),
-        "install_pf_guard" | "repair_pf_guard" => install_pf_guard(),
-        "uninstall_pf_guard" => uninstall_pf_guard(),
-        "apply_clash_guard" => apply_clash_guard(),
-        "apply_and_restart_clash_guard" => {
-            tokio::task::spawn_blocking(move || apply_and_restart_clash_guard(&snapshot))
-                .await
-                .map_err(|e| format!("重启 Clash Verge 线程异常: {e}"))?
-        }
-        "reload_singbox_sandbox" => start_or_reload_engine(mgr).map(|_| ActionFeedback {
+        "reload_singbox_sandbox" => start_or_reload_engine(mgr).await.map(|_| ActionFeedback {
             ok: true,
             message: "已重载 sing-box 并启用 L4 内核网络沙箱 (sandbox-exec)".into(),
             detail: None,
         }),
-        "ensure_browser_broker" => crate::accounts::ensure_browser_broker_agent().map(|_| ActionFeedback {
-            ok: true,
-            message: "浏览器中转 LaunchAgent 已注册".into(),
-            detail: None,
-        }),
-        "open_chrome_download" => {
-            open_external_url("https://www.google.com/chrome/", "Chrome 下载页面")
-        }
-        "open_adspower_download" => {
-            open_external_url("https://www.adspower.net/download", "AdsPower 下载页面")
-        }
-        other => Err(format!("未知的引导动作: {other}")),
+        _ => tokio::task::spawn_blocking(move || match action_id.as_str() {
+            "open_lulu_activation" => open_lulu_and_privacy_settings(),
+            "generate_and_reveal_lulu_rules" => generate_lulu_rules(&snapshot, true),
+            "copy_lulu_rules_path" => copy_lulu_rules_path(&snapshot),
+            "install_claude_cli" => install_claude_cli_in_terminal(&snapshot),
+            "fix_shell_path" => fix_shell_path(),
+            "isolate_shell_proxies" => isolate_shell_proxy_lines(),
+            "install_shim" => install_global_shim(&snapshot),
+            "restore_previous_shim" => restore_previous_shim(),
+            "stop_legacy_docker" => stop_legacy_docker_proxy(),
+            "enable_autostart" => set_autostart_launch_agent(true, &snapshot, &singbox),
+            "disable_autostart" => set_autostart_launch_agent(false, &snapshot, &singbox),
+            "open_login_items_settings" => open_login_items_settings(),
+            "open_app_management_settings" => open_app_management_settings(),
+            "reveal_app_in_finder" => reveal_current_app_in_finder(),
+            "install_pf_guard" | "repair_pf_guard" => install_pf_guard(),
+            "uninstall_pf_guard" => uninstall_pf_guard(),
+            "apply_clash_guard" => apply_clash_guard(),
+            "apply_and_restart_clash_guard" => apply_and_restart_clash_guard(&snapshot),
+            "ensure_browser_broker" => crate::accounts::ensure_browser_broker_agent().map(|_| {
+                ActionFeedback {
+                    ok: true,
+                    message: "浏览器中转 LaunchAgent 已注册".into(),
+                    detail: None,
+                }
+            }),
+            "open_chrome_download" => {
+                open_external_url("https://www.google.com/chrome/", "Chrome 下载页面")
+            }
+            "open_adspower_download" => {
+                open_external_url("https://www.adspower.net/download", "AdsPower 下载页面")
+            }
+            other => Err(format!("未知的引导动作: {other}")),
+        })
+        .await
+        .map_err(|e| format!("执行引导动作线程异常: {e}"))?,
     }
 }
 
@@ -2692,9 +2859,13 @@ async fn audit_multi_account_isolation(
 }
 
 #[tauri::command]
-fn get_security_guards(mgr: State<'_, ManagedState>) -> Result<SecurityGuardReport, String> {
+async fn get_security_guards(
+    mgr: State<'_, ManagedState>,
+) -> Result<SecurityGuardReport, String> {
     let snapshot = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
-    Ok(inspect_security_guards(&snapshot))
+    tokio::task::spawn_blocking(move || inspect_security_guards(&snapshot))
+        .await
+        .map_err(|e| format!("读取安全守卫状态线程异常: {e}"))
 }
 
 #[tauri::command]
@@ -2703,7 +2874,7 @@ fn isolate_shell_proxies() -> Result<ActionFeedback, String> {
 }
 
 #[tauri::command]
-fn terminate_account_sessions(
+async fn terminate_account_sessions(
     account_id: String,
     mgr: State<'_, ManagedState>,
 ) -> Result<ActionFeedback, String> {
@@ -2716,12 +2887,16 @@ fn terminate_account_sessions(
             .cloned()
             .ok_or_else(|| "未找到该账号".to_string())?
     };
-    let (c, b) = terminate_account_processes(&acc)?;
-    Ok(ActionFeedback {
-        ok: true,
-        message: format!("已安全结束「{}」的旧会话（{} 个终端、{} 个隔离 Chrome）", acc.name, c, b),
-        detail: Some("现在可以安全切换该账号的 IP 节点。".into()),
+    tokio::task::spawn_blocking(move || {
+        let (c, b) = terminate_account_processes(&acc)?;
+        Ok(ActionFeedback {
+            ok: true,
+            message: format!("已安全结束「{}」的旧会话（{} 个终端、{} 个隔离 Chrome）", acc.name, c, b),
+            detail: Some("现在可以安全切换该账号的 IP 节点。".into()),
+        })
     })
+    .await
+    .map_err(|e| format!("结束账号会话线程异常: {e}"))?
 }
 
 #[derive(Debug, Deserialize)]
@@ -2735,9 +2910,22 @@ pub struct BindMagpieAccountInput {
 }
 
 #[tauri::command]
-fn get_magpie_bridge_status(mgr: State<'_, ManagedState>) -> Result<MagpieBridgeStatus, String> {
-    let (snapshot, newly_bound, should_reconcile, ports_before) = {
+async fn get_magpie_bridge_status(
+    mgr: State<'_, ManagedState>,
+) -> Result<MagpieBridgeStatus, String> {
+    let (snapshot, expired_slot, newly_bound, should_reconcile, ports_before) = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        // Take any expired sign-in slot out BEFORE calling try_auto_bind_completed_signin so we
+        // never run process-termination I/O while holding `app_state.lock()`.
+        let expired_slot = if guard
+            .magpie_signin_slot
+            .as_ref()
+            .is_some_and(|s| s.expires_at_unix <= Utc::now().timestamp())
+        {
+            guard.magpie_signin_slot.take()
+        } else {
+            None
+        };
         let bound_label = try_auto_bind_completed_signin(&mut guard);
         let mut ports_before = None;
         if bound_label.is_some() {
@@ -2758,34 +2946,52 @@ fn get_magpie_bridge_status(mgr: State<'_, ManagedState>) -> Result<MagpieBridge
                 }
             }
         }
-        (guard.clone(), bound_label, run_guard, ports_before)
+        (guard.clone(), expired_slot, bound_label, run_guard, ports_before)
     };
 
-    if let Some(before) = ports_before {
-        // Background poll: surface a failure in the guard banner instead of dropping it.
-        if let Err(e) = terminate_sessions_on_moved_ports(&before, &snapshot) {
-            if let Ok(mut w) = mgr.last_maintenance_warnings.lock() {
-                if !w.contains(&e) {
-                    w.push(e);
-                }
+    let singbox = Arc::clone(&mgr.singbox);
+    let (status, warn_err) = tokio::task::spawn_blocking(move || {
+        if let Some(slot) = expired_slot.as_ref() {
+            crate::magpie_bridge::kill_signin_slot_browser(slot);
+        }
+        let mut warn_err = None;
+        if let Some(before) = ports_before {
+            // Background poll: surface a failure in the guard banner instead of dropping it.
+            if let Err(e) = terminate_sessions_on_moved_ports(&before, &snapshot) {
+                warn_err = Some(e);
+            }
+        }
+        if newly_bound.is_some() {
+            let _ = auto_reload_singbox_if_running(&singbox, &snapshot);
+            if magpie_config_dir().join("providers.json").is_file() {
+                let _ = sync_magpie_providers_proxies(&snapshot);
+            }
+        }
+        let mut status = inspect_magpie_bridge_status(&snapshot);
+        if should_reconcile {
+            let repaired = reconcile_magpie_drift_from_status(&snapshot, &status);
+            if !repaired.is_empty() {
+                status = inspect_magpie_bridge_status(&snapshot);
+            }
+        }
+        (status, warn_err)
+    })
+    .await
+    .map_err(|e| format!("读取 Magpie 状态线程异常: {e}"))?;
+
+    if let Some(e) = warn_err {
+        if let Ok(mut w) = mgr.last_maintenance_warnings.lock() {
+            if !w.contains(&e) {
+                w.push(e);
             }
         }
     }
-    if newly_bound.is_some() {
-        let _ = auto_reload_if_running(&mgr, &snapshot);
-        if magpie_config_dir().join("providers.json").is_file() {
-            let _ = sync_magpie_providers_proxies(&snapshot);
-        }
-    }
-    if should_reconcile {
-        let _ = reconcile_magpie_drift_if_enabled(&snapshot);
-    }
 
-    Ok(inspect_magpie_bridge_status(&snapshot))
+    Ok(status)
 }
 
 #[tauri::command]
-fn harden_magpie_bridge(mgr: State<'_, ManagedState>) -> Result<ActionFeedback, String> {
+async fn harden_magpie_bridge(mgr: State<'_, ManagedState>) -> Result<ActionFeedback, String> {
     let snapshot = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
         if guard.default_account_id != "magpie"
@@ -2797,17 +3003,21 @@ fn harden_magpie_bridge(mgr: State<'_, ManagedState>) -> Result<ActionFeedback, 
         }
         guard.clone()
     };
-    harden_magpie_for_bridge(&snapshot)
+    tokio::task::spawn_blocking(move || harden_magpie_for_bridge(&snapshot))
+        .await
+        .map_err(|e| format!("加固 Magpie 线程异常: {e}"))?
 }
 
 #[tauri::command]
-fn sync_magpie_proxies(mgr: State<'_, ManagedState>) -> Result<ActionFeedback, String> {
+async fn sync_magpie_proxies(mgr: State<'_, ManagedState>) -> Result<ActionFeedback, String> {
     let snapshot = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
-    sync_magpie_providers_proxies(&snapshot)
+    tokio::task::spawn_blocking(move || sync_magpie_providers_proxies(&snapshot))
+        .await
+        .map_err(|e| format!("同步 Magpie 代理线程异常: {e}"))?
 }
 
 #[tauri::command]
-fn set_magpie_auto_guard(
+async fn set_magpie_auto_guard(
     enabled: bool,
     mgr: State<'_, ManagedState>,
 ) -> Result<ActionFeedback, String> {
@@ -2821,7 +3031,11 @@ fn set_magpie_auto_guard(
         if let Ok(mut last) = mgr.last_magpie_guard_run.lock() {
             *last = Some(Instant::now());
         }
-        let repaired = reconcile_magpie_drift_if_enabled(&snapshot);
+        let repaired = tokio::task::spawn_blocking(move || {
+            reconcile_magpie_drift_if_enabled(&snapshot)
+        })
+        .await
+        .map_err(|e| format!("校准 Magpie 自动守护线程异常: {e}"))?;
         let detail = if repaired.is_empty() {
             "当前配置无漂移，后续若 Magpie 更新或改回代理设置，将自动覆写回独享端口。".to_string()
         } else {
@@ -2842,7 +3056,7 @@ fn set_magpie_auto_guard(
 }
 
 #[tauri::command]
-fn bind_magpie_account(
+async fn bind_magpie_account(
     input: BindMagpieAccountInput,
     mgr: State<'_, ManagedState>,
 ) -> Result<MagpieBridgeStatus, String> {
@@ -2872,17 +3086,23 @@ fn bind_magpie_account(
 
     if let Some(existing) = existing_check {
         if existing.node_id != next_node_id {
-            let pids = get_binding_active_claude_pids(&existing.id);
-            if !pids.is_empty() {
-                if !input.terminate_running_on_node_change {
-                    return Err(format!(
-                        "ACTIVE_SESSIONS:Magpie 账号「{}」当前仍有 {} 个后台运行中的 Claude 会话进程。为避免中途切 IP 触发风控，请先关闭旧会话后再切换节点。",
-                        mask_email(&existing.email),
-                        pids.len()
-                    ));
+            let terminate = input.terminate_running_on_node_change;
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let pids = get_binding_active_claude_pids(&existing.id);
+                if !pids.is_empty() {
+                    if !terminate {
+                        return Err(format!(
+                            "ACTIVE_SESSIONS:Magpie 账号「{}」当前仍有 {} 个后台运行中的 Claude 会话进程。为避免中途切 IP 触发风控，请先关闭旧会话后再切换节点。",
+                            mask_email(&existing.email),
+                            pids.len()
+                        ));
+                    }
+                    terminate_magpie_binding_processes(&existing.id)?;
                 }
-                terminate_magpie_binding_processes(&existing.id)?;
-            }
+                Ok(())
+            })
+            .await
+            .map_err(|e| format!("检查 Magpie 会话线程异常: {e}"))??;
         }
     }
 
@@ -2977,35 +3197,43 @@ fn bind_magpie_account(
         sync_runtime_scripts(&guard)?;
         (guard.clone(), before)
     };
-    terminate_sessions_on_moved_ports(&before, &snapshot)?;
-
-    auto_reload_if_running(&mgr, &snapshot)?;
-    if magpie_config_dir().join("providers.json").is_file() {
-        let _ = sync_magpie_providers_proxies(&snapshot);
-    }
-
-    Ok(inspect_magpie_bridge_status(&snapshot))
+    let singbox = Arc::clone(&mgr.singbox);
+    tokio::task::spawn_blocking(move || -> Result<MagpieBridgeStatus, String> {
+        terminate_sessions_on_moved_ports(&before, &snapshot)?;
+        auto_reload_singbox_if_running(&singbox, &snapshot)?;
+        if magpie_config_dir().join("providers.json").is_file() {
+            let _ = sync_magpie_providers_proxies(&snapshot);
+        }
+        Ok(inspect_magpie_bridge_status(&snapshot))
+    })
+    .await
+    .map_err(|e| format!("绑定 Magpie 账号线程异常: {e}"))?
 }
 
 #[tauri::command]
-fn start_magpie_safe_signin(
+async fn start_magpie_safe_signin(
     node_id: String,
     browser_mode: BrowserMode,
     timezone: Option<String>,
     mgr: State<'_, ManagedState>,
 ) -> Result<ActionFeedback, String> {
     // 1. Fail-closed prerequisite checks: L2 pf + L3 Clash rule-mode guard AND our global shim mounted!
-    verify_firewall_ready_for_launch()?;
-    let cli_link = home_dir().join(".local").join("bin").join("claude");
-    let shim_ok = std::fs::read_link(&cli_link)
-        .ok()
-        .map(|t| t == shim_bin_path())
-        .unwrap_or(false);
-    if !shim_ok {
-        return Err(
-            "安全拦截：请先在「环境引导」挂载本软件的全局透明垫片 (~/.local/bin/claude)，否则无法接管 Magpie 登录进程的代理出口。".to_string(),
-        );
-    }
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        verify_firewall_ready_for_launch()?;
+        let cli_link = home_dir().join(".local").join("bin").join("claude");
+        let shim_ok = std::fs::read_link(&cli_link)
+            .ok()
+            .map(|t| t == shim_bin_path())
+            .unwrap_or(false);
+        if !shim_ok {
+            return Err(
+                "安全拦截：请先在「环境引导」挂载本软件的全局透明垫片 (~/.local/bin/claude)，否则无法接管 Magpie 登录进程的代理出口。".to_string(),
+            );
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("安全登录前置检查线程异常: {e}"))??;
 
     let (snapshot, slot, node_name, before) = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
@@ -3023,26 +3251,31 @@ fn start_magpie_safe_signin(
         let latest_slot = guard.magpie_signin_slot.clone().unwrap_or(slot);
         (guard.clone(), latest_slot, nname, before)
     };
-    terminate_sessions_on_moved_ports(&before, &snapshot)?;
+    let singbox = Arc::clone(&mgr.singbox);
+    tokio::task::spawn_blocking(move || -> Result<ActionFeedback, String> {
+        terminate_sessions_on_moved_ports(&before, &snapshot)?;
 
-    // Ensure sing-box is listening on the slot's dedicated port BEFORE spawning Magpie login!
-    mgr.singbox.start_or_reload(&snapshot)?;
-    spawn_magpie_signin_terminal(&slot, &node_name)?;
+        // Ensure sing-box is listening on the slot's dedicated port BEFORE spawning Magpie login!
+        singbox.start_or_reload(&snapshot)?;
+        spawn_magpie_signin_terminal(&slot, &node_name)?;
 
-    Ok(ActionFeedback {
-        ok: true,
-        message: format!(
-            "已为节点「{node_name}」打开 10 分钟安全登录通道（端口 127.0.0.1:{}）",
-            slot.local_port
-        ),
-        detail: Some(
-            "请在弹出的终端输入 y 确认后，在自动打开的隔离浏览器完成登录；登录成功会自动绑定到该 IP 节点。".into(),
-        ),
+        Ok(ActionFeedback {
+            ok: true,
+            message: format!(
+                "已为节点「{node_name}」打开 10 分钟安全登录通道（端口 127.0.0.1:{}）",
+                slot.local_port
+            ),
+            detail: Some(
+                "请在弹出的终端输入 y 确认后，在自动打开的隔离浏览器完成登录；登录成功会自动绑定到该 IP 节点。".into(),
+            ),
+        })
     })
+    .await
+    .map_err(|e| format!("启动安全登录通道线程异常: {e}"))?
 }
 
 #[tauri::command]
-fn cancel_magpie_signin(mgr: State<'_, ManagedState>) -> Result<MagpieBridgeStatus, String> {
+async fn cancel_magpie_signin(mgr: State<'_, ManagedState>) -> Result<MagpieBridgeStatus, String> {
     // Close the sign-in Chrome before its port is freed and possibly handed to another node.
     let slot = mgr
         .app_state
@@ -3050,8 +3283,11 @@ fn cancel_magpie_signin(mgr: State<'_, ManagedState>) -> Result<MagpieBridgeStat
         .map_err(|e| e.to_string())?
         .magpie_signin_slot
         .clone();
-    if let Some(slot) = slot.as_ref() {
-        crate::magpie_bridge::kill_signin_slot_browser(slot);
+    if let Some(slot) = slot {
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::magpie_bridge::kill_signin_slot_browser(&slot);
+        })
+        .await;
     }
     let snapshot = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
@@ -3060,12 +3296,17 @@ fn cancel_magpie_signin(mgr: State<'_, ManagedState>) -> Result<MagpieBridgeStat
         sync_runtime_scripts(&guard)?;
         guard.clone()
     };
-    auto_reload_if_running(&mgr, &snapshot)?;
-    Ok(inspect_magpie_bridge_status(&snapshot))
+    let singbox = Arc::clone(&mgr.singbox);
+    tokio::task::spawn_blocking(move || -> Result<MagpieBridgeStatus, String> {
+        auto_reload_singbox_if_running(&singbox, &snapshot)?;
+        Ok(inspect_magpie_bridge_status(&snapshot))
+    })
+    .await
+    .map_err(|e| format!("取消安全登录通道线程异常: {e}"))?
 }
 
 #[tauri::command]
-fn terminate_magpie_binding_sessions(
+async fn terminate_magpie_binding_sessions(
     binding_id: String,
     mgr: State<'_, ManagedState>,
 ) -> Result<ActionFeedback, String> {
@@ -3078,16 +3319,20 @@ fn terminate_magpie_binding_sessions(
             .map(|b| mask_email(&b.email))
             .ok_or_else(|| "未找到对应的 Magpie 账号绑定".to_string())?
     };
-    let count = terminate_magpie_binding_processes(&binding_id)?;
-    Ok(ActionFeedback {
-        ok: true,
-        message: format!("已安全结束 Magpie 账号「{label}」的 {count} 个后台 Claude 进程"),
-        detail: Some("现在可以安全切换该账号的 IP 节点。".into()),
+    tokio::task::spawn_blocking(move || {
+        let count = terminate_magpie_binding_processes(&binding_id)?;
+        Ok(ActionFeedback {
+            ok: true,
+            message: format!("已安全结束 Magpie 账号「{label}」的 {count} 个后台 Claude 进程"),
+            detail: Some("现在可以安全切换该账号的 IP 节点。".into()),
+        })
     })
+    .await
+    .map_err(|e| format!("结束 Magpie 会话线程异常: {e}"))?
 }
 
 #[tauri::command]
-fn set_singbox_autostart(
+async fn set_singbox_autostart(
     enabled: bool,
     mgr: State<'_, ManagedState>,
 ) -> Result<ActionFeedback, String> {
@@ -3100,8 +3345,13 @@ fn set_singbox_autostart(
         sync_runtime_scripts(&guard)?;
         (guard.clone(), before)
     };
-    terminate_sessions_on_moved_ports(&before, &snapshot)?;
-    set_autostart_launch_agent(enabled, &snapshot, &mgr.singbox)
+    let singbox = Arc::clone(&mgr.singbox);
+    tokio::task::spawn_blocking(move || {
+        terminate_sessions_on_moved_ports(&before, &snapshot)?;
+        set_autostart_launch_agent(enabled, &snapshot, &singbox)
+    })
+    .await
+    .map_err(|e| format!("设置自启动线程异常: {e}"))?
 }
 
 #[tauri::command]
@@ -3110,8 +3360,10 @@ fn open_macos_login_items() -> Result<ActionFeedback, String> {
 }
 
 #[tauri::command]
-fn open_macos_app_management() -> Result<ActionFeedback, String> {
-    open_app_management_settings()
+async fn open_macos_app_management() -> Result<ActionFeedback, String> {
+    tokio::task::spawn_blocking(open_app_management_settings)
+        .await
+        .map_err(|e| format!("打开系统设置线程异常: {e}"))?
 }
 
 #[tauri::command]
@@ -3124,25 +3376,248 @@ fn restart_app(app: AppHandle, mgr: State<'_, ManagedState>) {
     restart_app_inner(&app, &mgr);
 }
 
+#[cfg(target_os = "macos")]
+mod macos_activation {
+    use std::ffi::{c_char, c_void, CString};
+    use std::ptr::null_mut;
+
+    const NS_APPLICATION_ACTIVATE_ALL_WINDOWS: usize = 1 << 0;
+    const NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS: usize = 1 << 1;
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    #[inline]
+    unsafe fn cls(name: &[u8]) -> *mut c_void {
+        objc_getClass(name.as_ptr() as *const c_char)
+    }
+
+    #[inline]
+    unsafe fn sel(name: &[u8]) -> *mut c_void {
+        sel_registerName(name.as_ptr() as *const c_char)
+    }
+
+    #[inline]
+    unsafe fn msg_obj_0(obj: *mut c_void, s: *mut c_void) -> *mut c_void {
+        let f: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, s)
+    }
+
+    #[inline]
+    unsafe fn msg_void_0(obj: *mut c_void, s: *mut c_void) {
+        let f: extern "C" fn(*mut c_void, *mut c_void) =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, s)
+    }
+
+    #[inline]
+    unsafe fn msg_void_ptr(obj: *mut c_void, s: *mut c_void, arg: *mut c_void) {
+        let f: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, s, arg)
+    }
+
+    #[inline]
+    unsafe fn msg_void_bool(obj: *mut c_void, s: *mut c_void, arg: i8) {
+        let f: extern "C" fn(*mut c_void, *mut c_void, i8) =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, s, arg)
+    }
+
+    #[inline]
+    unsafe fn responds_to(obj: *mut c_void, s: *mut c_void) -> bool {
+        if obj.is_null() {
+            return false;
+        }
+        let f: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i8 =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, sel(b"respondsToSelector:\0"), s) != 0
+    }
+
+    #[inline]
+    unsafe fn shared_ns_app() -> *mut c_void {
+        let c = cls(b"NSApplication\0");
+        if c.is_null() {
+            return null_mut();
+        }
+        msg_obj_0(c, sel(b"sharedApplication\0"))
+    }
+
+    /// Bring Isola to the foreground on the main thread using both macOS 14+ Cooperative
+    /// Activation (`-[NSApplication activate]`) and legacy fallback APIs.
+    pub(super) fn activate_app_foreground() {
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let ns_app = shared_ns_app();
+            if !ns_app.is_null() {
+                msg_void_ptr(ns_app, sel(b"unhide:\0"), null_mut());
+                let activate_sel = sel(b"activate\0");
+                if responds_to(ns_app, activate_sel) {
+                    msg_void_0(ns_app, activate_sel);
+                }
+                msg_void_bool(ns_app, sel(b"activateIgnoringOtherApps:\0"), 1);
+            }
+            let running_cls = cls(b"NSRunningApplication\0");
+            if !running_cls.is_null() {
+                let current = msg_obj_0(running_cls, sel(b"currentApplication\0"));
+                if !current.is_null() {
+                    let f: extern "C" fn(*mut c_void, *mut c_void, usize) -> i8 =
+                        std::mem::transmute(objc_msgSend as *const c_void);
+                    let _ = f(
+                        current,
+                        sel(b"activateWithOptions:\0"),
+                        NS_APPLICATION_ACTIVATE_ALL_WINDOWS
+                            | NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS,
+                    );
+                }
+            }
+            objc_autoreleasePoolPop(pool);
+        }
+    }
+
+    /// Cooperatively yield foreground activation to the newly relaunched instance sharing our
+    /// bundle identifier (macOS 14+ Cooperative Activation). Must be called on the main thread.
+    pub(super) fn yield_activation_to_bundle_id(bundle_id: &str) {
+        let Ok(c_bid) = CString::new(bundle_id) else {
+            return;
+        };
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let ns_app = shared_ns_app();
+            let yield_sel = sel(b"yieldActivationToApplicationWithBundleIdentifier:\0");
+            if responds_to(ns_app, yield_sel) {
+                let ns_str_cls = cls(b"NSString\0");
+                if !ns_str_cls.is_null() {
+                    let f_str: extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void =
+                        std::mem::transmute(objc_msgSend as *const c_void);
+                    let ns_bid = f_str(
+                        ns_str_cls,
+                        sel(b"stringWithUTF8String:\0"),
+                        c_bid.as_ptr(),
+                    );
+                    if !ns_bid.is_null() {
+                        msg_void_ptr(ns_app, yield_sel, ns_bid);
+                    }
+                }
+            }
+            objc_autoreleasePoolPop(pool);
+        }
+    }
+
+    /// Yield cooperative activation to a specific relaunched child PID (dev / unbundled binary).
+    /// Returns true once WindowServer has registered the child `NSRunningApplication`.
+    pub(super) fn yield_activation_and_activate_pid(pid: u32) -> bool {
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let mut handed_off = false;
+            let running_cls = cls(b"NSRunningApplication\0");
+            if !running_cls.is_null() {
+                let f_lookup: extern "C" fn(*mut c_void, *mut c_void, i32) -> *mut c_void =
+                    std::mem::transmute(objc_msgSend as *const c_void);
+                let target = f_lookup(
+                    running_cls,
+                    sel(b"runningApplicationWithProcessIdentifier:\0"),
+                    pid as i32,
+                );
+                if !target.is_null() {
+                    let ns_app = shared_ns_app();
+                    let yield_sel = sel(b"yieldActivationToApplication:\0");
+                    if responds_to(ns_app, yield_sel) {
+                        msg_void_ptr(ns_app, yield_sel, target);
+                    }
+                    let f_act: extern "C" fn(*mut c_void, *mut c_void, usize) -> i8 =
+                        std::mem::transmute(objc_msgSend as *const c_void);
+                    let _ = f_act(
+                        target,
+                        sel(b"activateWithOptions:\0"),
+                        NS_APPLICATION_ACTIVATE_ALL_WINDOWS
+                            | NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS,
+                    );
+                    handed_off = true;
+                }
+            }
+            objc_autoreleasePoolPop(pool);
+            handed_off
+        }
+    }
+}
+
+/// If `exe` lives inside a macOS `.app` bundle (`.../Foo.app/Contents/MacOS/<bin>`),
+/// return the `.app` bundle root path.
+pub(crate) fn resolve_macos_app_bundle_root(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|s| s.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|s| s.to_str()) != Some("Contents") {
+        return None;
+    }
+    let bundle_root = contents_dir.parent()?;
+    Some(bundle_root.to_path_buf())
+}
+
+/// Build `/usr/bin/open` arguments to relaunch a macOS `.app` bundle in the **foreground**
+/// (`-n` opens a fresh instance; intentionally omits `-g`/`--background` which Tauri's default
+/// `AppHandle::restart()` passes and which prevents foreground restoration on macOS 14+).
+pub(crate) fn build_macos_relaunch_open_args(
+    bundle_root: &Path,
+    extra_args: &[OsString],
+) -> Vec<OsString> {
+    let mut args = vec![OsString::from("-n"), bundle_root.as_os_str().to_os_string()];
+    let filtered: Vec<&OsString> = extra_args
+        .iter()
+        .filter(|a| !a.to_str().is_some_and(|s| s.starts_with("-psn_")))
+        .collect();
+    if !filtered.is_empty() {
+        args.push(OsString::from("--args"));
+        for a in filtered {
+            args.push(a.clone());
+        }
+    }
+    args
+}
+
 fn show_and_focus_main_window(app: &AppHandle) {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = app.show();
+    if let Some(mgr) = app.try_state::<ManagedState>() {
+        mgr.main_window_revealed.store(true, Ordering::Release);
     }
-    // Always use `get_window("main")` instead of `get_webview_window("main")`:
-    // when an embedded child checker webview is attached, `is_webview_window()` is false
-    // and `get_webview_window("main")` returns `None`!
-    if let Some(win) = app.get_window("main") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
-    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = handle.show();
+            macos_activation::activate_app_foreground();
+        }
+        // Always use `get_window("main")` instead of `get_webview_window("main")`:
+        // when an embedded child checker webview is attached, `is_webview_window()` is false
+        // and `get_webview_window("main")` returns `None`!
+        if let Some(win) = handle.get_window("main") {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos_activation::activate_app_foreground();
+        }
+    });
 }
 
 fn hide_all_windows(app: &AppHandle) {
     let mgr = app.state::<ManagedState>();
     close_embedded_session_inner(app, &mgr);
-    mgr.singbox.cleanup_inspector_only();
+    let singbox = Arc::clone(&mgr.singbox);
+    std::thread::spawn(move || {
+        singbox.cleanup_inspector_only();
+    });
     for (_, win) in app.windows() {
         if win.is_fullscreen().unwrap_or(false) {
             let _ = win.set_fullscreen(false);
@@ -3153,6 +3628,8 @@ fn hide_all_windows(app: &AppHandle) {
 
 /// One watchdog pass (see the thread in setup()).
 fn watchdog_tick(handle: &AppHandle) {
+    static TICK_COUNT: AtomicU64 = AtomicU64::new(0);
+    let tick = TICK_COUNT.fetch_add(1, Ordering::Relaxed);
     let mgr = handle.state::<ManagedState>();
     let st = mgr
         .app_state
@@ -3185,13 +3662,17 @@ fn watchdog_tick(handle: &AppHandle) {
     if let Ok(mut a) = mgr.watchdog_alert.lock() {
         *a = alert;
     }
-    let mut notes = crate::installer::redirect_ide_bundled_claude();
-    notes.extend(crate::installer::repoint_global_shim_if_needed());
-    if !notes.is_empty() {
-        if let Ok(mut w) = mgr.last_maintenance_warnings.lock() {
-            for n in notes {
-                if !w.contains(&n) {
-                    w.push(n);
+    // IDE extension directory scanning + shim verification is I/O-heavy and only needs to run
+    // immediately on first tick and every 30s (6 × 5s) thereafter; foreign-port protection stays 5s.
+    if tick % 6 == 0 {
+        let mut notes = crate::installer::redirect_ide_bundled_claude();
+        notes.extend(crate::installer::repoint_global_shim_if_needed());
+        if !notes.is_empty() {
+            if let Ok(mut w) = mgr.last_maintenance_warnings.lock() {
+                for n in notes {
+                    if !w.contains(&n) {
+                        w.push(n);
+                    }
                 }
             }
         }
@@ -3202,6 +3683,79 @@ fn restart_app_inner(app: &AppHandle, mgr: &ManagedState) {
     close_embedded_session_inner(app, mgr);
     // Clean ONLY disposable inspector proxies — NEVER stop main sing-box carrying Claude traffic!
     mgr.singbox.cleanup_inspector_only();
+    cleanup_all_hardware_slot_signin_sessions();
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(exe) = tauri::process::current_binary(&app.env()) {
+            let extra_args: Vec<OsString> = app.env().args_os.iter().skip(1).cloned().collect();
+            if let Some(bundle_root) = resolve_macos_app_bundle_root(&exe) {
+                // 1. Yield macOS 14+ cooperative activation to our own bundle ID while still active.
+                let bundle_id = app.config().identifier.clone();
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                if app
+                    .run_on_main_thread(move || {
+                        macos_activation::yield_activation_to_bundle_id(&bundle_id);
+                        let _ = tx.send(());
+                    })
+                    .is_ok()
+                {
+                    let _ = rx.recv_timeout(Duration::from_millis(300));
+                }
+
+                // 2. Relaunch via LaunchServices in the FOREGROUND (`/usr/bin/open -n` WITHOUT `-g`).
+                // Tauri's built-in `app.restart()` passes `-g` (`--background`), which launches the
+                // restarted app behind other windows on macOS 14+.
+                let open_args = build_macos_relaunch_open_args(&bundle_root, &extra_args);
+                let ok = Command::new("/usr/bin/open")
+                    .args(&open_args)
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                if ok {
+                    app.cleanup_before_exit();
+                    std::process::exit(0);
+                }
+            } else {
+                // Non-bundle (dev) binary: spawn fresh process, wait briefly for WindowServer
+                // registration, and cooperatively yield foreground activation to the child PID.
+                let filtered_args: Vec<&OsString> = extra_args
+                    .iter()
+                    .filter(|a| !a.to_str().is_some_and(|s| s.starts_with("-psn_")))
+                    .collect();
+                if let Ok(child) = Command::new(&exe).args(&filtered_args).spawn() {
+                    let child_pid = child.id();
+                    let deadline = Instant::now() + Duration::from_millis(300);
+                    while Instant::now() < deadline {
+                        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                        if app
+                            .run_on_main_thread(move || {
+                                let ok = macos_activation::yield_activation_and_activate_pid(
+                                    child_pid,
+                                );
+                                let _ = tx.send(ok);
+                            })
+                            .is_ok()
+                        {
+                            if rx
+                                .recv_timeout(Duration::from_millis(100))
+                                .unwrap_or(false)
+                            {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    app.cleanup_before_exit();
+                    std::process::exit(0);
+                }
+            }
+        }
+    }
+
     app.restart();
 }
 
@@ -3244,16 +3798,18 @@ pub struct UpdateServiceAccountInput {
 }
 
 #[tauri::command]
-fn get_service_accounts_runtime(
+async fn get_service_accounts_runtime(
     provider: Option<ServiceProvider>,
     mgr: State<'_, ManagedState>,
 ) -> Result<Vec<ServiceAccountRuntimeInfo>, String> {
     let snapshot = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
-    Ok(get_service_accounts_runtime_info(&snapshot, provider))
+    tokio::task::spawn_blocking(move || get_service_accounts_runtime_info(&snapshot, provider))
+        .await
+        .map_err(|e| format!("读取服务账号运行态线程异常: {e}"))
 }
 
 #[tauri::command]
-fn create_service_account(
+async fn create_service_account(
     input: CreateServiceAccountInput,
     mgr: State<'_, ManagedState>,
 ) -> Result<AppState, String> {
@@ -3337,20 +3893,25 @@ fn create_service_account(
         (guard.clone(), next_node_id.is_some())
     };
 
-    if should_start {
-        if mgr.singbox.status(&snapshot).running {
-            mgr.singbox.start_or_reload(&snapshot)?;
+    let singbox = Arc::clone(&mgr.singbox);
+    tokio::task::spawn_blocking(move || -> Result<AppState, String> {
+        if should_start {
+            if singbox.is_running_fast() {
+                singbox.start_or_reload(&snapshot)?;
+            } else {
+                let _ = singbox.start_or_reload(&snapshot);
+            }
         } else {
-            let _ = mgr.singbox.start_or_reload(&snapshot);
+            auto_reload_singbox_if_running(&singbox, &snapshot)?;
         }
-    } else {
-        auto_reload_if_running(&mgr, &snapshot)?;
-    }
-    Ok(snapshot.redacted_for_ui())
+        Ok(snapshot.redacted_for_ui())
+    })
+    .await
+    .map_err(|e| format!("创建服务账号线程异常: {e}"))?
 }
 
 #[tauri::command]
-fn update_service_account(
+async fn update_service_account(
     input: UpdateServiceAccountInput,
     mgr: State<'_, ManagedState>,
 ) -> Result<AppState, String> {
@@ -3383,18 +3944,24 @@ fn update_service_account(
     };
 
     if pre_acc.node_id != next_node_id {
-        let chrome_pids = get_service_account_chrome_pids(&pre_acc);
-        if !chrome_pids.is_empty() {
-            if !input.terminate_chrome_on_node_change {
-                return Err(format!(
-                    "ACTIVE_SESSIONS:{} 账号「{}」当前仍有 {} 个运行中的隔离 Chrome 窗口。为避免中途切 IP 串号，请先关闭该 Chrome 窗口后再切换节点。",
-                    pre_acc.provider.label(),
-                    pre_acc.name,
-                    chrome_pids.len()
-                ));
+        let terminate = input.terminate_chrome_on_node_change;
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let chrome_pids = get_service_account_chrome_pids(&pre_acc);
+            if !chrome_pids.is_empty() {
+                if !terminate {
+                    return Err(format!(
+                        "ACTIVE_SESSIONS:{} 账号「{}」当前仍有 {} 个运行中的隔离 Chrome 窗口。为避免中途切 IP 串号，请先关闭该 Chrome 窗口后再切换节点。",
+                        pre_acc.provider.label(),
+                        pre_acc.name,
+                        chrome_pids.len()
+                    ));
+                }
+                terminate_service_account_chrome(&pre_acc)?;
             }
-            terminate_service_account_chrome(&pre_acc)?;
-        }
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("检查隔离浏览器线程异常: {e}"))??;
     }
 
     let snapshot = {
@@ -3440,12 +4007,17 @@ fn update_service_account(
         guard.clone()
     };
 
-    auto_reload_if_running(&mgr, &snapshot)?;
-    Ok(snapshot.redacted_for_ui())
+    let singbox = Arc::clone(&mgr.singbox);
+    tokio::task::spawn_blocking(move || -> Result<AppState, String> {
+        auto_reload_singbox_if_running(&singbox, &snapshot)?;
+        Ok(snapshot.redacted_for_ui())
+    })
+    .await
+    .map_err(|e| format!("更新服务账号线程异常: {e}"))?
 }
 
 #[tauri::command]
-fn delete_service_account(
+async fn delete_service_account(
     account_id: String,
     mgr: State<'_, ManagedState>,
 ) -> Result<AppState, String> {
@@ -3458,15 +4030,20 @@ fn delete_service_account(
             .cloned()
             .ok_or_else(|| "未找到该服务账号".to_string())?
     };
-    terminate_service_account_chrome(&pre)?;
-    let left_chrome = get_service_account_chrome_pids(&pre);
-    if !left_chrome.is_empty() {
-        return Err(format!(
-            "账号「{}」仍有 {} 个隔离 Chrome 窗口未能结束，已取消删除，请手动关闭后重试。",
-            pre.name,
-            left_chrome.len()
-        ));
-    }
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        terminate_service_account_chrome(&pre)?;
+        let left_chrome = get_service_account_chrome_pids(&pre);
+        if !left_chrome.is_empty() {
+            return Err(format!(
+                "账号「{}」仍有 {} 个隔离 Chrome 窗口未能结束，已取消删除，请手动关闭后重试。",
+                pre.name,
+                left_chrome.len()
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("关闭隔离浏览器线程异常: {e}"))??;
 
     let (snapshot, removed) = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
@@ -3488,13 +4065,18 @@ fn delete_service_account(
         (guard.clone(), target)
     };
 
-    cleanup_deleted_service_account(&removed);
-    auto_reload_if_running(&mgr, &snapshot)?;
-    Ok(snapshot.redacted_for_ui())
+    let singbox = Arc::clone(&mgr.singbox);
+    tokio::task::spawn_blocking(move || -> Result<AppState, String> {
+        cleanup_deleted_service_account(&removed);
+        auto_reload_singbox_if_running(&singbox, &snapshot)?;
+        Ok(snapshot.redacted_for_ui())
+    })
+    .await
+    .map_err(|e| format!("清理服务账号线程异常: {e}"))?
 }
 
 #[tauri::command]
-fn set_active_antigravity_account(
+async fn set_active_antigravity_account(
     account_id: Option<String>,
     mgr: State<'_, ManagedState>,
 ) -> Result<AppState, String> {
@@ -3530,16 +4112,21 @@ fn set_active_antigravity_account(
     };
 
     // Hot-reload sing-box immediately so 127.0.0.1:<gateway_port> switches IP with ZERO Clash restart!
-    if should_reload {
-        mgr.singbox.start_or_reload(&snapshot)?;
-    } else {
-        auto_reload_if_running(&mgr, &snapshot)?;
-    }
-    Ok(snapshot.redacted_for_ui())
+    let singbox = Arc::clone(&mgr.singbox);
+    tokio::task::spawn_blocking(move || -> Result<AppState, String> {
+        if should_reload {
+            singbox.start_or_reload(&snapshot)?;
+        } else {
+            auto_reload_singbox_if_running(&singbox, &snapshot)?;
+        }
+        Ok(snapshot.redacted_for_ui())
+    })
+    .await
+    .map_err(|e| format!("切换 Antigravity 账号线程异常: {e}"))?
 }
 
 #[tauri::command]
-fn launch_service_account_browser(
+async fn launch_service_account_browser(
     account_id: String,
     url: Option<String>,
     mgr: State<'_, ManagedState>,
@@ -3568,14 +4155,19 @@ fn launch_service_account_browser(
     let port = acc
         .local_port
         .ok_or_else(|| "该账号尚未分配本地代理端口".to_string())?;
-    if !is_live_config_in_sync(&snapshot) || !is_port_listening(port) {
-        mgr.singbox.start_or_reload(&snapshot)?;
-    }
-    open_service_account_browser(&acc, &node, url.as_deref())
+    let singbox = Arc::clone(&mgr.singbox);
+    tokio::task::spawn_blocking(move || {
+        if !is_live_config_in_sync(&snapshot) || !is_port_listening(port) {
+            singbox.start_or_reload(&snapshot)?;
+        }
+        open_service_account_browser(&acc, &node, url.as_deref())
+    })
+    .await
+    .map_err(|e| format!("启动隔离浏览器线程异常: {e}"))?
 }
 
 #[tauri::command]
-fn terminate_service_account_browser(
+async fn terminate_service_account_browser(
     account_id: String,
     mgr: State<'_, ManagedState>,
 ) -> Result<ActionFeedback, String> {
@@ -3588,20 +4180,26 @@ fn terminate_service_account_browser(
             .cloned()
             .ok_or_else(|| "未找到该服务账号".to_string())?
     };
-    let count = terminate_service_account_chrome(&acc)?;
-    Ok(ActionFeedback {
-        ok: true,
-        message: format!("已安全结束「{}」的 {count} 个隔离 Chrome 窗口", acc.name),
-        detail: Some("现在可以安全切换该账号的 IP 节点。".into()),
+    tokio::task::spawn_blocking(move || {
+        let count = terminate_service_account_chrome(&acc)?;
+        Ok(ActionFeedback {
+            ok: true,
+            message: format!("已安全结束「{}」的 {count} 个隔离 Chrome 窗口", acc.name),
+            detail: Some("现在可以安全切换该账号的 IP 节点。".into()),
+        })
     })
+    .await
+    .map_err(|e| format!("关闭隔离浏览器线程异常: {e}"))?
 }
 
 #[tauri::command]
-fn get_antigravity_clash_status(
+async fn get_antigravity_clash_status(
     mgr: State<'_, ManagedState>,
 ) -> Result<AntigravityClashStatus, String> {
     let snapshot = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
-    Ok(inspect_antigravity_clash_status(&snapshot))
+    tokio::task::spawn_blocking(move || inspect_antigravity_clash_status(&snapshot))
+        .await
+        .map_err(|e| format!("读取 Antigravity Clash 状态线程异常: {e}"))
 }
 
 #[tauri::command]
@@ -3646,7 +4244,7 @@ fn import_clash_antigravity_nodes(
 }
 
 #[tauri::command]
-fn adopt_existing_antigravity_setup(
+async fn adopt_existing_antigravity_setup(
     import_missing_nodes: Option<bool>,
     enable_clash_routing: Option<bool>,
     mgr: State<'_, ManagedState>,
@@ -3662,54 +4260,59 @@ fn adopt_existing_antigravity_setup(
         save_state(&guard)?;
         (guard.clone(), outcome, before)
     };
-    terminate_sessions_on_moved_ports(&before, &snapshot)?;
+    let singbox = Arc::clone(&mgr.singbox);
+    tokio::task::spawn_blocking(move || -> Result<ActionFeedback, String> {
+        terminate_sessions_on_moved_ports(&before, &snapshot)?;
 
-    // Start/reload sing-box so fixed gateway port is immediately live on the matched node
-    let has_active_node = snapshot
-        .antigravity
-        .active_account_id
-        .as_deref()
-        .and_then(|aid| snapshot.service_accounts.iter().find(|a| a.id == aid))
-        .and_then(|a| a.node_id.as_ref())
-        .is_some();
-    if has_active_node {
-        mgr.singbox.start_or_reload(&snapshot)?;
-    }
-
-    let mut clash_note = String::new();
-    if do_clash && snapshot.antigravity.clash_routing_enabled {
-        match apply_ag_clash(&snapshot) {
-            Ok(fb) => clash_note = fb.message,
-            Err(e) => clash_note = format!("写入 Clash 规则提示：{e}"),
+        // Start/reload sing-box so fixed gateway port is immediately live on the matched node
+        let has_active_node = snapshot
+            .antigravity
+            .active_account_id
+            .as_deref()
+            .and_then(|aid| snapshot.service_accounts.iter().find(|a| a.id == aid))
+            .and_then(|a| a.node_id.as_ref())
+            .is_some();
+        if has_active_node {
+            singbox.start_or_reload(&snapshot)?;
         }
-    }
 
-    let mut parts = Vec::new();
-    if outcome.imported_nodes > 0 {
-        parts.push(format!("导入 {} 个旧节点", outcome.imported_nodes));
-    }
-    if !outcome.adopted_accounts.is_empty() {
-        parts.push(format!("接管账号：{}", outcome.adopted_accounts.join("、")));
-    }
-    if let Some(ref node_name) = outcome.matched_node_name {
-        parts.push(format!("已保持原出口节点「{node_name}」（免切 IP · 免重登）"));
-    }
-    if !clash_note.is_empty() {
-        parts.push(clash_note);
-    }
-    if let Some(ref warn) = outcome.dialer_mismatch_warning {
-        parts.push(warn.clone());
-    }
+        let mut clash_note = String::new();
+        if do_clash && snapshot.antigravity.clash_routing_enabled {
+            match apply_ag_clash(&snapshot) {
+                Ok(fb) => clash_note = fb.message,
+                Err(e) => clash_note = format!("写入 Clash 规则提示：{e}"),
+            }
+        }
 
-    Ok(ActionFeedback {
-        ok: true,
-        message: "已完成本机现有 Antigravity 配置与已登录账号接管".into(),
-        detail: Some(parts.join("；")),
+        let mut parts = Vec::new();
+        if outcome.imported_nodes > 0 {
+            parts.push(format!("导入 {} 个旧节点", outcome.imported_nodes));
+        }
+        if !outcome.adopted_accounts.is_empty() {
+            parts.push(format!("接管账号：{}", outcome.adopted_accounts.join("、")));
+        }
+        if let Some(ref node_name) = outcome.matched_node_name {
+            parts.push(format!("已保持原出口节点「{node_name}」（免切 IP · 免重登）"));
+        }
+        if !clash_note.is_empty() {
+            parts.push(clash_note);
+        }
+        if let Some(ref warn) = outcome.dialer_mismatch_warning {
+            parts.push(warn.clone());
+        }
+
+        Ok(ActionFeedback {
+            ok: true,
+            message: "已完成本机现有 Antigravity 配置与已登录账号接管".into(),
+            detail: Some(parts.join("；")),
+        })
     })
+    .await
+    .map_err(|e| format!("接管现有 Antigravity 配置线程异常: {e}"))?
 }
 
 #[tauri::command]
-fn apply_antigravity_clash_routing(
+async fn apply_antigravity_clash_routing(
     extra_process_names: Option<Vec<String>>,
     mgr: State<'_, ManagedState>,
 ) -> Result<ActionFeedback, String> {
@@ -3728,25 +4331,30 @@ fn apply_antigravity_clash_routing(
         save_state(&guard)?;
         (guard.clone(), before)
     };
-    terminate_sessions_on_moved_ports(&before, &snapshot)?;
+    let singbox = Arc::clone(&mgr.singbox);
+    tokio::task::spawn_blocking(move || {
+        terminate_sessions_on_moved_ports(&before, &snapshot)?;
 
-    // Ensure sing-box listens on the gateway port if an active Antigravity account is bound
-    let has_active_node = snapshot
-        .antigravity
-        .active_account_id
-        .as_deref()
-        .and_then(|aid| snapshot.service_accounts.iter().find(|a| a.id == aid))
-        .and_then(|a| a.node_id.as_ref())
-        .is_some();
-    if has_active_node {
-        let _ = mgr.singbox.start_or_reload(&snapshot);
-    }
+        // Ensure sing-box listens on the gateway port if an active Antigravity account is bound
+        let has_active_node = snapshot
+            .antigravity
+            .active_account_id
+            .as_deref()
+            .and_then(|aid| snapshot.service_accounts.iter().find(|a| a.id == aid))
+            .and_then(|a| a.node_id.as_ref())
+            .is_some();
+        if has_active_node {
+            let _ = singbox.start_or_reload(&snapshot);
+        }
 
-    apply_ag_clash(&snapshot)
+        apply_ag_clash(&snapshot)
+    })
+    .await
+    .map_err(|e| format!("写入 Antigravity Clash 分流线程异常: {e}"))?
 }
 
 #[tauri::command]
-fn disable_antigravity_clash_routing(
+async fn disable_antigravity_clash_routing(
     mgr: State<'_, ManagedState>,
 ) -> Result<ActionFeedback, String> {
     {
@@ -3754,7 +4362,9 @@ fn disable_antigravity_clash_routing(
         guard.antigravity.clash_routing_enabled = false;
         save_state(&guard)?;
     }
-    remove_ag_clash()
+    tokio::task::spawn_blocking(remove_ag_clash)
+        .await
+        .map_err(|e| format!("移除 Antigravity Clash 分流线程异常: {e}"))?
 }
 
 #[tauri::command]
@@ -3840,39 +4450,55 @@ async fn test_antigravity_gateway(
         )
     };
 
-    if detour_enabled && is_proxy_proto && !is_port_listening(detour_port) {
-        let msg = format!(
-            "未检测到本地 Clash 跳板端口 {detour_host}:{detour_port}，请先启动 Clash 后再测。"
-        );
-        mgr.singbox
-            .record_node_live_probe(&node_id, false, Some(msg.clone()));
-        return Err(msg);
-    }
-
-    if detour_enabled {
-        let cd = inspect_clash_detour_health();
-        if cd.checked && !cd.ok {
-            mgr.singbox
-                .record_node_live_probe(&node_id, false, cd.detail.clone());
-            return Ok(ActionFeedback {
-                ok: false,
-                message: format!("{label} 无法连通：Clash 跳板当前节点异常"),
-                detail: cd.detail,
-            });
+    let singbox = Arc::clone(&mgr.singbox);
+    let node_id_pre = node_id.clone();
+    let label_pre = label.clone();
+    let pre_res = tokio::task::spawn_blocking(move || -> Result<Option<ActionFeedback>, String> {
+        if detour_enabled && is_proxy_proto && !is_port_listening(detour_port) {
+            let msg = format!(
+                "未检测到本地 Clash 跳板端口 {detour_host}:{detour_port}，请先启动 Clash 后再测。"
+            );
+            singbox.record_node_live_probe(&node_id_pre, false, Some(msg.clone()));
+            return Err(msg);
         }
-    }
 
-    let mut synced_just_now = false;
-    if !is_live_config_in_sync(&snapshot) || !is_port_listening(port) {
-        mgr.singbox.start_or_reload(&snapshot)?;
-        synced_just_now = true;
-    }
+        if detour_enabled {
+            let cd = inspect_clash_detour_health();
+            if cd.checked && !cd.ok {
+                singbox.record_node_live_probe(&node_id_pre, false, cd.detail.clone());
+                return Ok(Some(ActionFeedback {
+                    ok: false,
+                    message: format!("{label_pre} 无法连通：Clash 跳板当前节点异常"),
+                    detail: cd.detail,
+                }));
+            }
+        }
 
-    if !crate::singbox::hub_owns_port(port) {
-        return Err(format!(
-            "本地端口 127.0.0.1:{port} 未由本软件内置 sing-box 独占监听，已取消测试。"
-        ));
-    }
+        let mut synced_just_now = false;
+        if !is_live_config_in_sync(&snapshot) || !is_port_listening(port) {
+            singbox.start_or_reload(&snapshot)?;
+            synced_just_now = true;
+        }
+
+        if !crate::singbox::hub_owns_port(port) {
+            return Err(format!(
+                "本地端口 127.0.0.1:{port} 未由本软件内置 sing-box 独占监听，已取消测试。"
+            ));
+        }
+        Ok(synced_just_now.then(|| ActionFeedback {
+            ok: true,
+            message: String::new(),
+            detail: None,
+        }))
+    })
+    .await
+    .map_err(|e| format!("准备网关测试线程异常: {e}"))??;
+
+    let synced_just_now = match pre_res {
+        Some(fb) if !fb.ok => return Ok(fb),
+        Some(_) => true,
+        None => false,
+    };
 
     match run_antigravity_http_probe(port).await {
         Ok(rep) => {
@@ -3946,14 +4572,16 @@ pub struct UpdateHardwareSlotInput {
 }
 
 #[tauri::command]
-fn get_hardware_slots_overview(
+async fn get_hardware_slots_overview(
     mgr: State<'_, ManagedState>,
 ) -> Result<HardwareSlotsOverview, String> {
     let snapshot = {
         let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
         guard.clone()
     };
-    Ok(inspect_hardware_slots_overview(&snapshot))
+    tokio::task::spawn_blocking(move || inspect_hardware_slots_overview(&snapshot))
+        .await
+        .map_err(|e| format!("读取硬件隔离槽总览线程异常: {e}"))
 }
 
 #[tauri::command]
@@ -3968,15 +4596,20 @@ async fn prepare_hardware_slot_component(
         let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
         guard.clone()
     };
+    let mode = DownloadNetworkMode::parse(download_mode.as_deref());
     let px = download_proxy.as_deref();
+    let emit_app = app.clone();
+    let sink = move |prog: crate::models::HardwareSlotDownloadProgress| {
+        let _ = emit_app.emit("hardware-slot-download-progress", prog);
+    };
     match component.trim() {
-        "docker" => install_docker_desktop(&snapshot, px).await,
+        "docker" => install_docker_desktop(&snapshot, mode, px, Some(&sink)).await,
         "start_docker" => start_docker_desktop().await,
-        "singbox_linux" => download_linux_singbox(&snapshot, px).await,
-        "magpie_linux" => download_linux_magpie(&snapshot, px).await,
-        "claude_linux" => download_linux_claude(&snapshot, &mgr.singbox).await,
-        "images" => build_slot_images(&snapshot, px).await,
-        "all" => prepare_all_slot_components(&snapshot, &mgr.singbox, px).await,
+        "singbox_linux" => download_linux_singbox(&snapshot, mode, px, Some(&sink)).await,
+        "magpie_linux" => download_linux_magpie(&snapshot, mode, px, Some(&sink)).await,
+        "claude_linux" => download_linux_claude(&snapshot, mode, px, Some(&sink)).await,
+        "images" => build_slot_images(&snapshot, mode, px, Some(&sink)).await,
+        "all" => prepare_all_slot_components(&snapshot, mode, px, Some(&sink)).await,
         other => Err(format!("未知的硬件槽组件操作: {other}")),
     }
 }
@@ -4276,16 +4909,22 @@ async fn switch_hardware_slot_mode(
             sync_runtime_scripts(&guard)?;
             (cloned, guard.clone())
         };
-        stop_hardware_slot_containers(&slot);
-        unregister_slot_from_host_magpie(&slot, &snapshot.hardware_slots);
-        if magpie_config_dir().join("providers.json").is_file() {
-            let _ = sync_magpie_providers_proxies(&snapshot);
-        }
-        let _ = auto_reload_if_running(&mgr, &snapshot);
+        let singbox = Arc::clone(&mgr.singbox);
+        let slot_name = slot.name.clone();
+        tokio::task::spawn_blocking(move || {
+            stop_hardware_slot_containers(&slot);
+            unregister_slot_from_host_magpie(&slot, &snapshot.hardware_slots);
+            if magpie_config_dir().join("providers.json").is_file() {
+                let _ = sync_magpie_providers_proxies(&snapshot);
+            }
+            let _ = auto_reload_singbox_if_running(&singbox, &snapshot);
+        })
+        .await
+        .map_err(|e| format!("降级硬件隔离槽线程异常: {e}"))?;
 
         return Ok(ActionFeedback {
             ok: true,
-            message: format!("已将「{}」一键降级回本机模式", slot.name),
+            message: format!("已将「{}」一键降级回本机模式", slot_name),
             detail: Some(
                 "已停止隔离容器并从宿主机 Magpie 注销远端槽（独立硬件指纹与槽内登录卷已保留，随时可一键重新升级启用）。"
                     .to_string(),
@@ -4372,7 +5011,7 @@ async fn switch_hardware_slot_mode(
 
 /// Global 1-click downgrade ALL hardware isolation slots back to local native / Magpie mode.
 #[tauri::command]
-fn downgrade_all_hardware_slots(mgr: State<'_, ManagedState>) -> Result<ActionFeedback, String> {
+async fn downgrade_all_hardware_slots(mgr: State<'_, ManagedState>) -> Result<ActionFeedback, String> {
     let (downgraded, snapshot) = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
         let mut list = Vec::new();
@@ -4387,20 +5026,35 @@ fn downgrade_all_hardware_slots(mgr: State<'_, ManagedState>) -> Result<ActionFe
         (list, guard.clone())
     };
 
-    for s in &downgraded {
-        stop_hardware_slot_containers(s);
-        unregister_slot_from_host_magpie(s, &snapshot.hardware_slots);
-    }
-    if magpie_config_dir().join("providers.json").is_file() {
-        let _ = sync_magpie_providers_proxies(&snapshot);
-    }
-    let _ = auto_reload_if_running(&mgr, &snapshot);
+    let singbox = Arc::clone(&mgr.singbox);
+    let count = downgraded.len();
+    tokio::task::spawn_blocking(move || {
+        // Stop all slot containers concurrently — avoids O(N) sequential docker rm latency.
+        if downgraded.len() > 1 {
+            std::thread::scope(|sc| {
+                for s in &downgraded {
+                    sc.spawn(move || stop_hardware_slot_containers(s));
+                }
+            });
+        } else if let Some(s) = downgraded.first() {
+            stop_hardware_slot_containers(s);
+        }
+        for s in &downgraded {
+            unregister_slot_from_host_magpie(s, &snapshot.hardware_slots);
+        }
+        if magpie_config_dir().join("providers.json").is_file() {
+            let _ = sync_magpie_providers_proxies(&snapshot);
+        }
+        let _ = auto_reload_singbox_if_running(&singbox, &snapshot);
+    })
+    .await
+    .map_err(|e| format!("批量降级硬件隔离槽线程异常: {e}"))?;
 
     Ok(ActionFeedback {
         ok: true,
         message: format!(
             "已将全部 {} 个活跃硬件隔离槽一键降级回本机模式",
-            downgraded.len()
+            count
         ),
         detail: Some(
             "所有槽位硬件指纹与数据卷均已保留，宿主机 sing-box 与本机 Magpie 桥接已恢复正常。".to_string(),
@@ -4545,7 +5199,7 @@ fn regenerate_hardware_slot_fingerprint(
 }
 
 #[tauri::command]
-fn delete_hardware_slot(
+async fn delete_hardware_slot(
     slot_id: String,
     mgr: State<'_, ManagedState>,
 ) -> Result<AppState, String> {
@@ -4561,13 +5215,61 @@ fn delete_hardware_slot(
         (removed, guard.clone())
     };
 
-    cleanup_deleted_hardware_slot(&removed);
-    unregister_slot_from_host_magpie(&removed, &snapshot.hardware_slots);
-    Ok(snapshot.redacted_for_ui())
+    tokio::task::spawn_blocking(move || {
+        cleanup_deleted_hardware_slot(&removed);
+        unregister_slot_from_host_magpie(&removed, &snapshot.hardware_slots);
+        snapshot.redacted_for_ui()
+    })
+    .await
+    .map_err(|e| format!("删除硬件隔离槽线程异常: {e}"))
 }
 
 #[tauri::command]
-fn launch_hardware_slot_signin(
+async fn start_hardware_slot_signin(
+    slot_id: String,
+    mgr: State<'_, ManagedState>,
+) -> Result<HardwareSlotSigninSessionInfo, String> {
+    let (slot, node_name) = {
+        let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let slot = guard
+            .hardware_slots
+            .iter()
+            .find(|s| s.id == slot_id)
+            .cloned()
+            .ok_or_else(|| "未找到该硬件隔离槽".to_string())?;
+        let node_name = slot
+            .node_id
+            .as_deref()
+            .and_then(|nid| guard.nodes.iter().find(|n| n.id == nid))
+            .map(|n| n.name.clone())
+            .unwrap_or_else(|| "未命名节点".to_string());
+        (slot, node_name)
+    };
+    tokio::task::spawn_blocking(move || start_hardware_slot_signin_session(&slot, &node_name))
+        .await
+        .map_err(|e| format!("启动槽内登录会话线程异常: {e}"))?
+}
+
+#[tauri::command]
+async fn submit_hardware_slot_signin(
+    slot_id: String,
+    callback_input: String,
+) -> Result<ActionFeedback, String> {
+    tokio::task::spawn_blocking(move || submit_hardware_slot_signin_code(&slot_id, &callback_input))
+        .await
+        .map_err(|e| format!("提交 OAuth 回调线程异常: {e}"))?
+}
+
+#[tauri::command]
+async fn cancel_hardware_slot_signin(slot_id: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || cancel_hardware_slot_signin_session(&slot_id))
+        .await
+        .map_err(|e| format!("取消登录会话线程异常: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn launch_hardware_slot_signin(
     slot_id: String,
     mgr: State<'_, ManagedState>,
 ) -> Result<ActionFeedback, String> {
@@ -4587,11 +5289,13 @@ fn launch_hardware_slot_signin(
             .unwrap_or_else(|| "未命名节点".to_string());
         (slot, node_name)
     };
-    launch_hardware_slot_signin_terminal(&slot, &node_name)
+    tokio::task::spawn_blocking(move || launch_hardware_slot_signin_terminal(&slot, &node_name))
+        .await
+        .map_err(|e| format!("打开槽内登录终端线程异常: {e}"))?
 }
 
 #[tauri::command]
-fn open_hardware_slot_browser(
+async fn open_hardware_slot_browser(
     slot_id: String,
     url: Option<String>,
     mgr: State<'_, ManagedState>,
@@ -4620,8 +5324,12 @@ fn open_hardware_slot_browser(
         .as_deref()
         .map(|s| s.trim())
         .filter(|s| s.starts_with("https://"))
-        .unwrap_or("https://claude.ai");
-    open_hw_slot_browser(&slot, &node, &mgr.singbox, target)
+        .unwrap_or("https://claude.ai")
+        .to_string();
+    let singbox = Arc::clone(&mgr.singbox);
+    tokio::task::spawn_blocking(move || open_hw_slot_browser(&slot, &node, &singbox, &target))
+        .await
+        .map_err(|e| format!("打开硬件槽隔离浏览器线程异常: {e}"))?
 }
 
 #[tauri::command]
@@ -4648,7 +5356,7 @@ async fn self_test_hardware_slot(
 }
 
 #[tauri::command]
-fn sync_hardware_slot_magpie(
+async fn sync_hardware_slot_magpie(
     slot_id: String,
     mgr: State<'_, ManagedState>,
 ) -> Result<ActionFeedback, String> {
@@ -4665,20 +5373,24 @@ fn sync_hardware_slot_magpie(
     if !slot.enabled {
         return Err("该硬件隔离槽处于降级停机状态，请先启用后再同步到宿主机 Magpie。".to_string());
     }
-    let synced = register_slot_in_host_magpie(&slot, &all_slots)?;
-    if synced {
-        Ok(ActionFeedback {
-            ok: true,
-            message: format!("已将「{}」同步注册到宿主机 Magpie", slot.name),
-            detail: Some(format!("Provider ID: {}", slot.magpie_provider_id)),
-        })
-    } else {
-        Ok(ActionFeedback {
-            ok: false,
-            message: "本机未检测到 /Applications/magpie.app".to_string(),
-            detail: None,
-        })
-    }
+    tokio::task::spawn_blocking(move || {
+        let synced = register_slot_in_host_magpie(&slot, &all_slots)?;
+        if synced {
+            Ok(ActionFeedback {
+                ok: true,
+                message: format!("已将「{}」同步注册到宿主机 Magpie", slot.name),
+                detail: Some(format!("Provider ID: {}", slot.magpie_provider_id)),
+            })
+        } else {
+            Ok(ActionFeedback {
+                ok: false,
+                message: "本机未检测到 /Applications/magpie.app".to_string(),
+                detail: None,
+            })
+        }
+    })
+    .await
+    .map_err(|e| format!("同步宿主机 Magpie 线程异常: {e}"))?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -4688,20 +5400,18 @@ pub fn run() {
     let _ = init_app_management_launch_snapshot();
 
     // Only sync runtime scripts if state loaded cleanly (prevents corrupted state.json from wiping profiles!)
-    let initial_state = match load_state() {
-        Ok(st) => {
-            let _ = sync_runtime_scripts(&st);
-            st
-        }
+    // Defer sync_runtime_scripts into the background setup thread so the window paints immediately.
+    let (initial_state, state_loaded_cleanly) = match load_state() {
+        Ok(st) => (st, true),
         Err(err) => {
             eprintln!("[Isola] 读取 state.json 失败，已保留现有 runtime 配置: {err}");
-            crate::storage::default_state()
+            (crate::storage::default_state(), false)
         }
     };
 
     let managed = ManagedState {
         app_state: Mutex::new(initial_state),
-        singbox: SingboxManager::default(),
+        singbox: Arc::new(SingboxManager::default()),
         embedded_viewer: Mutex::new(EmbeddedViewerSession::default()),
         last_magpie_guard_run: Mutex::new(None),
         last_maintenance_warnings: Mutex::new(Vec::new()),
@@ -4709,15 +5419,32 @@ pub fn run() {
         monitor_wake: Arc::new((Mutex::new(false), Condvar::new())),
         monitor_last_notified: Mutex::new(HashMap::new()),
         tray_status_item: Mutex::new(None),
+        main_window_revealed: AtomicBool::new(false),
     };
 
     tauri::Builder::default()
         .manage(managed)
-        .setup(|app| {
-            // Automatic maintenance (telemetry purge, orphan probes, browser broker, pf guard staleness).
+        .setup(move |app| {
+            // Failsafe reveal: main window starts hidden to prevent native white flash while WebView boots.
+            // Frontend calls `reveal_main_window` right after first painted frame (~80-180ms); this
+            // guarantees the window is always shown within 500ms even on slow cold starts.
+            {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(500));
+                    let mgr = handle.state::<ManagedState>();
+                    if !mgr.main_window_revealed.swap(true, Ordering::AcqRel) {
+                        show_and_focus_main_window(&handle);
+                    }
+                });
+            }
+            // Background runtime script sync + automatic maintenance (never block main thread on startup).
             if let Some(st) = app.state::<ManagedState>().app_state.lock().ok().map(|g| g.clone()) {
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {
+                    if state_loaded_cleanly {
+                        let _ = sync_runtime_scripts(&st);
+                    }
                     let warnings = run_automatic_maintenance(&st, true);
                     if let Ok(mut last) = handle.state::<ManagedState>().last_maintenance_warnings.lock() {
                         *last = warnings;
@@ -4767,17 +5494,26 @@ pub fn run() {
                     }
                 });
             }
-            // If LaunchAgent plist exists & system allows it, ensure LaunchAgent + sing-box are online on startup
-            let plist_exists = crate::singbox::launch_agent_plist_path().is_file();
-            if plist_exists && !crate::singbox::is_launch_agent_disabled_by_system() {
-                let mgr = app.state::<ManagedState>();
-                let snapshot = mgr.app_state.lock().ok().map(|g| g.clone());
-                if let Some(st) = snapshot {
-                    let eng = mgr.singbox.status(&st);
-                    if !eng.autostart_loaded || !eng.running || !eng.config_in_sync {
-                        let _ = mgr.singbox.start_or_reload(&st);
+            // If LaunchAgent plist exists & system allows it, ensure LaunchAgent + sing-box are online
+            // on a background thread so `.setup()` never blocks the UI thread or delays first paint.
+            {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    let plist_exists = crate::singbox::launch_agent_plist_path().is_file();
+                    if plist_exists && !crate::singbox::is_launch_agent_disabled_by_system() {
+                        let mgr = handle.state::<ManagedState>();
+                        let snapshot = mgr.app_state.lock().ok().map(|g| g.clone());
+                        if let Some(st) = snapshot {
+                            let eng = mgr.singbox.status(&st);
+                            if !eng.autostart_loaded || !eng.running || !eng.config_in_sync {
+                                if let Ok(updated) = mgr.singbox.start_or_reload(&st) {
+                                    update_tray_health_indicator(&handle, &updated);
+                                    let _ = handle.emit("proxy-health-updated", &updated);
+                                }
+                            }
+                        }
                     }
-                }
+                });
             }
 
             let status_item = MenuItem::with_id(
@@ -4830,12 +5566,15 @@ pub fn run() {
                         app_handle.state::<ManagedState>().wake_health_monitor();
                     }
                     "reload" => {
-                        let mgr = app_handle.state::<ManagedState>();
-                        let snapshot = mgr.app_state.lock().ok().map(|g| g.clone());
-                        if let Some(st) = snapshot {
-                            let _ = mgr.singbox.start_or_reload(&st);
-                            mgr.wake_health_monitor();
-                        }
+                        let handle = app_handle.clone();
+                        std::thread::spawn(move || {
+                            let mgr = handle.state::<ManagedState>();
+                            let snapshot = mgr.app_state.lock().ok().map(|g| g.clone());
+                            if let Some(st) = snapshot {
+                                let _ = mgr.singbox.start_or_reload(&st);
+                                mgr.wake_health_monitor();
+                            }
+                        });
                     }
                     "restart" => {
                         let mgr = app_handle.state::<ManagedState>();
@@ -4881,6 +5620,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_state,
+            get_startup_permissions,
+            reveal_main_window,
             get_preflight,
             get_engine_status,
             get_guard_health,
@@ -4959,6 +5700,9 @@ pub fn run() {
             update_hardware_slot,
             regenerate_hardware_slot_fingerprint,
             delete_hardware_slot,
+            start_hardware_slot_signin,
+            submit_hardware_slot_signin,
+            cancel_hardware_slot_signin,
             launch_hardware_slot_signin,
             open_hardware_slot_browser,
             self_test_hardware_slot,
@@ -4982,6 +5726,7 @@ pub fn run() {
                 let mgr = app_handle.state::<ManagedState>();
                 // Leave main sing-box running independently even after GUI exits
                 mgr.singbox.cleanup_inspector_only();
+                cleanup_all_hardware_slot_signin_sessions();
             }
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen { .. } => {
@@ -4991,4 +5736,49 @@ pub fn run() {
             }
             _ => {}
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_relaunch_resolves_bundle_and_omits_background_flag() {
+        let exe = Path::new("/Applications/Isola.app/Contents/MacOS/claude-proxy-hub");
+        let bundle = resolve_macos_app_bundle_root(exe).expect("should resolve .app root");
+        assert_eq!(bundle, PathBuf::from("/Applications/Isola.app"));
+
+        let dev_exe = Path::new("/Users/test/claude-hub/src-tauri/target/debug/claude-proxy-hub");
+        assert!(resolve_macos_app_bundle_root(dev_exe).is_none());
+
+        // Must use `-n` (new instance) and NEVER pass `-g` / `--background`, while stripping `-psn_*`.
+        let args = build_macos_relaunch_open_args(
+            &bundle,
+            &[
+                OsString::from("-psn_0_123456"),
+                OsString::from("--custom-flag"),
+            ],
+        );
+        assert_eq!(
+            args,
+            vec![
+                OsString::from("-n"),
+                OsString::from("/Applications/Isola.app"),
+                OsString::from("--args"),
+                OsString::from("--custom-flag"),
+            ]
+        );
+        assert!(!args.iter().any(|a| a == "-g" || a == "--background"));
+
+        // When only `-psn_*` is present, omit dangling `--args`.
+        let clean_args =
+            build_macos_relaunch_open_args(&bundle, &[OsString::from("-psn_0_999999")]);
+        assert_eq!(
+            clean_args,
+            vec![
+                OsString::from("-n"),
+                OsString::from("/Applications/Isola.app"),
+            ]
+        );
+    }
 }

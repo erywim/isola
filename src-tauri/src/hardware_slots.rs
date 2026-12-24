@@ -20,14 +20,16 @@
 
 use chrono::Utc;
 use flate2::read::GzDecoder;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tar::Archive;
 use url::Url;
@@ -35,22 +37,22 @@ use uuid::Uuid;
 
 use crate::accounts::{run_terminal_script_safely, sanitize_alias, seed_hardened_chrome_profile};
 use crate::installer::{
-    build_http_client, detect_anthropic_proxy, detect_github_download_proxy,
-    validate_github_asset_url, verify_firewall_ready_for_launch,
+    validate_github_asset_url, validate_proxy_url, verify_firewall_ready_for_launch,
 };
-use crate::magpie_bridge::{magpie_binary_path, mask_email, read_magpie_claude_provider_config};
+use crate::magpie_bridge::{magpie_binary_path, mask_email};
 use crate::models::{
     AccountKind, ActionFeedback, AppState, HardwareFingerprint, HardwareSlot,
-    HardwareSlotComponentStatus, HardwareSlotRuntime, HardwareSlotSelfTestReport,
-    HardwareSlotsOverview, ProxyNode, ServiceProvider,
+    HardwareSlotComponentStatus, HardwareSlotDownloadProgress, HardwareSlotRuntime,
+    HardwareSlotSelfTestReport, HardwareSlotsOverview, ProxyNode, ServiceProvider,
 };
 use crate::singbox::{
     build_node_outbounds, restricted_region_name, SingboxManager, TELEMETRY_DOMAINS,
 };
 use crate::storage::{
-    atomic_write, ensure_hub_dirs, home_dir, hub_root, is_port_listening, slot_assets_dir,
-    slot_dir,
+    atomic_write, atomic_write_if_changed, ensure_hub_dirs, home_dir, hub_root, hub_used_ports,
+    is_port_listening, slot_assets_dir, slot_dir,
 };
+use crate::sys_fast::{self, file_stamp, FileStamp};
 
 pub const DOCKER_TEAM_ID: &str = "9BNSXJN65R";
 pub const EGRESS_IMAGE: &str = "claude-hub-egress:latest";
@@ -270,7 +272,216 @@ fn docker_cmd() -> Result<Command, String> {
     Ok(cmd)
 }
 
-fn docker_daemon_info() -> (bool, Option<String>, Option<String>) {
+#[derive(Clone, Default)]
+struct DockerEngineSnapshot {
+    running: bool,
+    arch: Option<String>,
+    version: Option<String>,
+    egress_image_ready: bool,
+    slot_image_ready: bool,
+    running_containers: HashSet<String>,
+    internal_networks: HashMap<String, bool>,
+}
+
+static DOCKER_SNAPSHOT_CACHE: OnceLock<Mutex<Option<(Instant, DockerEngineSnapshot)>>> =
+    OnceLock::new();
+
+pub fn invalidate_docker_cache() {
+    if let Some(m) = DOCKER_SNAPSHOT_CACHE.get() {
+        if let Ok(mut g) = m.lock() {
+            *g = None;
+        }
+    }
+}
+
+fn find_docker_unix_socket() -> Option<PathBuf> {
+    if let Ok(dh) = std::env::var("DOCKER_HOST") {
+        let trimmed = dh.trim();
+        if !trimmed.is_empty() {
+            if let Some(path) = trimmed.strip_prefix("unix://") {
+                let p = PathBuf::from(path);
+                return p.exists().then_some(p);
+            }
+            return None;
+        }
+    }
+    let candidates = [
+        home_dir().join(".docker").join("run").join("docker.sock"),
+        PathBuf::from("/var/run/docker.sock"),
+        home_dir().join(".orbstack").join("run").join("docker.sock"),
+        home_dir().join(".colima").join("default").join("docker.sock"),
+    ];
+    candidates.into_iter().find(|p| p.exists())
+}
+
+fn fetch_docker_snapshot_via_unix_socket(sock: &Path) -> Option<DockerEngineSnapshot> {
+    let timeout = Duration::from_secs(2);
+    let (st_info, body_info) =
+        sys_fast::http_unix_request(sock, "GET", "/info", &[], None, timeout).ok()?;
+    if !(200..300).contains(&st_info) {
+        return None;
+    }
+    let info_v: Value = serde_json::from_slice(&body_info).ok()?;
+    let arch = info_v
+        .get("Architecture")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|a| normalized_host_linux_arch(Some(a)).to_string());
+    let version = info_v
+        .get("ServerVersion")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let (egress_ok, slot_ok, containers_res, networks_res) = std::thread::scope(|s| {
+        let h_eg = s.spawn(|| {
+            let path = format!("/images/{EGRESS_IMAGE}/json");
+            sys_fast::http_unix_request(sock, "GET", &path, &[], None, timeout)
+                .is_ok_and(|(st, _)| (200..300).contains(&st))
+        });
+        let h_sl = s.spawn(|| {
+            let path = format!("/images/{SLOT_IMAGE}/json");
+            sys_fast::http_unix_request(sock, "GET", &path, &[], None, timeout)
+                .is_ok_and(|(st, _)| (200..300).contains(&st))
+        });
+        let h_ct = s.spawn(|| {
+            sys_fast::http_unix_request(sock, "GET", "/containers/json", &[], None, timeout).ok()
+        });
+        let h_nw = s.spawn(|| {
+            sys_fast::http_unix_request(sock, "GET", "/networks", &[], None, timeout).ok()
+        });
+        (
+            h_eg.join().unwrap_or(false),
+            h_sl.join().unwrap_or(false),
+            h_ct.join().ok().flatten(),
+            h_nw.join().ok().flatten(),
+        )
+    });
+
+    let mut running_containers = HashSet::new();
+    if let Some((st, body)) = containers_res {
+        if (200..300).contains(&st) {
+            if let Ok(Value::Array(arr)) = serde_json::from_slice::<Value>(&body) {
+                for c in arr {
+                    let is_running = c
+                        .get("State")
+                        .and_then(|v| v.as_str())
+                        .is_none_or(|s| s.eq_ignore_ascii_case("running"));
+                    if !is_running {
+                        continue;
+                    }
+                    if let Some(names) = c.get("Names").and_then(|v| v.as_array()) {
+                        for n in names {
+                            if let Some(ns) = n.as_str() {
+                                running_containers.insert(ns.trim_start_matches('/').to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut internal_networks = HashMap::new();
+    if let Some((st, body)) = networks_res {
+        if (200..300).contains(&st) {
+            if let Ok(Value::Array(arr)) = serde_json::from_slice::<Value>(&body) {
+                for n in arr {
+                    if let Some(name) = n.get("Name").and_then(|v| v.as_str()) {
+                        let internal = n
+                            .get("Internal")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        internal_networks.insert(name.to_string(), internal);
+                    }
+                }
+            }
+        }
+    }
+
+    Some(DockerEngineSnapshot {
+        running: true,
+        arch,
+        version,
+        egress_image_ready: egress_ok,
+        slot_image_ready: slot_ok,
+        running_containers,
+        internal_networks,
+    })
+}
+
+fn fetch_docker_snapshot(force_fresh: bool) -> DockerEngineSnapshot {
+    const DOCKER_TTL: Duration = Duration::from_secs(3);
+    let lock = DOCKER_SNAPSHOT_CACHE.get_or_init(|| Mutex::new(None));
+    if !force_fresh {
+        if let Ok(g) = lock.lock() {
+            if let Some((at, ref snap)) = *g {
+                if at.elapsed() < DOCKER_TTL {
+                    return snap.clone();
+                }
+            }
+        }
+    }
+
+    let snap = if let Some(sock) = find_docker_unix_socket() {
+        fetch_docker_snapshot_via_unix_socket(&sock).unwrap_or_default()
+    } else {
+        let (running, arch, version) = docker_daemon_info_cli();
+        if !running {
+            DockerEngineSnapshot::default()
+        } else {
+            let egress_image_ready = docker_image_exists_cli(EGRESS_IMAGE);
+            let slot_image_ready = docker_image_exists_cli(SLOT_IMAGE);
+            let mut running_containers = HashSet::new();
+            if let Ok(mut cmd) = docker_cmd() {
+                if let Ok(o) = cmd.args(["ps", "--format", "{{.Names}}"]).output() {
+                    if o.status.success() {
+                        for line in String::from_utf8_lossy(&o.stdout).lines() {
+                            let t = line.trim();
+                            if !t.is_empty() {
+                                running_containers.insert(t.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            let mut internal_networks = HashMap::new();
+            if let Ok(mut cmd) = docker_cmd() {
+                if let Ok(o) = cmd
+                    .args(["network", "ls", "--format", "{{.Name}}|{{.Internal}}"])
+                    .output()
+                {
+                    if o.status.success() {
+                        for line in String::from_utf8_lossy(&o.stdout).lines() {
+                            if let Some((n, i)) = line.split_once('|') {
+                                internal_networks
+                                    .insert(n.trim().to_string(), i.trim() == "true");
+                            }
+                        }
+                    }
+                }
+            }
+            DockerEngineSnapshot {
+                running,
+                arch,
+                version,
+                egress_image_ready,
+                slot_image_ready,
+                running_containers,
+                internal_networks,
+            }
+        }
+    };
+
+    if let Ok(mut g) = lock.lock() {
+        *g = Some((Instant::now(), snap.clone()));
+    }
+    snap
+}
+
+fn docker_daemon_info_cli() -> (bool, Option<String>, Option<String>) {
     let Ok(mut cmd) = docker_cmd() else {
         return (false, None, None);
     };
@@ -298,7 +509,12 @@ fn docker_daemon_info() -> (bool, Option<String>, Option<String>) {
     (true, arch, ver)
 }
 
-fn docker_image_exists(image_tag: &str) -> bool {
+fn docker_daemon_info() -> (bool, Option<String>, Option<String>) {
+    let snap = fetch_docker_snapshot(false);
+    (snap.running, snap.arch, snap.version)
+}
+
+fn docker_image_exists_cli(image_tag: &str) -> bool {
     let Ok(mut cmd) = docker_cmd() else {
         return false;
     };
@@ -310,7 +526,35 @@ fn docker_image_exists(image_tag: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn docker_image_exists(image_tag: &str) -> bool {
+    if let Some(sock) = find_docker_unix_socket() {
+        let path = format!("/images/{image_tag}/json");
+        if let Ok((st, _)) =
+            sys_fast::http_unix_request(&sock, "GET", &path, &[], None, Duration::from_secs(2))
+        {
+            return (200..300).contains(&st);
+        }
+    }
+    docker_image_exists_cli(image_tag)
+}
+
 fn docker_container_running(name: &str) -> bool {
+    if let Some(sock) = find_docker_unix_socket() {
+        let path = format!("/containers/{name}/json");
+        if let Ok((st, body)) =
+            sys_fast::http_unix_request(&sock, "GET", &path, &[], None, Duration::from_secs(2))
+        {
+            if (200..300).contains(&st) {
+                if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+                    return v
+                        .pointer("/State/Running")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false);
+                }
+            }
+            return false;
+        }
+    }
     let Ok(mut cmd) = docker_cmd() else {
         return false;
     };
@@ -321,6 +565,19 @@ fn docker_container_running(name: &str) -> bool {
 }
 
 fn docker_network_is_internal(name: &str) -> bool {
+    if let Some(sock) = find_docker_unix_socket() {
+        let path = format!("/networks/{name}");
+        if let Ok((st, body)) =
+            sys_fast::http_unix_request(&sock, "GET", &path, &[], None, Duration::from_secs(2))
+        {
+            if (200..300).contains(&st) {
+                if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+                    return v.get("Internal").and_then(|b| b.as_bool()).unwrap_or(false);
+                }
+            }
+            return false;
+        }
+    }
     let Ok(mut cmd) = docker_cmd() else {
         return false;
     };
@@ -330,16 +587,21 @@ fn docker_network_is_internal(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn docker_rm_force(name: &str) {
-    if let Ok(mut cmd) = docker_cmd() {
-        let _ = cmd.args(["rm", "-f", name]).output();
+fn docker_rm_force_many(names: &[&str]) {
+    if names.is_empty() {
+        return;
     }
+    if let Ok(mut cmd) = docker_cmd() {
+        let _ = cmd.arg("rm").arg("-f").args(names).output();
+    }
+    invalidate_docker_cache();
 }
 
 fn docker_network_rm(name: &str) {
     if let Ok(mut cmd) = docker_cmd() {
         let _ = cmd.args(["network", "rm", name]).output();
     }
+    invalidate_docker_cache();
 }
 
 fn docker_logs_tail(name: &str, lines: usize) -> String {
@@ -451,16 +713,19 @@ pub fn materialize_slot_identity_files(slot: &HardwareSlot) -> Result<PathBuf, S
     let secrets_dir = root.join("secrets");
 
     for dir in [&root, &identity_dir, &dmi_dir, &config_dir, &secrets_dir] {
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("创建硬件槽目录失败 {}: {e}", dir.display()))?;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        if !dir.is_dir() {
+            fs::create_dir_all(dir)
+                .map_err(|e| format!("创建硬件槽目录失败 {}: {e}", dir.display()))?;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
     }
 
     let fp = &slot.fingerprint;
-    atomic_write(
+    atomic_write_if_changed(
         &identity_dir.join("machine-id"),
         format!("{}\n", fp.machine_id).as_bytes(),
         0o644,
+        false,
     )?;
 
     let dmi_fields = [
@@ -475,14 +740,15 @@ pub fn materialize_slot_identity_files(slot: &HardwareSlot) -> Result<PathBuf, S
         ("product_serial", fp.product_serial.as_str()),
     ];
     for (fname, val) in dmi_fields {
-        atomic_write(&dmi_dir.join(fname), format!("{val}\n").as_bytes(), 0o644)?;
+        atomic_write_if_changed(&dmi_dir.join(fname), format!("{val}\n").as_bytes(), 0o644, false)?;
     }
 
     if !slot.gateway_key.trim().is_empty() {
-        atomic_write(
+        atomic_write_if_changed(
             &secrets_dir.join("gateway.key"),
             format!("{}\n", slot.gateway_key.trim()).as_bytes(),
             0o600,
+            false,
         )?;
     }
 
@@ -493,10 +759,15 @@ pub fn materialize_slot_identity_files(slot: &HardwareSlot) -> Result<PathBuf, S
 // Component Readiness Inspection & 1-Click Downloaders
 // ============================================================================
 
-pub fn inspect_slot_components(state: &AppState) -> HardwareSlotComponentStatus {
+fn inspect_slot_components_with_snap(
+    state: &AppState,
+    snap: &DockerEngineSnapshot,
+) -> HardwareSlotComponentStatus {
     let docker_app_installed = is_docker_app_installed();
     let docker_cli = find_docker_cli();
-    let (docker_running, docker_arch, docker_version) = docker_daemon_info();
+    let docker_running = snap.running;
+    let docker_arch = snap.arch.clone();
+    let docker_version = snap.version.clone();
     let arch = normalized_host_linux_arch(docker_arch.as_deref());
 
     let sb_path = singbox_linux_asset_path(arch);
@@ -507,8 +778,8 @@ pub fn inspect_slot_components(state: &AppState) -> HardwareSlotComponentStatus 
     let magpie_linux_ready = mg_path.is_file();
     let claude_linux_ready = cl_path.is_file();
 
-    let egress_image_ready = docker_running && docker_image_exists(EGRESS_IMAGE);
-    let slot_image_ready = docker_running && docker_image_exists(SLOT_IMAGE);
+    let egress_image_ready = docker_running && snap.egress_image_ready;
+    let slot_image_ready = docker_running && snap.slot_image_ready;
 
     let all_ready = docker_running
         && singbox_linux_ready
@@ -517,9 +788,8 @@ pub fn inspect_slot_components(state: &AppState) -> HardwareSlotComponentStatus 
         && egress_image_ready
         && slot_image_ready;
 
-    let download_proxy_hint = detect_github_download_proxy(state);
-    let anthropic_proxy_ready =
-        detect_anthropic_proxy(state).is_some() || find_any_non_restricted_node(state).is_some();
+    let download_proxy_hint = detect_first_local_fast_proxy(state);
+    let anthropic_proxy_ready = true;
 
     HardwareSlotComponentStatus {
         docker_app_installed,
@@ -541,33 +811,493 @@ pub fn inspect_slot_components(state: &AppState) -> HardwareSlotComponentStatus 
     }
 }
 
-fn find_any_non_restricted_node(state: &AppState) -> Option<ProxyNode> {
-    // Prefer already-probed healthy non-restricted nodes, otherwise any non-restricted node
-    if let Some(n) = state.nodes.iter().find(|n| {
-        n.last_probe
-            .as_ref()
-            .is_some_and(|p| p.ok && p.country.as_deref().and_then(restricted_region_name).is_none())
-    }) {
-        return Some(n.clone());
+pub fn inspect_slot_components(state: &AppState) -> HardwareSlotComponentStatus {
+    let snap = fetch_docker_snapshot(false);
+    inspect_slot_components_with_snap(state, &snap)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadNetworkMode {
+    /// Automatically race direct/TUN vs regular local proxies (Clash/system). NEVER uses residential IP nodes!
+    Auto,
+    /// Strictly direct connection (`.no_proxy()`), never uses any proxy.
+    Direct,
+    /// Strictly via user's regular proxy (custom proxy if provided, else regular local proxy). NEVER uses residential IP nodes!
+    Proxy,
+}
+
+impl DownloadNetworkMode {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("direct") => Self::Direct,
+            Some("proxy") => Self::Proxy,
+            _ => Self::Auto,
+        }
     }
-    state
-        .nodes
-        .iter()
-        .find(|n| {
-            n.last_probe
-                .as_ref()
-                .and_then(|p| p.country.as_deref())
-                .and_then(restricted_region_name)
-                .is_none()
-        })
-        .cloned()
+}
+
+#[derive(Debug, Clone)]
+struct DownloadRoute {
+    label: String,
+    proxy_url: Option<String>,
+    force_no_proxy: bool,
+}
+
+pub type ProgressSink<'a> = &'a (dyn Fn(HardwareSlotDownloadProgress) + Send + Sync);
+
+fn emit_progress(
+    sink: Option<ProgressSink<'_>>,
+    component: &str,
+    label: &str,
+    route: &str,
+    stage: &str,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+    speed_bytes_per_sec: u64,
+) {
+    if let Some(cb) = sink {
+        cb(HardwareSlotDownloadProgress {
+            component: component.to_string(),
+            label: label.to_string(),
+            route: route.to_string(),
+            stage: stage.to_string(),
+            downloaded_bytes,
+            total_bytes,
+            speed_bytes_per_sec,
+        });
+    }
+}
+
+fn read_clash_verge_configured_ports() -> Vec<u16> {
+    let cfg = home_dir()
+        .join("Library")
+        .join("Application Support")
+        .join("io.github.clash-verge-rev.clash-verge-rev")
+        .join("clash-verge.yaml");
+    let Some(stamp) = file_stamp(&cfg) else {
+        return Vec::new();
+    };
+    static PORTS_CACHE: OnceLock<Mutex<Option<(FileStamp, Vec<u16>)>>> = OnceLock::new();
+    let lock = PORTS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = lock.lock() {
+        if let Some((st, ref ports)) = *g {
+            if st == stamp {
+                return ports.clone();
+            }
+        }
+    }
+    let mut ports = Vec::new();
+    if let Ok(text) = fs::read_to_string(&cfg) {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            for key in ["mixed-port:", "port:"] {
+                if let Some(rest) = trimmed.strip_prefix(key) {
+                    if let Ok(p) = rest.trim().parse::<u16>() {
+                        if p > 0 && !ports.contains(&p) {
+                            ports.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(mut g) = lock.lock() {
+        *g = Some((stamp, ports.clone()));
+    }
+    ports
+}
+
+fn read_scutil_http_proxy_ports() -> Vec<u16> {
+    let mut ports = Vec::new();
+    let Some(text) = sys_fast::scutil_proxy_output() else {
+        return ports;
+    };
+    let mut http_en = false;
+    let mut https_en = false;
+    let mut http_host = "";
+    let mut https_host = "";
+    let mut http_port: Option<u16> = None;
+    let mut https_port: Option<u16> = None;
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "HTTPEnable" => http_en = val == "1",
+            "HTTPSEnable" => https_en = val == "1",
+            "HTTPProxy" => http_host = val,
+            "HTTPSProxy" => https_host = val,
+            "HTTPPort" => http_port = val.parse().ok(),
+            "HTTPSPort" => https_port = val.parse().ok(),
+            _ => {}
+        }
+    }
+    if https_en && (https_host == "127.0.0.1" || https_host.eq_ignore_ascii_case("localhost")) {
+        if let Some(p) = https_port {
+            if p > 0 && !ports.contains(&p) {
+                ports.push(p);
+            }
+        }
+    }
+    if http_en && (http_host == "127.0.0.1" || http_host.eq_ignore_ascii_case("localhost")) {
+        if let Some(p) = http_port {
+            if p > 0 && !ports.contains(&p) {
+                ports.push(p);
+            }
+        }
+    }
+    ports
+}
+
+fn detect_first_local_fast_proxy(state: &AppState) -> Option<String> {
+    let hub_ports = hub_used_ports(state);
+    let check = |p: u16| -> Option<String> {
+        if p > 0 && !hub_ports.contains(&p) && is_port_listening(p) {
+            Some(format!("http://127.0.0.1:{p}"))
+        } else {
+            None
+        }
+    };
+    for p in read_scutil_http_proxy_ports() {
+        if let Some(url) = check(p) {
+            return Some(url);
+        }
+    }
+    for p in read_clash_verge_configured_ports() {
+        if let Some(url) = check(p) {
+            return Some(url);
+        }
+    }
+    for p in [7897u16, 7890, 7891, 6152, 1087, 10809, 10808, 1080] {
+        if let Some(url) = check(p) {
+            return Some(url);
+        }
+    }
+    None
+}
+
+/// Detect fast local non-hub HTTP proxies (macOS system proxy, Clash/Mihomo/Surge/V2Ray),
+/// strictly excluding claude-hub's own residential sing-box ports so fast broadband proxies
+/// are never shadowed by slow/metered residential nodes.
+pub fn detect_local_fast_proxy_candidates(state: &AppState) -> Vec<String> {
+    let hub_ports = hub_used_ports(state);
+    let mut ports = Vec::new();
+    let mut push_port = |p: u16| {
+        if p > 0 && !hub_ports.contains(&p) && !ports.contains(&p) && is_port_listening(p) {
+            ports.push(p);
+        }
+    };
+    for p in read_scutil_http_proxy_ports() {
+        push_port(p);
+    }
+    for p in read_clash_verge_configured_ports() {
+        push_port(p);
+    }
+    for p in [7897u16, 7890, 7891, 6152, 1087, 10809, 10808, 1080] {
+        push_port(p);
+    }
+    ports
+        .into_iter()
+        .map(|p| format!("http://127.0.0.1:{p}"))
+        .collect()
+}
+
+/// Build an HTTPS streaming download client with short connect timeout + idle read timeout
+/// (never a hard total timeout that kills 334 MB downloads mid-flight!).
+fn build_streaming_client(
+    proxy: Option<&str>,
+    force_no_proxy: bool,
+    connect_secs: u64,
+    read_secs: u64,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent("ClaudeProxyHub/0.1")
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(connect_secs))
+        .read_timeout(Duration::from_secs(read_secs));
+
+    if let Some(proxy_str) = proxy.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let clean = validate_proxy_url(proxy_str)?;
+        let px = reqwest::Proxy::all(&clean)
+            .map_err(|e| format!("代理初始化失败 ({clean}): {e}"))?;
+        builder = builder.proxy(px);
+    } else if force_no_proxy {
+        builder = builder.no_proxy();
+    }
+
+    builder
+        .build()
+        .map_err(|e| format!("初始化下载客户端失败: {e}"))
+}
+
+fn is_valid_claude_version_str(raw: &str) -> bool {
+    let v = raw.trim();
+    !v.is_empty()
+        && v.len() <= 32
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        && v.contains('.')
+}
+
+async fn probe_route_latency(
+    route: &DownloadRoute,
+    probe_url: &str,
+    expect_claude_version: bool,
+) -> Option<Duration> {
+    let client = build_streaming_client(route.proxy_url.as_deref(), route.force_no_proxy, 4, 4).ok()?;
+    let started = Instant::now();
+    let req = if expect_claude_version {
+        client.get(probe_url)
+    } else {
+        client.head(probe_url)
+    };
+    let resp = tokio::time::timeout(Duration::from_secs(5), req.send())
+        .await
+        .ok()?
+        .ok()?;
+    let status = resp.status();
+    if !status.is_success() && !status.is_redirection() {
+        return None;
+    }
+    if expect_claude_version {
+        let body = tokio::time::timeout(Duration::from_secs(4), resp.text())
+            .await
+            .ok()?
+            .ok()?;
+        if !is_valid_claude_version_str(&body) {
+            return None;
+        }
+    }
+    Some(started.elapsed())
+}
+
+/// Resolve ordered download routes honoring user's explicit network mode (`auto` | `direct` | `proxy`).
+/// INVARIANT: Bulk component downloads NEVER automatically route through the user's residential IP
+/// nodes (`state.nodes` / `sing-box`) — residential IP bandwidth is strictly reserved for Claude traffic!
+/// - `Direct`: strictly direct (`.no_proxy()`), never uses any proxy.
+/// - `Proxy`: strictly custom proxy if provided; otherwise regular local non-hub proxies (Clash / system proxy).
+/// - `Auto`: concurrently probes Direct/TUN + regular local non-hub proxies (4s), picking the fastest
+///   working route (preferring Direct/TUN when healthy) and never touching residential IP nodes.
+async fn resolve_download_routes(
+    state: &AppState,
+    mode: DownloadNetworkMode,
+    custom_proxy: Option<&str>,
+    probe_url: &str,
+    expect_claude_version: bool,
+) -> Result<Vec<DownloadRoute>, String> {
+    let clean_custom = custom_proxy
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    match mode {
+        DownloadNetworkMode::Direct => Ok(vec![DownloadRoute {
+            label: "直连".to_string(),
+            proxy_url: None,
+            force_no_proxy: true,
+        }]),
+        DownloadNetworkMode::Proxy => {
+            if let Some(raw) = clean_custom {
+                let clean = validate_proxy_url(&raw)?;
+                let short = clean
+                    .trim_start_matches("http://")
+                    .trim_start_matches("https://")
+                    .to_string();
+                return Ok(vec![DownloadRoute {
+                    label: format!("代理 {short}"),
+                    proxy_url: Some(clean),
+                    force_no_proxy: false,
+                }]);
+            }
+
+            let candidates: Vec<DownloadRoute> = detect_local_fast_proxy_candidates(state)
+                .into_iter()
+                .map(|u| {
+                    let short = u.trim_start_matches("http://").to_string();
+                    DownloadRoute {
+                        label: format!("本机代理 {short}"),
+                        proxy_url: Some(u),
+                        force_no_proxy: false,
+                    }
+                })
+                .collect();
+
+            if candidates.is_empty() {
+                return Err(
+                    "未检测到本机普通代理（已保护你的住宅 IP 节点，未消耗节点流量）。请填写普通代理地址（如 http://127.0.0.1:7897），或切换为「自动 / 直连」。"
+                        .to_string(),
+                );
+            }
+
+            // Probe so non-HTTP listening ports (e.g. SOCKS-only ports) are skipped immediately
+            let mut working = Vec::new();
+            for c in candidates {
+                if probe_route_latency(&c, probe_url, expect_claude_version)
+                    .await
+                    .is_some()
+                {
+                    working.push(c);
+                }
+            }
+            if !working.is_empty() {
+                return Ok(working);
+            }
+            Err(
+                "本机常规代理均无法连通下载源（已保护住宅 IP 节点不消耗流量）。请手动填写可用 HTTP 代理地址，或切换为「直连 / 自动」。"
+                    .to_string(),
+            )
+        }
+        DownloadNetworkMode::Auto => {
+            let mut fast_candidates = vec![DownloadRoute {
+                label: "直连".to_string(),
+                proxy_url: None,
+                force_no_proxy: true,
+            }];
+
+            if let Some(raw) = clean_custom {
+                if let Ok(clean) = validate_proxy_url(&raw) {
+                    let short = clean
+                        .trim_start_matches("http://")
+                        .trim_start_matches("https://")
+                        .to_string();
+                    fast_candidates.push(DownloadRoute {
+                        label: format!("代理 {short}"),
+                        proxy_url: Some(clean),
+                        force_no_proxy: false,
+                    });
+                }
+            }
+
+            for u in detect_local_fast_proxy_candidates(state) {
+                if !fast_candidates
+                    .iter()
+                    .any(|c| c.proxy_url.as_deref() == Some(u.as_str()))
+                {
+                    let short = u.trim_start_matches("http://").to_string();
+                    fast_candidates.push(DownloadRoute {
+                        label: format!("本机代理 {short}"),
+                        proxy_url: Some(u),
+                        force_no_proxy: false,
+                    });
+                }
+            }
+
+            // Probe Direct & regular local proxies concurrently (max ~5s total!)
+            let mut set = tokio::task::JoinSet::new();
+            for (idx, cand) in fast_candidates.iter().cloned().enumerate() {
+                let url = probe_url.to_string();
+                set.spawn(async move {
+                    let lat = probe_route_latency(&cand, &url, expect_claude_version).await;
+                    (idx, cand, lat)
+                });
+            }
+
+            let mut probed: Vec<(usize, DownloadRoute, Duration)> = Vec::new();
+            while let Some(res) = set.join_next().await {
+                if let Ok((idx, cand, Some(lat))) = res {
+                    probed.push((idx, cand, lat));
+                }
+            }
+
+            // Sort by latency, giving Direct (idx == 0) a modest 250ms preference so healthy direct/TUN
+            // connections aren't needlessly bounced through a local port.
+            probed.sort_by_key(|(idx, _, lat)| {
+                let ms = lat.as_millis() as u64;
+                if *idx == 0 {
+                    ms.saturating_sub(250)
+                } else {
+                    ms
+                }
+            });
+
+            let ordered: Vec<DownloadRoute> =
+                probed.into_iter().map(|(_, c, _)| c).collect();
+
+            if ordered.is_empty() {
+                return Err(
+                    "直连与本机常规代理均无法访问下载源（已保护你的住宅 IP 节点，未消耗任何节点流量）。请开启系统代理 / Clash，或在「代理」模式填写普通代理地址后重试。"
+                        .to_string(),
+                );
+            }
+
+            Ok(ordered)
+        }
+    }
+}
+
+async fn stream_download_bytes(
+    client: &reqwest::Client,
+    url: Url,
+    component: &str,
+    label: &str,
+    route_label: &str,
+    expected_total: Option<u64>,
+    sink: Option<ProgressSink<'_>>,
+) -> Result<Vec<u8>, String> {
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("连接失败 ({route_label}): {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("HTTP 错误 ({route_label}): {e}"))?;
+
+    let total = resp.content_length().or(expected_total);
+    let mut buf = Vec::with_capacity(total.unwrap_or(0).min(512 * 1024 * 1024) as usize);
+    let started = Instant::now();
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+
+    emit_progress(sink, component, label, route_label, "downloading", 0, total, 0);
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("读取数据中断 ({route_label}): {e}"))?
+    {
+        buf.extend_from_slice(&chunk);
+        if last_emit.elapsed() >= Duration::from_millis(200) {
+            let elapsed = started.elapsed().as_secs_f64().max(0.05);
+            let speed = (buf.len() as f64 / elapsed) as u64;
+            emit_progress(
+                sink,
+                component,
+                label,
+                route_label,
+                "downloading",
+                buf.len() as u64,
+                total,
+                speed,
+            );
+            last_emit = Instant::now();
+        }
+    }
+
+    let elapsed = started.elapsed().as_secs_f64().max(0.05);
+    let speed = (buf.len() as f64 / elapsed) as u64;
+    emit_progress(
+        sink,
+        component,
+        label,
+        route_label,
+        "verifying",
+        buf.len() as u64,
+        total.or(Some(buf.len() as u64)),
+        speed,
+    );
+    Ok(buf)
 }
 
 /// 1-click download & install official Docker Desktop DMG for Apple Silicon / Intel,
 /// strictly verifying Docker Inc.'s Apple Team ID (`9BNSXJN65R`).
 pub async fn install_docker_desktop(
     state: &AppState,
+    mode: DownloadNetworkMode,
     download_proxy: Option<&str>,
+    sink: Option<ProgressSink<'_>>,
 ) -> Result<ActionFeedback, String> {
     if is_docker_app_installed() {
         return start_docker_desktop().await;
@@ -579,23 +1309,50 @@ pub async fn install_docker_desktop(
         "x86_64" => "https://desktop.docker.com/mac/main/amd64/Docker.dmg",
         other => return Err(format!("不支持的 CPU 架构: {other}")),
     };
+    let parsed_dmg_url = Url::parse(dmg_url).map_err(|e| format!("无效 DMG 地址: {e}"))?;
 
-    let eff_proxy = download_proxy
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| detect_github_download_proxy(state));
-    let client = build_http_client(eff_proxy.as_deref(), 600)?;
+    emit_progress(sink, "docker", "Docker Desktop", "探测最快线路", "probing", 0, None, 0);
+    let routes = resolve_download_routes(state, mode, download_proxy, dmg_url, false).await?;
 
-    let dmg_bytes = client
-        .get(dmg_url)
-        .send()
+    let mut last_err = String::new();
+    let mut dmg_bytes_opt: Option<(Vec<u8>, String)> = None;
+    for route in &routes {
+        let client = match build_streaming_client(
+            route.proxy_url.as_deref(),
+            route.force_no_proxy,
+            15,
+            60,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        match stream_download_bytes(
+            &client,
+            parsed_dmg_url.clone(),
+            "docker",
+            "Docker Desktop",
+            &route.label,
+            None,
+            sink,
+        )
         .await
-        .map_err(|e| format!("下载 Docker Desktop DMG 失败（可在下方填写下载代理后重试）: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("下载 Docker Desktop HTTP 错误: {e}"))?
-        .bytes()
-        .await
-        .map_err(|e| format!("读取 Docker Desktop DMG 失败: {e}"))?;
+        {
+            Ok(b) => {
+                dmg_bytes_opt = Some((b, route.label.clone()));
+                break;
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+
+    let (dmg_bytes, used_route) = dmg_bytes_opt.ok_or_else(|| {
+        format!("下载 Docker Desktop DMG 失败（可切换「自动 / 直连 / 代理」重试）: {last_err}")
+    })?;
 
     let work_id = Uuid::new_v4().to_string();
     let dmg_path = hub_root()
@@ -700,11 +1457,12 @@ pub async fn install_docker_desktop(
     }
 
     let _ = Command::new("open").args(["-a", "Docker"]).spawn();
+    emit_progress(sink, "docker", "Docker Desktop", &used_route, "done", dmg_bytes.len() as u64, Some(dmg_bytes.len() as u64), 0);
 
     Ok(ActionFeedback {
         ok: true,
-        message: "Docker Desktop 已通过官方签名校验并安装成功！".to_string(),
-        detail: Some("已自动拉起 Docker Desktop，首次启动需完成一次引导授权；待状态变为运行中后即可继续一键构建槽位镜像。".to_string()),
+        message: format!("Docker Desktop 已安装（线路：{used_route}）"),
+        detail: Some("已通过 Apple 签名校验并自动拉起 Docker Desktop，首次启动完成引导后即可构建镜像。".to_string()),
     })
 }
 
@@ -742,62 +1500,123 @@ pub async fn start_docker_desktop() -> Result<ActionFeedback, String> {
 /// 1-click download official SagerNet/sing-box Linux binary for the Docker container arch.
 pub async fn download_linux_singbox(
     state: &AppState,
+    mode: DownloadNetworkMode,
     download_proxy: Option<&str>,
+    sink: Option<ProgressSink<'_>>,
 ) -> Result<ActionFeedback, String> {
     ensure_hub_dirs()?;
     let (_, docker_arch, _) = docker_daemon_info();
     let arch = normalized_host_linux_arch(docker_arch.as_deref());
     let suffix = format!("linux-{arch}.tar.gz");
 
-    let eff_proxy = download_proxy
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| detect_github_download_proxy(state));
-    let client = build_http_client(eff_proxy.as_deref(), 180)?;
+    emit_progress(sink, "singbox_linux", "Linux sing-box", "探测最快线路", "probing", 0, None, 0);
+    let routes = resolve_download_routes(
+        state,
+        mode,
+        download_proxy,
+        "https://api.github.com/repos/SagerNet/sing-box/releases/latest",
+        false,
+    )
+    .await?;
 
-    let release: Value = client
-        .get("https://api.github.com/repos/SagerNet/sing-box/releases/latest")
-        .send()
-        .await
-        .map_err(|e| format!("查询 Linux sing-box 最新版本失败: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("GitHub API 错误: {e}"))?
-        .json()
-        .await
-        .map_err(|e| format!("解析 sing-box release JSON 失败: {e}"))?;
+    let mut last_err = String::new();
+    let mut fetched: Option<(String, Vec<u8>, String)> = None;
 
-    let tag = release
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("latest")
-        .to_string();
+    for route in &routes {
+        let client = match build_streaming_client(
+            route.proxy_url.as_deref(),
+            route.force_no_proxy,
+            15,
+            45,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
 
-    let download_url = release
-        .get("assets")
-        .and_then(|a| a.as_array())
-        .and_then(|assets| {
-            assets.iter().find_map(|item| {
-                let name = item.get("name")?.as_str()?;
-                if name.ends_with(&suffix) && !name.contains("musl") {
-                    item.get("browser_download_url")?.as_str().map(String::from)
-                } else {
-                    None
+        let release: Value = match client
+            .get("https://api.github.com/repos/SagerNet/sing-box/releases/latest")
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+        {
+            Ok(r) => match r.json().await {
+                Ok(v) => v,
+                Err(e) => {
+                    last_err = format!("解析 sing-box release JSON 失败 ({}): {e}", route.label);
+                    continue;
                 }
-            })
-        })
-        .ok_or_else(|| format!("未在 sing-box {tag} Release 中找到 {suffix}"))?;
+            },
+            Err(e) => {
+                last_err = format!("查询 Linux sing-box 失败 ({}): {e}", route.label);
+                continue;
+            }
+        };
 
-    let safe_url = validate_github_asset_url(&download_url)?;
-    let bytes = client
-        .get(safe_url)
-        .send()
+        let tag = release
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("latest")
+            .to_string();
+
+        let target_check = singbox_linux_asset_path(arch);
+        if target_check.is_file()
+            && read_asset_version(&target_check).as_deref() == Some(tag.as_str())
+        {
+            emit_progress(sink, "singbox_linux", "Linux sing-box", &route.label, "done", 0, Some(0), 0);
+            return Ok(ActionFeedback {
+                ok: true,
+                message: format!("Linux sing-box 已是最新版 ({tag})，跳过下载"),
+                detail: None,
+            });
+        }
+
+        let Some((download_url, asset_size)) = release
+            .get("assets")
+            .and_then(|a| a.as_array())
+            .and_then(|assets| {
+                assets.iter().find_map(|item| {
+                    let name = item.get("name")?.as_str()?;
+                    if name.ends_with(&suffix) && !name.contains("musl") {
+                        let url = item.get("browser_download_url")?.as_str()?.to_string();
+                        let sz = item.get("size").and_then(|v| v.as_u64());
+                        Some((url, sz))
+                    } else {
+                        None
+                    }
+                })
+            })
+        else {
+            last_err = format!("未在 sing-box {tag} Release 中找到 {suffix}");
+            continue;
+        };
+
+        let safe_url = validate_github_asset_url(&download_url)?;
+        match stream_download_bytes(
+            &client,
+            safe_url,
+            "singbox_linux",
+            "Linux sing-box",
+            &route.label,
+            asset_size,
+            sink,
+        )
         .await
-        .map_err(|e| format!("下载 Linux sing-box 失败: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("下载 Linux sing-box HTTP 错误: {e}"))?
-        .bytes()
-        .await
-        .map_err(|e| format!("读取 Linux sing-box 压缩包失败: {e}"))?;
+        {
+            Ok(bytes) => {
+                fetched = Some((tag, bytes, route.label.clone()));
+                break;
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+
+    let (tag, bytes, used_route) = fetched
+        .ok_or_else(|| format!("下载 Linux sing-box 失败（可切换「自动 / 直连 / 代理」重试）: {last_err}"))?;
 
     let gz = GzDecoder::new(Cursor::new(bytes));
     let mut archive = Archive::new(gz);
@@ -825,10 +1644,20 @@ pub async fn download_linux_singbox(
     let target = singbox_linux_asset_path(arch);
     atomic_write(&target, &raw_bin, 0o755)?;
     atomic_write(&asset_version_path(&target), format!("{tag}\n").as_bytes(), 0o600)?;
+    emit_progress(
+        sink,
+        "singbox_linux",
+        "Linux sing-box",
+        &used_route,
+        "done",
+        raw_bin.len() as u64,
+        Some(raw_bin.len() as u64),
+        0,
+    );
 
     Ok(ActionFeedback {
         ok: true,
-        message: format!("Linux sing-box ({tag} · {arch}) 下载校验完成"),
+        message: format!("Linux sing-box ({tag}) 下载完成（{used_route}）"),
         detail: Some(target.to_string_lossy().to_string()),
     })
 }
@@ -863,82 +1692,155 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// 1-click download official `yetone/magpie` `magpie-cli-linux-{arm64|amd64}` and strictly verify SHA-256.
 pub async fn download_linux_magpie(
     state: &AppState,
+    mode: DownloadNetworkMode,
     download_proxy: Option<&str>,
+    sink: Option<ProgressSink<'_>>,
 ) -> Result<ActionFeedback, String> {
     ensure_hub_dirs()?;
     let (_, docker_arch, _) = docker_daemon_info();
     let arch = normalized_host_linux_arch(docker_arch.as_deref());
     let asset_name = format!("magpie-cli-linux-{arch}");
 
-    let eff_proxy = download_proxy
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| detect_github_download_proxy(state));
-    let client = build_http_client(eff_proxy.as_deref(), 240)?;
+    emit_progress(sink, "magpie_linux", "Linux magpie-cli", "探测最快线路", "probing", 0, None, 0);
+    let routes = resolve_download_routes(
+        state,
+        mode,
+        download_proxy,
+        "https://api.github.com/repos/yetone/magpie/releases/latest",
+        false,
+    )
+    .await?;
 
-    let release: Value = client
-        .get("https://api.github.com/repos/yetone/magpie/releases/latest")
-        .send()
-        .await
-        .map_err(|e| format!("查询 Magpie 最新版本失败: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("GitHub API 错误: {e}"))?
-        .json()
-        .await
-        .map_err(|e| format!("解析 Magpie release JSON 失败: {e}"))?;
+    let mut last_err = String::new();
+    let mut fetched: Option<(String, Vec<u8>, String, String)> = None;
 
-    let tag = release
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("latest")
-        .to_string();
-
-    let assets = release
-        .get("assets")
-        .and_then(|a| a.as_array())
-        .ok_or_else(|| format!("Magpie {tag} Release 缺少资产列表"))?;
-
-    let find_url = |wanted: &str| -> Option<String> {
-        assets.iter().find_map(|item| {
-            if item.get("name")?.as_str()? == wanted {
-                item.get("browser_download_url")?.as_str().map(String::from)
-            } else {
-                None
+    for route in &routes {
+        let client = match build_streaming_client(
+            route.proxy_url.as_deref(),
+            route.force_no_proxy,
+            15,
+            45,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = e;
+                continue;
             }
-        })
-    };
+        };
 
-    let bin_url = find_url(&asset_name)
-        .ok_or_else(|| format!("未在 Magpie {tag} Release 找到 {asset_name}"))?;
-    let sums_url = find_url("SHA256SUMS")
-        .ok_or_else(|| format!("未在 Magpie {tag} Release 找到 SHA256SUMS 校验文件"))?;
+        let release: Value = match client
+            .get("https://api.github.com/repos/yetone/magpie/releases/latest")
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+        {
+            Ok(r) => match r.json().await {
+                Ok(v) => v,
+                Err(e) => {
+                    last_err = format!("解析 Magpie release JSON 失败 ({}): {e}", route.label);
+                    continue;
+                }
+            },
+            Err(e) => {
+                last_err = format!("查询 Magpie 最新版本失败 ({}): {e}", route.label);
+                continue;
+            }
+        };
 
-    let safe_sums_url = validate_github_asset_url(&sums_url)?;
-    let sums_text = client
-        .get(safe_sums_url)
-        .send()
-        .await
-        .map_err(|e| format!("下载 Magpie SHA256SUMS 失败: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("下载 SHA256SUMS HTTP 错误: {e}"))?
-        .text()
-        .await
-        .map_err(|e| format!("读取 SHA256SUMS 失败: {e}"))?;
+        let tag = release
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("latest")
+            .to_string();
 
-    let expected_sha = parse_sha256sums_for(&sums_text, &asset_name)
-        .ok_or_else(|| format!("SHA256SUMS 中未找到 {asset_name} 的校验值"))?;
+        let target_check = magpie_linux_asset_path(arch);
+        if target_check.is_file()
+            && read_asset_version(&target_check).as_deref() == Some(tag.as_str())
+        {
+            emit_progress(sink, "magpie_linux", "Linux magpie-cli", &route.label, "done", 0, Some(0), 0);
+            return Ok(ActionFeedback {
+                ok: true,
+                message: format!("Linux magpie-cli 已是最新版 ({tag})，跳过下载"),
+                detail: None,
+            });
+        }
 
-    let safe_bin_url = validate_github_asset_url(&bin_url)?;
-    let bin_bytes = client
-        .get(safe_bin_url)
-        .send()
+        let Some(assets) = release.get("assets").and_then(|a| a.as_array()) else {
+            last_err = format!("Magpie {tag} Release 缺少资产列表");
+            continue;
+        };
+
+        let find_asset = |wanted: &str| -> Option<(String, Option<u64>)> {
+            assets.iter().find_map(|item| {
+                if item.get("name")?.as_str()? == wanted {
+                    let url = item.get("browser_download_url")?.as_str()?.to_string();
+                    let sz = item.get("size").and_then(|v| v.as_u64());
+                    Some((url, sz))
+                } else {
+                    None
+                }
+            })
+        };
+
+        let Some((bin_url, bin_size)) = find_asset(&asset_name) else {
+            last_err = format!("未在 Magpie {tag} Release 找到 {asset_name}");
+            continue;
+        };
+        let Some((sums_url, _)) = find_asset("SHA256SUMS") else {
+            last_err = format!("未在 Magpie {tag} Release 找到 SHA256SUMS 校验文件");
+            continue;
+        };
+
+        let safe_sums_url = validate_github_asset_url(&sums_url)?;
+        let sums_text = match client
+            .get(safe_sums_url)
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+        {
+            Ok(r) => match r.text().await {
+                Ok(t) => t,
+                Err(e) => {
+                    last_err = format!("读取 SHA256SUMS 失败 ({}): {e}", route.label);
+                    continue;
+                }
+            },
+            Err(e) => {
+                last_err = format!("下载 SHA256SUMS 失败 ({}): {e}", route.label);
+                continue;
+            }
+        };
+
+        let Some(expected_sha) = parse_sha256sums_for(&sums_text, &asset_name) else {
+            last_err = format!("SHA256SUMS 中未找到 {asset_name} 的校验值");
+            continue;
+        };
+
+        let safe_bin_url = validate_github_asset_url(&bin_url)?;
+        match stream_download_bytes(
+            &client,
+            safe_bin_url,
+            "magpie_linux",
+            "Linux magpie-cli",
+            &route.label,
+            bin_size,
+            sink,
+        )
         .await
-        .map_err(|e| format!("下载 {asset_name} 失败: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("下载 {asset_name} HTTP 错误: {e}"))?
-        .bytes()
-        .await
-        .map_err(|e| format!("读取 {asset_name} 失败: {e}"))?;
+        {
+            Ok(bin_bytes) => {
+                fetched = Some((tag, bin_bytes, expected_sha, route.label.clone()));
+                break;
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+
+    let (tag, bin_bytes, expected_sha, used_route) = fetched.ok_or_else(|| {
+        format!("下载 Linux magpie-cli 失败（可切换「自动 / 直连 / 代理」重试）: {last_err}")
+    })?;
 
     if !is_valid_elf_binary(&bin_bytes) {
         return Err(format!("{asset_name} 不是有效的 Linux ELF 可执行文件"));
@@ -953,47 +1855,32 @@ pub async fn download_linux_magpie(
     let target = magpie_linux_asset_path(arch);
     atomic_write(&target, &bin_bytes, 0o755)?;
     atomic_write(&asset_version_path(&target), format!("{tag}\n").as_bytes(), 0o600)?;
+    emit_progress(
+        sink,
+        "magpie_linux",
+        "Linux magpie-cli",
+        &used_route,
+        "done",
+        bin_bytes.len() as u64,
+        Some(bin_bytes.len() as u64),
+        0,
+    );
 
     Ok(ActionFeedback {
         ok: true,
-        message: format!("Linux Magpie CLI ({tag} · {arch}) 下载并通过 SHA-256 校验"),
+        message: format!("Linux magpie-cli ({tag}) 下载完成（{used_route}）"),
         detail: Some(format!("SHA-256: {}…", &actual_sha[..16])),
     })
 }
 
-/// Resolve a strictly safe fail-closed sing-box proxy for downloading official Linux Claude Code
-/// from `downloads.claude.ai` (NEVER direct IP, NEVER Clash/airport!).
-fn resolve_safe_anthropic_download_proxy(
-    state: &AppState,
-    singbox: &SingboxManager,
-) -> Result<(String, Option<(u32, PathBuf)>), String> {
-    if let Some(p) = detect_anthropic_proxy(state) {
-        return Ok((p, None));
-    }
-    for n in &state.nodes {
-        if n.local_socks_enabled {
-            if let Some(p) = n.local_socks_port {
-                if is_port_listening(p) {
-                    return Ok((format!("http://127.0.0.1:{p}"), None));
-                }
-            }
-        }
-    }
-    if let Some(node) = find_any_non_restricted_node(state) {
-        let (port, pid, cfg_path) = singbox.spawn_inspector_proxy(&node)?;
-        return Ok((format!("http://127.0.0.1:{port}"), Some((pid, cfg_path))));
-    }
-    Err(
-        "安全拦截：下载官方 Linux Claude CLI 必须经已导入的非受限独立代理节点（严禁直连或走 Clash）。请先在「IP 节点池」导入至少 1 个海外节点后重试。"
-            .to_string(),
-    )
-}
-
-/// 1-click download official Anthropic Linux Claude Code binary via safe sing-box proxy,
-/// strictly verifying BOTH manifest SHA-256 checksum AND exact byte size.
+/// 1-click download official Anthropic Linux Claude Code static binary from `downloads.claude.ai`
+/// (public anonymous GCS CDN with ZERO account/cookie/token data), supporting auto direct/local-proxy/node fallback
+/// while strictly verifying BOTH official manifest SHA-256 checksum AND exact byte size.
 pub async fn download_linux_claude(
     state: &AppState,
-    singbox: &SingboxManager,
+    mode: DownloadNetworkMode,
+    download_proxy: Option<&str>,
+    sink: Option<ProgressSink<'_>>,
 ) -> Result<ActionFeedback, String> {
     ensure_hub_dirs()?;
     let (_, docker_arch, _) = docker_daemon_info();
@@ -1004,59 +1891,113 @@ pub async fn download_linux_claude(
         "linux-x64"
     };
 
-    let (proxy_url, ephemeral) = resolve_safe_anthropic_download_proxy(state, singbox)?;
-    let result = async {
-        let client = build_http_client(Some(&proxy_url), 300)?;
-        let base = "https://downloads.claude.ai/claude-code-releases";
+    let base = "https://downloads.claude.ai/claude-code-releases";
+    emit_progress(sink, "claude_linux", "Linux claude", "探测最快线路", "probing", 0, None, 0);
+    let routes = resolve_download_routes(
+        state,
+        mode,
+        download_proxy,
+        &format!("{base}/latest"),
+        true,
+    )
+    .await?;
 
-        let version_raw = client
+    let mut last_err = String::new();
+    let mut fetched: Option<(String, Vec<u8>, String, u64, String)> = None;
+
+    for route in &routes {
+        let client = match build_streaming_client(
+            route.proxy_url.as_deref(),
+            route.force_no_proxy,
+            15,
+            60,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+
+        let version_raw = match client
             .get(format!("{base}/latest"))
             .send()
             .await
-            .map_err(|e| format!("经安全代理获取官方 Claude Code 最新版本号失败: {e}"))?
-            .error_for_status()
-            .map_err(|e| format!("获取 Claude Code 版本号 HTTP 错误: {e}"))?
-            .text()
-            .await
-            .map_err(|e| format!("读取版本号失败: {e}"))?;
-        let version = version_raw.trim().to_string();
-        if version.is_empty()
-            || version.len() > 32
-            || !version
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+            .and_then(|r| r.error_for_status())
         {
-            return Err(format!(
-                "downloads.claude.ai 返回了异常版本串（可能代理出口受地区限制）: {}",
-                &version[..version.len().min(60)]
-            ));
+            Ok(r) => match r.text().await {
+                Ok(t) => t,
+                Err(e) => {
+                    last_err = format!("读取 Claude Code 版本号失败 ({}): {e}", route.label);
+                    continue;
+                }
+            },
+            Err(e) => {
+                last_err = format!("获取 Claude Code 版本号失败 ({}): {e}", route.label);
+                continue;
+            }
+        };
+        let version = version_raw.trim().to_string();
+        if !is_valid_claude_version_str(&version) {
+            last_err = format!(
+                "downloads.claude.ai 返回异常版本串 ({})，可能受地区/规则拦截",
+                route.label
+            );
+            continue;
         }
 
-        let manifest: Value = client
+        let target_check = claude_linux_asset_path(arch);
+        if target_check.is_file()
+            && read_asset_version(&target_check).as_deref() == Some(version.as_str())
+        {
+            emit_progress(sink, "claude_linux", "Linux claude", &route.label, "done", 0, Some(0), 0);
+            return Ok(ActionFeedback {
+                ok: true,
+                message: format!("Linux claude 已是最新版 (v{version})，跳过下载"),
+                detail: None,
+            });
+        }
+
+        let manifest: Value = match client
             .get(format!("{base}/{version}/manifest.json"))
             .send()
             .await
-            .map_err(|e| format!("获取 Claude Code {version} manifest.json 失败: {e}"))?
-            .error_for_status()
-            .map_err(|e| format!("manifest.json HTTP 错误: {e}"))?
-            .json()
-            .await
-            .map_err(|e| format!("解析 manifest.json 失败: {e}"))?;
+            .and_then(|r| r.error_for_status())
+        {
+            Ok(r) => match r.json().await {
+                Ok(v) => v,
+                Err(e) => {
+                    last_err = format!("解析 manifest.json 失败 ({}): {e}", route.label);
+                    continue;
+                }
+            },
+            Err(e) => {
+                last_err = format!("获取 manifest.json 失败 ({}): {e}", route.label);
+                continue;
+            }
+        };
 
-        let entry = manifest
-            .pointer(&format!("/platforms/{platform}"))
-            .ok_or_else(|| format!("manifest.json 中未找到 {platform} 平台条目"))?;
-        let expected_sha = entry
+        let Some(entry) = manifest.pointer(&format!("/platforms/{platform}")) else {
+            last_err = format!("manifest.json 中未找到 {platform} 平台条目");
+            continue;
+        };
+        let Some(expected_sha) = entry
             .get("checksum")
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()))
-            .ok_or_else(|| "manifest.json 缺少有效的 SHA-256 checksum".to_string())?;
-        let expected_size = entry
+        else {
+            last_err = "manifest.json 缺少有效的 SHA-256 checksum".to_string();
+            continue;
+        };
+        let Some(expected_size) = entry
             .get("size")
             .and_then(|v| v.as_u64())
             .filter(|sz| *sz > 1024)
-            .ok_or_else(|| "manifest.json 缺少有效的二进制文件大小".to_string())?;
+        else {
+            last_err = "manifest.json 缺少有效的二进制文件大小".to_string();
+            continue;
+        };
         let bin_name = entry
             .get("binary")
             .and_then(|v| v.as_str())
@@ -1069,57 +2010,70 @@ pub async fn download_linux_claude(
             return Err("安全拦截：拒绝非官方 downloads.claude.ai 下载地址".to_string());
         }
 
-        let bytes = client
-            .get(parsed)
-            .send()
-            .await
-            .map_err(|e| format!("下载官方 Linux Claude Code ({version}) 失败: {e}"))?
-            .error_for_status()
-            .map_err(|e| format!("下载 Claude Code HTTP 错误: {e}"))?
-            .bytes()
-            .await
-            .map_err(|e| format!("读取 Claude Code 二进制失败: {e}"))?;
-
-        if bytes.len() as u64 != expected_size {
-            return Err(format!(
-                "Linux Claude Code 文件大小校验失败！期望 {expected_size} 字节，实际 {} 字节",
-                bytes.len()
-            ));
+        match stream_download_bytes(
+            &client,
+            parsed,
+            "claude_linux",
+            "Linux claude",
+            &route.label,
+            Some(expected_size),
+            sink,
+        )
+        .await
+        {
+            Ok(bytes) => {
+                fetched = Some((version, bytes, expected_sha, expected_size, route.label.clone()));
+                break;
+            }
+            Err(e) => {
+                last_err = e;
+            }
         }
-        if !is_valid_elf_binary(&bytes) {
-            return Err("下载的 Linux Claude Code 不是有效的 ELF 二进制文件".to_string());
-        }
-        let actual_sha = sha256_hex(&bytes);
-        if actual_sha != expected_sha {
-            return Err(format!(
-                "Linux Claude Code SHA-256 校验失败！期望 {expected_sha}，实际 {actual_sha}"
-            ));
-        }
-
-        let target = claude_linux_asset_path(arch);
-        atomic_write(&target, &bytes, 0o755)?;
-        atomic_write(
-            &asset_version_path(&target),
-            format!("{version}\n").as_bytes(),
-            0o600,
-        )?;
-
-        Ok(ActionFeedback {
-            ok: true,
-            message: format!("官方 Linux Claude Code ({version} · {platform}) 下载并校验成功"),
-            detail: Some(format!(
-                "经安全节点代理下载 · SHA-256 {}… · 全部隔离槽只读共享复用",
-                &actual_sha[..16]
-            )),
-        })
-    }
-    .await;
-
-    if let Some((pid, cfg_path)) = ephemeral {
-        crate::singbox::terminate_inspector_process(pid, &cfg_path);
     }
 
-    result
+    let (version, bytes, expected_sha, expected_size, used_route) = fetched.ok_or_else(|| {
+        format!("下载官方 Linux claude 失败（可切换「自动 / 直连 / 代理」重试）: {last_err}")
+    })?;
+
+    if bytes.len() as u64 != expected_size {
+        return Err(format!(
+            "Linux claude 文件大小校验失败！期望 {expected_size} 字节，实际 {} 字节",
+            bytes.len()
+        ));
+    }
+    if !is_valid_elf_binary(&bytes) {
+        return Err("下载的 Linux claude 不是有效的 ELF 二进制文件".to_string());
+    }
+    let actual_sha = sha256_hex(&bytes);
+    if actual_sha != expected_sha {
+        return Err(format!(
+            "Linux claude SHA-256 校验失败！期望 {expected_sha}，实际 {actual_sha}"
+        ));
+    }
+
+    let target = claude_linux_asset_path(arch);
+    atomic_write(&target, &bytes, 0o755)?;
+    atomic_write(
+        &asset_version_path(&target),
+        format!("{version}\n").as_bytes(),
+        0o600,
+    )?;
+    emit_progress(
+        sink,
+        "claude_linux",
+        "Linux claude",
+        &used_route,
+        "done",
+        bytes.len() as u64,
+        Some(bytes.len() as u64),
+        0,
+    );
+
+    Ok(ActionFeedback {
+        ok: true,
+        message: format!("官方 Linux claude ({version}) 下载完成（{used_route}）"),
+        detail: Some(format!("SHA-256: {}…", &actual_sha[..16])),
+    })
 }
 
 const SLOT_ENTRYPOINT_SH: &str = r#"#!/usr/bin/env bash
@@ -1174,10 +2128,12 @@ fn docker_build_proxy_url(raw: &str) -> Option<String> {
 }
 
 /// 1-click build minimal local Docker images (`claude-hub-egress:latest` & `claude-hub-slot:latest`)
-/// using ONLY our verified local assets.
+/// using ONLY our verified local assets. Respects `auto` / `direct` / `proxy` cleanly.
 pub async fn build_slot_images(
     state: &AppState,
+    mode: DownloadNetworkMode,
     download_proxy: Option<&str>,
+    sink: Option<ProgressSink<'_>>,
 ) -> Result<ActionFeedback, String> {
     ensure_hub_dirs()?;
     let (running, docker_arch, _) = docker_daemon_info();
@@ -1198,6 +2154,25 @@ pub async fn build_slot_images(
     if !cl.is_file() {
         return Err("缺少官方 Linux Claude Code 二进制，请先一键下载 Linux Claude Code。".to_string());
     }
+
+    emit_progress(sink, "images", "本地隔离镜像", "探测构建线路", "probing", 0, None, 0);
+    let routes = resolve_download_routes(
+        state,
+        mode,
+        download_proxy,
+        "https://deb.debian.org/debian/dists/trixie/Release",
+        false,
+    )
+    .await?;
+    let picked = routes.into_iter().next().unwrap_or(DownloadRoute {
+        label: "直连".to_string(),
+        proxy_url: None,
+        force_no_proxy: true,
+    });
+    let container_proxy = picked
+        .proxy_url
+        .as_deref()
+        .and_then(docker_build_proxy_url);
 
     let ctx_dir = crate::storage::slots_root().join("build-ctx");
     if ctx_dir.exists() {
@@ -1274,73 +2249,85 @@ ENTRYPOINT ["/usr/local/bin/cph-slot-entrypoint.sh"]
         0o600,
     )?;
 
-    let raw_proxy = download_proxy
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| detect_github_download_proxy(state));
-    let container_proxy = raw_proxy.as_deref().and_then(docker_build_proxy_url);
-
-    let run_build = |dockerfile: &str, tag: &str| -> Result<(), String> {
-        let mut cmd = docker_cmd()?;
-        cmd.args([
-            "build",
-            "--add-host=host.docker.internal:host-gateway",
-            "-f",
-            &ctx_dir.join(dockerfile).to_string_lossy(),
-            "-t",
-            tag,
-        ]);
-        if let Some(ref px) = container_proxy {
-            cmd.args(["--build-arg", &format!("HTTP_PROXY={px}")]);
-            cmd.args(["--build-arg", &format!("HTTPS_PROXY={px}")]);
+    let run_one = |dockerfile: &'static str, tag: &'static str| {
+        let ctx = ctx_dir.clone();
+        let px = container_proxy.clone();
+        async move {
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let mut cmd = docker_cmd()?;
+                cmd.args([
+                    "build",
+                    "--add-host=host.docker.internal:host-gateway",
+                    "-f",
+                    &ctx.join(dockerfile).to_string_lossy(),
+                    "-t",
+                    tag,
+                ]);
+                if let Some(ref p) = px {
+                    cmd.args(["--build-arg", &format!("HTTP_PROXY={p}")]);
+                    cmd.args(["--build-arg", &format!("HTTPS_PROXY={p}")]);
+                }
+                cmd.arg(&ctx);
+                let out = cmd
+                    .output()
+                    .map_err(|e| format!("执行 docker build ({tag}) 失败: {e}"))?;
+                if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    let tail: String = err
+                        .lines()
+                        .rev()
+                        .take(12)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    return Err(format!("构建镜像 {tag} 失败：\n{tail}"));
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| format!("镜像构建线程异常: {e}"))?
         }
-        cmd.arg(&ctx_dir);
-        let out = cmd
-            .output()
-            .map_err(|e| format!("执行 docker build ({tag}) 失败: {e}"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            let tail: String = err.lines().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-            return Err(format!("构建镜像 {tag} 失败：\n{tail}"));
-        }
-        Ok(())
     };
 
-    let res = (|| -> Result<(), String> {
-        run_build("Dockerfile.egress", EGRESS_IMAGE)?;
-        run_build("Dockerfile.slot", SLOT_IMAGE)?;
-        Ok(())
-    })();
+    emit_progress(sink, "images", "并发构建 egress + slot 镜像", &picked.label, "building", 1, Some(2), 0);
+    let (r1, r2) = tokio::join!(
+        run_one("Dockerfile.egress", EGRESS_IMAGE),
+        run_one("Dockerfile.slot", SLOT_IMAGE),
+    );
+    let res = r1.and(r2);
 
     let _ = fs::remove_dir_all(&ctx_dir);
+    invalidate_docker_cache();
     res?;
+    emit_progress(sink, "images", "本地隔离镜像", &picked.label, "done", 2, Some(2), 0);
 
     Ok(ActionFeedback {
         ok: true,
-        message: "硬件隔离槽镜像构建完成（egress + slot）".to_string(),
-        detail: Some(format!(
-            "已本地构建 {EGRESS_IMAGE} 与 {SLOT_IMAGE}（架构 linux/{arch}），零第三方闭源依赖。"
-        )),
+        message: format!("本地隔离镜像构建完成（{}）", picked.label),
+        detail: Some(format!("{EGRESS_IMAGE} + {SLOT_IMAGE} (linux/{arch})")),
     })
 }
 
 /// 1-click prepare EVERY missing component needed for hardware isolation slots.
+/// NEVER consumes residential IP node bandwidth.
 pub async fn prepare_all_slot_components(
     state: &AppState,
-    singbox: &SingboxManager,
+    mode: DownloadNetworkMode,
     download_proxy: Option<&str>,
+    sink: Option<ProgressSink<'_>>,
 ) -> Result<ActionFeedback, String> {
     let mut done = Vec::new();
     let st = inspect_slot_components(state);
 
     if !st.docker_app_installed {
-        let fb = install_docker_desktop(state, download_proxy).await?;
+        let fb = install_docker_desktop(state, mode, download_proxy, sink).await?;
         done.push(fb.message);
-        // Fresh Docker install usually needs user onboarding click before daemon accepts builds
         if !docker_daemon_info().0 {
             return Ok(ActionFeedback {
                 ok: true,
-                message: "已安装并拉起 Docker Desktop，请先完成首次启动引导后再点一次「一键准备全部组件」".to_string(),
+                message: "已安装并拉起 Docker Desktop，请先完成首次启动引导后再点一次「一键准备」".to_string(),
                 detail: Some(done.join(" · ")),
             });
         }
@@ -1354,34 +2341,34 @@ pub async fn prepare_all_slot_components(
 
     let st2 = inspect_slot_components(state);
     if !st2.singbox_linux_ready {
-        let fb = download_linux_singbox(state, download_proxy).await?;
+        let fb = download_linux_singbox(state, mode, download_proxy, sink).await?;
         done.push(fb.message);
     }
     if !st2.magpie_linux_ready {
-        let fb = download_linux_magpie(state, download_proxy).await?;
+        let fb = download_linux_magpie(state, mode, download_proxy, sink).await?;
         done.push(fb.message);
     }
     if !st2.claude_linux_ready {
-        let fb = download_linux_claude(state, singbox).await?;
+        let fb = download_linux_claude(state, mode, download_proxy, sink).await?;
         done.push(fb.message);
     }
 
     let st3 = inspect_slot_components(state);
     if !st3.egress_image_ready || !st3.slot_image_ready {
-        let fb = build_slot_images(state, download_proxy).await?;
+        let fb = build_slot_images(state, mode, download_proxy, sink).await?;
         done.push(fb.message);
     }
 
     if done.is_empty() {
         Ok(ActionFeedback {
             ok: true,
-            message: "全部硬件隔离槽组件均已就绪，可直接新建或升级硬件隔离槽".to_string(),
+            message: "全部硬件隔离槽组件均已就绪".to_string(),
             detail: None,
         })
     } else {
         Ok(ActionFeedback {
             ok: true,
-            message: format!("全部进阶组件一键准备完成（共完成 {} 步）", done.len()),
+            message: format!("组件全部准备完成（{} 步）", done.len()),
             detail: Some(done.join(" → ")),
         })
     }
@@ -1624,8 +2611,10 @@ pub fn verify_slot_egress_fail_closed(cfg: &Value, expected_slot_ip: &str) -> bo
 // ============================================================================
 
 pub fn stop_hardware_slot_containers(slot: &HardwareSlot) {
-    docker_rm_force(&slot_container_name(&slot.alias));
-    docker_rm_force(&egress_container_name(&slot.alias));
+    cancel_hardware_slot_signin_session(&slot.id);
+    let slot_name = slot_container_name(&slot.alias);
+    let egress_name = egress_container_name(&slot.alias);
+    docker_rm_force_many(&[&slot_name, &egress_name]);
     docker_network_rm(&slot_network_name(&slot.alias));
 }
 
@@ -1836,6 +2825,7 @@ pub async fn start_hardware_slot_containers(
     // 4. Wait up to 15s for the slot Magpie gateway to answer on 127.0.0.1:<gw_port>
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut ready = false;
+    let mut wait_ms = 120u64;
     while Instant::now() < deadline {
         if !docker_container_running(&egress_name) || !docker_container_running(&slot_name) {
             let elog = docker_logs_tail(&egress_name, 12);
@@ -1845,7 +2835,7 @@ pub async fn start_hardware_slot_containers(
                 "隔离槽容器启动后异常退出。\n[egress] {elog}\n[slot] {slog}"
             ));
         }
-        if is_port_listening(gw_port) {
+        if tokio::net::TcpStream::connect(("127.0.0.1", gw_port)).await.is_ok() {
             // Confirm inner magpie healthcheck passes
             let hc = docker_cmd()?
                 .args(["exec", &slot_name, "/usr/local/bin/magpie", "healthcheck"])
@@ -1855,8 +2845,12 @@ pub async fn start_hardware_slot_containers(
                 break;
             }
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        wait_ms = (wait_ms * 2).min(400);
     }
+
+    invalidate_docker_cache();
+    sys_fast::invalidate_port_cache();
 
     if !ready {
         let slog = docker_logs_tail(&slot_name, 15);
@@ -1906,6 +2900,7 @@ fn read_host_magpie_provider_ids() -> HashSet<String> {
         .unwrap_or_default()
 }
 
+#[allow(dead_code)]
 fn read_host_magpie_group_members(group_id: &str) -> HashSet<String> {
     let path = crate::magpie_bridge::magpie_config_dir().join("providers.json");
     let Ok(raw) = fs::read_to_string(path) else {
@@ -2086,13 +3081,50 @@ fn read_slot_logged_in_email(slot: &HardwareSlot) -> (bool, Option<String>) {
     (false, None)
 }
 
+fn read_host_magpie_providers_and_group(group_id: &str) -> (HashSet<String>, HashSet<String>) {
+    let path = crate::magpie_bridge::magpie_config_dir().join("providers.json");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return (HashSet::new(), HashSet::new());
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return (HashSet::new(), HashSet::new());
+    };
+    let provider_ids: HashSet<String> = v
+        .get("providers")
+        .and_then(|p| p.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("id").and_then(|s| s.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut group_members = HashSet::new();
+    if let Some(groups) = v.get("groups").and_then(|g| g.as_array()) {
+        for g in groups {
+            if g.get("id").and_then(|s| s.as_str()) == Some(group_id) {
+                for field in ["match", "members", "models"] {
+                    if let Some(arr) = g.get(field).and_then(|m| m.as_array()) {
+                        for x in arr {
+                            if let Some(s) = x.as_str() {
+                                group_members.insert(s.to_string());
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    (provider_ids, group_members)
+}
+
 pub fn inspect_hardware_slots_overview(state: &AppState) -> HardwareSlotsOverview {
-    let components = inspect_slot_components(state);
+    let snap = fetch_docker_snapshot(false);
+    let components = inspect_slot_components_with_snap(state, &snap);
     let host_magpie_installed = magpie_binary_path().is_some();
     let host_magpie_running = is_port_listening(3425);
-    let host_providers = read_host_magpie_provider_ids();
-    let group_members = read_host_magpie_group_members(DEFAULT_UNIFIED_GROUP_ID);
-    let _ = read_magpie_claude_provider_config();
+    let (host_providers, group_members) =
+        read_host_magpie_providers_and_group(DEFAULT_UNIFIED_GROUP_ID);
 
     let node_map: HashMap<&str, &ProxyNode> =
         state.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
@@ -2161,12 +3193,16 @@ pub fn inspect_hardware_slots_overview(state: &AppState) -> HardwareSlotsOvervie
             .node_id
             .as_deref()
             .and_then(|nid| node_map.get(nid).copied());
-        let egress_running =
-            components.docker_running && docker_container_running(&egress_container_name(&s.alias));
-        let slot_running =
-            components.docker_running && docker_container_running(&slot_container_name(&s.alias));
-        let network_internal_verified =
-            components.docker_running && docker_network_is_internal(&slot_network_name(&s.alias));
+        let egress_running = components.docker_running
+            && snap.running_containers.contains(&egress_container_name(&s.alias));
+        let slot_running = components.docker_running
+            && snap.running_containers.contains(&slot_container_name(&s.alias));
+        let network_internal_verified = components.docker_running
+            && snap
+                .internal_networks
+                .get(&slot_network_name(&s.alias))
+                .copied()
+                .unwrap_or(false);
         let gateway_listening = s.gateway_port.map(is_port_listening).unwrap_or(false);
         let magpie_registered = host_providers.contains(&s.magpie_provider_id);
         let magpie_group_joined =
@@ -2269,8 +3305,450 @@ pub fn inspect_hardware_slots_overview(state: &AppState) -> HardwareSlotsOvervie
     }
 }
 
+/// Returned to the UI when an in-app Docker slot OAuth sign-in session is started (zero Terminal).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareSlotSigninSessionInfo {
+    pub slot_id: String,
+    pub slot_name: String,
+    pub node_name: String,
+    pub oauth_url: String,
+    pub created_at_unix: i64,
+}
+
+struct ActiveSlotSigninSession {
+    slot_name: String,
+    container_name: String,
+    magpie_provider_id: String,
+    docker_bin: String,
+    created_at: Instant,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    output_rx: mpsc::Receiver<String>,
+}
+
+static ACTIVE_SLOT_SIGNIN_SESSIONS: OnceLock<Mutex<HashMap<String, ActiveSlotSigninSession>>> =
+    OnceLock::new();
+
+const SIGNIN_SESSION_MAX_AGE_SECS: u64 = 600;
+const CONTAINER_SIGNIN_PID_FILE: &str = "/tmp/cph-signin.pid";
+
+fn signin_sessions_map() -> &'static Mutex<HashMap<String, ActiveSlotSigninSession>> {
+    ACTIVE_SLOT_SIGNIN_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Strip ANSI CSI/OSC escape sequences so error messages from `magpie` render cleanly in the GUI.
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ('@'..='~').contains(&ch) {
+                        break;
+                    }
+                }
+                continue;
+            } else if matches!(chars.peek(), Some(']')) {
+                chars.next();
+                while let Some(ch) = chars.next() {
+                    if ch == '\x07' {
+                        break;
+                    }
+                    if ch == '\x1b' && matches!(chars.peek(), Some('\\')) {
+                        chars.next();
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        if c != '\r' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Extract the official Claude OAuth URL printed by `magpie accounts add claude`.
+fn extract_oauth_authorize_url(raw: &str) -> Option<String> {
+    let cleaned = strip_ansi_escapes(raw);
+    for prefix in [
+        "https://claude.com/cai/oauth/authorize?",
+        "https://claude.ai/oauth/authorize?",
+        "https://console.anthropic.com/oauth/authorize?",
+    ] {
+        if let Some(idx) = cleaned.find(prefix) {
+            let tail = &cleaned[idx..];
+            let url_part: String = tail
+                .chars()
+                .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '<' | '>'))
+                .collect();
+            let trimmed = url_part.trim_end_matches(|c| matches!(c, '.' | ',' | ';' | ')'));
+            if trimmed.len() > prefix.len() + 10 {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn kill_container_signin_pid(docker_bin: &str, container_name: &str) {
+    let script = format!(
+        "pid=$(cat {p} 2>/dev/null || true); [ -n \"$pid\" ] && kill \"$pid\" 2>/dev/null || true; rm -f {p}",
+        p = CONTAINER_SIGNIN_PID_FILE
+    );
+    let _ = Command::new(docker_bin)
+        .args(["exec", container_name, "sh", "-c", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+}
+
+fn teardown_signin_session(mut sess: ActiveSlotSigninSession) {
+    drop(sess.stdin.take());
+    kill_container_signin_pid(&sess.docker_bin, &sess.container_name);
+    let _ = sess.child.kill();
+    let _ = sess.child.wait();
+}
+
+fn reap_expired_signin_sessions(map: &mut HashMap<String, ActiveSlotSigninSession>) {
+    let expired_keys: Vec<String> = map
+        .iter()
+        .filter(|(_, s)| s.created_at.elapsed().as_secs() >= SIGNIN_SESSION_MAX_AGE_SECS)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in expired_keys {
+        if let Some(sess) = map.remove(&k) {
+            teardown_signin_session(sess);
+        }
+    }
+}
+
+pub fn cancel_hardware_slot_signin_session(slot_id: &str) {
+    let removed = signin_sessions_map()
+        .lock()
+        .ok()
+        .and_then(|mut m| m.remove(slot_id));
+    if let Some(sess) = removed {
+        teardown_signin_session(sess);
+    }
+}
+
+pub fn cleanup_all_hardware_slot_signin_sessions() {
+    let sessions: Vec<ActiveSlotSigninSession> = signin_sessions_map()
+        .lock()
+        .ok()
+        .map(|mut m| m.drain().map(|(_, v)| v).collect())
+        .unwrap_or_default();
+    for sess in sessions {
+        teardown_signin_session(sess);
+    }
+}
+
+/// Start an in-app OAuth sign-in session inside the slot's Docker container over a plain
+/// `docker exec -i` pipe (ZERO macOS Terminal popup!). Automatically answers the initial
+/// `[y/N]` prompt, captures the official `https://claude.com/cai/oauth/authorize?...` link,
+/// and keeps the container process alive waiting for `submit_hardware_slot_signin_code`.
+pub fn start_hardware_slot_signin_session(
+    slot: &HardwareSlot,
+    node_name: &str,
+) -> Result<HardwareSlotSigninSessionInfo, String> {
+    let slot_name = slot_container_name(&slot.alias);
+    if !docker_container_running(&slot_name) {
+        return Err(format!("硬件隔离槽「{}」未在运行，请先启用启动该槽。", slot.name));
+    }
+    let docker_bin = find_docker_cli()
+        .ok_or_else(|| "未找到 Docker CLI".to_string())?
+        .to_string_lossy()
+        .to_string();
+
+    // Clean up any previous/expired session for this slot before starting a fresh one.
+    {
+        if let Ok(mut map) = signin_sessions_map().lock() {
+            reap_expired_signin_sessions(&mut map);
+            if let Some(old) = map.remove(&slot.id) {
+                teardown_signin_session(old);
+            }
+        }
+    }
+    kill_container_signin_pid(&docker_bin, &slot_name);
+
+    let exec_cmd = format!(
+        "echo $$ > {p}; exec /usr/local/bin/magpie accounts add claude 2>&1",
+        p = CONTAINER_SIGNIN_PID_FILE
+    );
+    let mut child = Command::new(&docker_bin)
+        .args(["exec", "-i", &slot_name, "sh", "-c", &exec_cmd])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("启动容器内 Magpie 登录进程失败: {e}"))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "无法打开容器登录进程标准输入".to_string())?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法打开容器登录进程标准输出".to_string())?;
+
+    if let Err(e) = stdin.write_all(b"y\n").and_then(|_| stdin.flush()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        kill_container_signin_pid(&docker_bin, &slot_name);
+        return Err(format!("向容器内 Magpie 发送确认失败: {e}"));
+    }
+
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let s = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if tx.send(s).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut collected = String::new();
+    let mut found_url: Option<String> = None;
+    let mut url_found_at: Option<Instant> = None;
+
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(120)) {
+            Ok(chunk) => {
+                collected.push_str(&chunk);
+                if found_url.is_none() {
+                    if let Some(u) = extract_oauth_authorize_url(&collected) {
+                        found_url = Some(u);
+                        url_found_at = Some(Instant::now());
+                    }
+                }
+                if found_url.is_some()
+                    && (collected.contains("press Enter")
+                        || collected.contains("paste its whole address"))
+                {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(t) = url_found_at {
+                    if t.elapsed() >= Duration::from_millis(500) {
+                        break;
+                    }
+                }
+                if let Ok(Some(st)) = child.try_wait() {
+                    kill_container_signin_pid(&docker_bin, &slot_name);
+                    let clean = strip_ansi_escapes(&collected).trim().to_string();
+                    return Err(format!(
+                        "容器内 Magpie 登录进程提前退出 ({st})：{}",
+                        if clean.is_empty() { "无输出" } else { &clean }
+                    ));
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    let Some(oauth_url) = found_url else {
+        drop(stdin);
+        kill_container_signin_pid(&docker_bin, &slot_name);
+        let _ = child.kill();
+        let _ = child.wait();
+        let clean = strip_ansi_escapes(&collected).trim().to_string();
+        return Err(format!(
+            "12 秒内未能从容器内 Magpie 获取 OAuth 登录链接：{}",
+            if clean.is_empty() { "进程无输出" } else { &clean }
+        ));
+    };
+
+    let sess = ActiveSlotSigninSession {
+        slot_name: slot.name.clone(),
+        container_name: slot_name,
+        magpie_provider_id: slot.magpie_provider_id.clone(),
+        docker_bin,
+        created_at: Instant::now(),
+        child,
+        stdin: Some(stdin),
+        output_rx: rx,
+    };
+
+    if let Ok(mut map) = signin_sessions_map().lock() {
+        map.insert(slot.id.clone(), sess);
+    } else {
+        teardown_signin_session(sess);
+        return Err("内部状态锁异常，无法保存登录会话".to_string());
+    }
+
+    Ok(HardwareSlotSigninSessionInfo {
+        slot_id: slot.id.clone(),
+        slot_name: slot.name.clone(),
+        node_name: node_name.to_string(),
+        oauth_url,
+        created_at_unix: Utc::now().timestamp(),
+    })
+}
+
+/// Submit the OAuth callback URL (e.g. `http://localhost:xxxxx/callback?code=...&state=...`)
+/// or authorization code back to the live background `magpie accounts add claude` session.
+/// Keeps the session alive if `magpie` reports a paste mismatch so the user can retry without
+/// regenerating the link.
+pub fn submit_hardware_slot_signin_code(
+    slot_id: &str,
+    raw_input: &str,
+) -> Result<ActionFeedback, String> {
+    let cleaned: String = raw_input
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("");
+    if cleaned.is_empty() {
+        return Err("请粘贴浏览器授权完成后跳转的完整回调链接（或授权码）。".to_string());
+    }
+
+    // Take session temporarily while waiting so the global mutex is never held across I/O.
+    let mut sess = {
+        let mut map = signin_sessions_map()
+            .lock()
+            .map_err(|_| "登录会话锁异常".to_string())?;
+        reap_expired_signin_sessions(&mut map);
+        map.remove(slot_id).ok_or_else(|| {
+            "当前槽的登录会话已过期或已关闭，请点击「重新生成链接」后再试。".to_string()
+        })?
+    };
+
+    if let Ok(Some(st)) = sess.child.try_wait() {
+        teardown_signin_session(sess);
+        return Err(format!(
+            "容器内登录会话已超时结束 ({st})，请点击「重新生成链接」重新发起登录。"
+        ));
+    }
+
+    // Drain any trailing prompt chunks from step 1
+    while sess.output_rx.try_recv().is_ok() {}
+
+    if let Some(ref mut stdin) = sess.stdin {
+        if let Err(e) = stdin
+            .write_all(format!("{cleaned}\n").as_bytes())
+            .and_then(|_| stdin.flush())
+        {
+            teardown_signin_session(sess);
+            return Err(format!(
+                "向容器内登录进程提交回调地址失败 ({e})，请重新生成登录链接。"
+            ));
+        }
+    } else {
+        teardown_signin_session(sess);
+        return Err("登录会话输入通道已关闭，请重新生成登录链接。".to_string());
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(28);
+    let mut reply = String::new();
+    let mut last_chunk_at: Option<Instant> = None;
+
+    while Instant::now() < deadline {
+        match sess.output_rx.recv_timeout(Duration::from_millis(150)) {
+            Ok(chunk) => {
+                reply.push_str(&chunk);
+                last_chunk_at = Some(Instant::now());
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {}
+        }
+
+        if let Ok(Some(status)) = sess.child.try_wait() {
+            // Drain any remaining buffered output
+            while let Ok(chunk) = sess.output_rx.recv_timeout(Duration::from_millis(80)) {
+                reply.push_str(&chunk);
+            }
+            let slot_name = sess.slot_name.clone();
+            let provider_id = sess.magpie_provider_id.clone();
+            let docker_bin = sess.docker_bin.clone();
+            let container_name = sess.container_name.clone();
+            drop(sess.stdin.take());
+            kill_container_signin_pid(&docker_bin, &container_name);
+
+            let clean_reply = strip_ansi_escapes(&reply).trim().to_string();
+            if status.success() {
+                if let Some(host_magpie) = magpie_binary_path() {
+                    let _ = Command::new(&host_magpie)
+                        .args(["provider", "refresh", &provider_id])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .output();
+                }
+                return Ok(ActionFeedback {
+                    ok: true,
+                    message: format!("硬件槽「{slot_name}」OAuth 登录成功 ✓"),
+                    detail: Some(if clean_reply.is_empty() {
+                        "账号凭据已持久化到该槽独立加密隔离卷，并已同步刷新宿主机 Magpie。".into()
+                    } else {
+                        clean_reply
+                    }),
+                });
+            }
+            return Err(format!(
+                "容器内换取 OAuth 令牌失败 ({status})：{}",
+                if clean_reply.is_empty() {
+                    "请检查该槽代理节点连通性后重试"
+                } else {
+                    &clean_reply
+                }
+            ));
+        }
+
+        // If magpie printed a validation error (e.g. wrong state / bad URL) and went quiet for 1.2s
+        // while staying alive for retry, put the session back so the user can fix their paste!
+        if let Some(t) = last_chunk_at {
+            let clean_now = strip_ansi_escapes(&reply).trim().to_string();
+            if !clean_now.is_empty() && t.elapsed() >= Duration::from_millis(1200) {
+                if let Ok(mut map) = signin_sessions_map().lock() {
+                    map.insert(slot_id.to_string(), sess);
+                } else {
+                    teardown_signin_session(sess);
+                }
+                return Ok(ActionFeedback {
+                    ok: false,
+                    message: "回调地址校验未通过，请重新粘贴正确的回调链接".into(),
+                    detail: Some(clean_now),
+                });
+            }
+        }
+    }
+
+    // Timeout while exchanging token: keep session alive so user can retry or regenerate
+    let clean_now = strip_ansi_escapes(&reply).trim().to_string();
+    if let Ok(mut map) = signin_sessions_map().lock() {
+        map.insert(slot_id.to_string(), sess);
+    } else {
+        teardown_signin_session(sess);
+    }
+    Err(format!(
+        "提交回调后 28 秒仍未完成换票（可能是代理节点响应慢或网络中断）{}。可稍等片刻或点击「重新生成链接」重试。",
+        if clean_now.is_empty() {
+            String::new()
+        } else {
+            format!("：{clean_now}")
+        }
+    ))
+}
+
 /// Spawn macOS Terminal attached to `docker exec -it cph-slot-<alias> magpie accounts add claude`
-/// so the user can copy the OAuth URL into the slot's isolated Chrome or AdsPower and paste back the code.
+/// (kept as an optional manual fallback if needed).
 pub fn launch_hardware_slot_signin_terminal(
     slot: &HardwareSlot,
     node_name: &str,
@@ -2451,47 +3929,99 @@ pub async fn run_hardware_slot_self_test(
     node: Option<&ProxyNode>,
 ) -> Result<HardwareSlotSelfTestReport, String> {
     let slot_name = slot_container_name(&slot.alias);
-    if !docker_container_running(&slot_name) {
+    let slot_name_check = slot_name.clone();
+    let running = tokio::task::spawn_blocking(move || docker_container_running(&slot_name_check))
+        .await
+        .unwrap_or(false);
+    if !running {
         return Err(format!("硬件隔离槽「{}」未在运行，无法实测。", slot.name));
     }
 
-    let exec_slot = |sh_script: &str| -> Result<(bool, String), String> {
+    // Fold all 8 container checks into ONE single `docker exec` running network probes concurrently!
+    let slot_name_exec = slot_name.clone();
+    let exec_fut = tokio::task::spawn_blocking(move || -> Result<HashMap<String, String>, String> {
+        let script = r#"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+( ! ip route | grep -q '^default ' && ! curl -sS --noproxy '*' --max-time 4 https://api.ipify.org >/dev/null 2>&1 && echo 1 || echo 0 ) >"$tmp/direct" &
+( curl -sS --max-time 12 https://api.ipify.org 2>/dev/null | tr -d '\r\n' ) >"$tmp/ip" &
+( ! curl -sS --max-time 5 https://sentry.io >/dev/null 2>&1 && echo 1 || echo 0 ) >"$tmp/sentry" &
+( ! curl -sS --max-time 5 https://browser-intake-us5-datadoghq.com >/dev/null 2>&1 && echo 1 || echo 0 ) >"$tmp/dd" &
+( /usr/local/bin/magpie healthcheck >/dev/null 2>&1 && echo 1 || echo 0 ) >"$tmp/hc" &
+mid=$(cat /etc/machine-id 2>/dev/null | tr -d '\r\n')
+hst=$(hostname 2>/dev/null | tr -d '\r\n')
+mac=$(cat /sys/class/net/eth0/address 2>/dev/null | tr -d '\r\n')
+dmi=$(cat /etc/cph-dmi/sys_vendor 2>/dev/null | tr -d '\r\n')
+dmi_ok=0; [ -f /etc/cph-dmi/sys_vendor ] && dmi_ok=1
+wait
+printf 'DIRECT=%s\n' "$(cat "$tmp/direct")"
+printf 'IP=%s\n' "$(cat "$tmp/ip")"
+printf 'SENTRY=%s\n' "$(cat "$tmp/sentry")"
+printf 'DD=%s\n' "$(cat "$tmp/dd")"
+printf 'HC=%s\n' "$(cat "$tmp/hc")"
+printf 'MID=%s\n' "$mid"
+printf 'HOST=%s\n' "$hst"
+printf 'MAC=%s\n' "$mac"
+printf 'DMI_OK=%s\n' "$dmi_ok"
+printf 'DMI=%s\n' "$dmi"
+"#;
         let out = docker_cmd()?
-            .args(["exec", &slot_name, "/bin/bash", "-c", sh_script])
+            .args(["exec", &slot_name_exec, "/bin/bash", "-c", script])
             .output()
             .map_err(|e| format!("在槽内执行检测命令失败: {e}"))?;
-        Ok((
-            out.status.success(),
-            String::from_utf8_lossy(&out.stdout).trim().to_string(),
-        ))
+        let mut map = HashMap::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                map.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+        Ok(map)
+    });
+
+    // Run host loopback gateway auth check CONCURRENTLY with the single `docker exec`!
+    let gw_port_opt = slot.gateway_port;
+    let gw_key = slot.gateway_key.trim().to_string();
+    let host_auth_fut = async move {
+        let Some(gw_port) = gw_port_opt else {
+            return false;
+        };
+        if gw_key.is_empty() {
+            return false;
+        }
+        match reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(4))
+            .build()
+        {
+            Ok(client) => client
+                .get(format!("http://127.0.0.1:{gw_port}/v1/models"))
+                .header("Authorization", format!("Bearer {gw_key}"))
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false),
+            Err(_) => false,
+        }
     };
 
-    // 1. Direct egress MUST fail (`--noproxy '*'`) + no default route
-    let (direct_blocked, _) = exec_slot(
-        "! ip route | grep -q '^default ' && ! curl -sS --noproxy '*' --max-time 4 https://api.ipify.org >/dev/null 2>&1",
-    )?;
+    let (exec_res, host_auth_ok) = tokio::join!(exec_fut, host_auth_fut);
+    let kv = exec_res.map_err(|e| format!("实测任务异常: {e}"))??;
 
-    // 2. Proxied egress IP via `egress-<alias>`
-    let (ip_ok, ip_out) = exec_slot(
-        "curl -sS --max-time 12 https://api.ipify.org 2>/dev/null | tr -d '\\r\\n'",
-    )?;
-    let proxied_exit_ip = if ip_ok && !ip_out.is_empty() && ip_out.len() <= 64 {
+    let direct_blocked = kv.get("DIRECT").map(|s| s == "1").unwrap_or(false);
+    let ip_out = kv.get("IP").cloned().unwrap_or_default();
+    let proxied_exit_ip = if !ip_out.is_empty() && ip_out.len() <= 64 {
         Some(ip_out)
     } else {
         None
     };
+    let telemetry_blocked = kv.get("SENTRY").map(|s| s == "1").unwrap_or(false)
+        && kv.get("DD").map(|s| s == "1").unwrap_or(false);
 
-    // 3. Telemetry canary MUST fail (egress sing-box rejects sentry.io & datadog)
-    let (telemetry_blocked, _) = exec_slot(
-        "! curl -sS --max-time 5 https://sentry.io >/dev/null 2>&1 && ! curl -sS --max-time 5 https://browser-intake-us5-datadoghq.com >/dev/null 2>&1",
-    )?;
-
-    // 4. Hardware identity verification inside container
-    let (_, mid_out) = exec_slot("cat /etc/machine-id 2>/dev/null | tr -d '\\r\\n'")?;
-    let (_, host_out) = exec_slot("hostname 2>/dev/null | tr -d '\\r\\n'")?;
-    let (_, mac_out) = exec_slot("cat /sys/class/net/eth0/address 2>/dev/null | tr -d '\\r\\n'")?;
-    let (dmi_ok, dmi_vendor) =
-        exec_slot("cat /etc/cph-dmi/sys_vendor 2>/dev/null | tr -d '\\r\\n'")?;
+    let mid_out = kv.get("MID").cloned().unwrap_or_default();
+    let host_out = kv.get("HOST").cloned().unwrap_or_default();
+    let mac_out = kv.get("MAC").cloned().unwrap_or_default();
+    let dmi_ok = kv.get("DMI_OK").map(|s| s == "1").unwrap_or(false);
+    let dmi_vendor = kv.get("DMI").map(String::as_str).unwrap_or("");
 
     let fp = &slot.fingerprint;
     let machine_id_verified = mid_out.eq_ignore_ascii_case(&fp.machine_id);
@@ -2499,30 +4029,7 @@ pub async fn run_hardware_slot_self_test(
     let mac_verified = mac_out.eq_ignore_ascii_case(&fp.mac_address);
     let dmi_verified = dmi_ok && dmi_vendor == fp.sys_vendor;
 
-    // 5. Host loopback gateway reachability + inner magpie healthcheck + end-to-end key auth check
-    let (hc_ok, _) = exec_slot("/usr/local/bin/magpie healthcheck >/dev/null 2>&1")?;
-    let host_auth_ok = if let Some(gw_port) = slot.gateway_port {
-        if is_port_listening(gw_port) && !slot.gateway_key.trim().is_empty() {
-            match reqwest::Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_secs(4))
-                .build()
-            {
-                Ok(client) => client
-                    .get(format!("http://127.0.0.1:{gw_port}/v1/models"))
-                    .header("Authorization", format!("Bearer {}", slot.gateway_key.trim()))
-                    .send()
-                    .await
-                    .map(|r| r.status().is_success())
-                    .unwrap_or(false),
-                Err(_) => false,
-            }
-        } else {
-            false
-        }
-    } else {
-        false
-    };
+    let hc_ok = kv.get("HC").map(|s| s == "1").unwrap_or(false);
     let gateway_healthy = hc_ok && host_auth_ok;
 
     let expected_exit_ip = node
@@ -2725,5 +4232,43 @@ mod tests {
             docker_build_proxy_url("http://localhost:2081/").as_deref(),
             Some("http://host.docker.internal:2081")
         );
+
+        assert_eq!(DownloadNetworkMode::parse(None), DownloadNetworkMode::Auto);
+        assert_eq!(DownloadNetworkMode::parse(Some("auto")), DownloadNetworkMode::Auto);
+        assert_eq!(DownloadNetworkMode::parse(Some("direct")), DownloadNetworkMode::Direct);
+        assert_eq!(DownloadNetworkMode::parse(Some("proxy")), DownloadNetworkMode::Proxy);
+        assert!(is_valid_claude_version_str("2.1.357"));
+        assert!(!is_valid_claude_version_str("<html>blocked</html>"));
+        assert!(!is_valid_claude_version_str(""));
+
+        // Residential sing-box ports owned by hub accounts/nodes must NEVER be returned as download proxies
+        let mut st = crate::storage::default_state();
+        st.nodes.push(ProxyNode {
+            local_socks_enabled: true,
+            local_socks_port: Some(10808),
+            ..sample_vless_node()
+        });
+        let cands = detect_local_fast_proxy_candidates(&st);
+        assert!(
+            !cands.iter().any(|u| u.ends_with(":10808")),
+            "hub residential port 10808 leaked into download proxy candidates: {cands:?}"
+        );
+    }
+
+    #[test]
+    fn test_extract_oauth_url_and_strip_ansi() {
+        let sample = "\x1b[33mSign in anyway? [y/N]\x1b[0m Open this link in the browser you sign in with:\r\n\
+            https://claude.com/cai/oauth/authorize?code=true&client_id=abc&redirect_uri=http%3A%2F%2Flocalhost%3A44497%2Fcallback&state=XYZ_123\r\n\
+            If the page the browser ends on won't load, paste its whole address here and press Enter:\r\n";
+        let url = extract_oauth_authorize_url(sample).expect("should capture oauth url");
+        assert_eq!(
+            url,
+            "https://claude.com/cai/oauth/authorize?code=true&client_id=abc&redirect_uri=http%3A%2F%2Flocalhost%3A44497%2Fcallback&state=XYZ_123"
+        );
+        assert_eq!(
+            strip_ansi_escapes("\x1b[31mwrong state\x1b[0m\r\n"),
+            "wrong state\n"
+        );
+        assert!(extract_oauth_authorize_url("no link here").is_none());
     }
 }
