@@ -533,10 +533,10 @@ export const TrafficHistoryChart: React.FC<Props> = React.memo(
             </div>
           )}
 
-          {/* Hover Tooltip (floating Apple-glass card, never causes layout shift) */}
+          {/* Hover Tooltip (solid floating card — avoids macOS WKWebView backdrop-filter dirty-rect clipping on dynamic hover text updates) */}
           {hovered && hoveredDownPt && (
             <div
-              className="pointer-events-none absolute top-2 z-10 rounded-xl bg-white/95 backdrop-blur-md border border-black/[0.09] shadow-[0_6px_20px_rgba(0,0,0,0.10)] px-2.5 py-2 text-[11px] w-[154px]"
+              className="pointer-events-none absolute top-2 z-10 rounded-xl bg-white/[0.98] border border-black/[0.09] shadow-[0_6px_20px_rgba(0,0,0,0.10)] px-2.5 py-2 text-[11px] w-[154px]"
               style={{
                 left: tooltipOnLeft
                   ? `max(8px, calc(${(hoveredDownPt.x / vbWidth) * 100}% - 166px))`
@@ -544,31 +544,31 @@ export const TrafficHistoryChart: React.FC<Props> = React.memo(
               }}
             >
               <div className="flex items-center justify-between gap-2 pb-1 mb-1 border-b border-black/[0.06]">
-                <span className="font-mono font-semibold text-[#1d1d1f]">
+                <span className="font-mono font-semibold text-[#1d1d1f] whitespace-nowrap">
                   {hovered.date}
                 </span>
                 {hovered.isToday && (
-                  <span className="px-1 py-0.2 rounded bg-[#0071e3]/10 text-[#0071e3] text-[9.5px] font-medium">
+                  <span className="px-1 py-[1px] rounded bg-[#0071e3]/10 text-[#0071e3] text-[9.5px] font-medium whitespace-nowrap">
                     今日
                   </span>
                 )}
               </div>
               <div className="space-y-0.5 font-mono">
-                <div className="flex items-center justify-between">
-                  <span className="font-sans text-[#6e6e73]">↑ 上传</span>
-                  <span className="text-sky-700 font-medium">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-sans text-[#6e6e73] whitespace-nowrap">↑ 上传</span>
+                  <span className="text-sky-700 font-medium whitespace-nowrap">
                     {formatBytes(hovered.uploadBytes)}
                   </span>
                 </div>
-                <div className="flex items-center justify-between">
-                  <span className="font-sans text-[#6e6e73]">↓ 下载</span>
-                  <span className="text-emerald-700 font-medium">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-sans text-[#6e6e73] whitespace-nowrap">↓ 下载</span>
+                  <span className="text-emerald-700 font-medium whitespace-nowrap">
                     {formatBytes(hovered.downloadBytes)}
                   </span>
                 </div>
-                <div className="flex items-center justify-between pt-0.5 mt-0.5 border-t border-black/[0.05]">
-                  <span className="font-sans text-[#86868b]">合计</span>
-                  <span className="text-[#1d1d1f] font-semibold">
+                <div className="flex items-center justify-between gap-2 pt-0.5 mt-0.5 border-t border-black/[0.05]">
+                  <span className="font-sans text-[#86868b] whitespace-nowrap">合计</span>
+                  <span className="text-[#1d1d1f] font-semibold whitespace-nowrap">
                     {formatBytes(hovered.uploadBytes + hovered.downloadBytes)}
                   </span>
                 </div>
