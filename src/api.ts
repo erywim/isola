@@ -24,6 +24,7 @@ import type {
   ServiceAccountRuntimeInfo,
   ServiceProvider,
   StartupPermissions,
+  TrafficSnapshot,
 } from "./types";
 
 const inFlight = new Map<string, Promise<unknown>>();
@@ -77,6 +78,18 @@ export const api = {
     dedupInFlight("get_engine_status", () => invoke<EngineStatus>("get_engine_status")),
   getGuardHealth: () =>
     dedupInFlight("get_guard_health", () => invoke<GuardHealth>("get_guard_health")),
+  getTrafficSnapshot: () =>
+    dedupInFlight("get_traffic_snapshot", () =>
+      invoke<TrafficSnapshot>("get_traffic_snapshot")
+    ),
+  resetTrafficStats: (
+    scope: "all" | "today" | "node" | "ip",
+    target?: string | null
+  ) =>
+    invoke<TrafficSnapshot>("reset_traffic_stats", {
+      scope,
+      target: target ?? null,
+    }),
   triggerLiveHealthSweep: () =>
     invoke<EngineStatus>("trigger_live_health_sweep"),
   startOrReloadEngine: () => invoke<EngineStatus>("start_or_reload_engine"),

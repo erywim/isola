@@ -2,6 +2,9 @@ import React, { useDeferredValue, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ChevronDown,
   Copy,
   FileSearch,
   FolderInput,
@@ -14,14 +17,48 @@ import {
   Settings2,
   Sparkles,
   Trash2,
+  TrendingUp,
   X,
 } from "lucide-react";
-import type { AppState, EngineStatus, PortBinding, ProxyNode } from "../types";
+import type {
+  AppState,
+  EngineStatus,
+  PortBinding,
+  ProxyNode,
+  TrafficSnapshot,
+} from "../types";
 import { NetCoffeeReportModal } from "./NetCoffeeReportModal";
+import {
+  TrafficHistoryChart,
+  type TrafficHistoryDays,
+} from "./TrafficHistoryChart";
+
+function formatTrafficBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  if (idx === 0) return `${Math.round(val)} B`;
+  return `${val >= 100 ? val.toFixed(0) : val >= 10 ? val.toFixed(1) : val.toFixed(2)} ${units[idx]}`;
+}
+
+function formatTrafficRate(bps: number): string {
+  if (!Number.isFinite(bps) || bps <= 0) return "0 B/s";
+  return `${formatTrafficBytes(bps)}/s`;
+}
 
 interface Props {
   state: AppState;
   engine: EngineStatus | null;
+  traffic: TrafficSnapshot | null;
+  onResetTrafficStats?: (
+    scope: "all" | "today" | "node" | "ip",
+    target?: string | null
+  ) => Promise<void>;
   detectedClashPort: number | null;
   clashDetected: boolean;
   legacyAvailable: boolean;
@@ -261,6 +298,8 @@ const HEARTBEAT_TIME_FMT = new Intl.DateTimeFormat(undefined, {
 export const NodesView: React.FC<Props> = React.memo(({
   state,
   engine,
+  traffic,
+  onResetTrafficStats,
   detectedClashPort,
   clashDetected,
   legacyAvailable,
@@ -329,6 +368,15 @@ export const NodesView: React.FC<Props> = React.memo(({
   const [detourPort, setDetourPort] = useState(defaultClashPort);
   const [editSocksEnabled, setEditSocksEnabled] = useState(false);
   const [editSocksPort, setEditSocksPort] = useState("");
+  const [trafficPeriod, setTrafficPeriod] = useState<"today" | "total">("today");
+  const [historyChartOpen, setHistoryChartOpen] = useState(false);
+  const [historyDays, setHistoryDays] = useState<TrafficHistoryDays>(7);
+  const [historyScope, setHistoryScope] = useState<string>("all");
+  const [ipTrafficOpen, setIpTrafficOpen] = useState(false);
+  const [expandedIpChart, setExpandedIpChart] = useState<string | null>(null);
+  const [expandedNodeTrafficId, setExpandedNodeTrafficId] = useState<string | null>(null);
+  const [confirmResetAll, setConfirmResetAll] = useState(false);
+  const [resettingTraffic, setResettingTraffic] = useState(false);
 
   useEffect(() => {
     if (!focusNodeRequest) return;
@@ -686,7 +734,7 @@ export const NodesView: React.FC<Props> = React.memo(({
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder={`筛选 ${state.nodes.length} 个节点（名称 / IP / 端口 / 账号）`}
-              className="pl-8 pr-3 py-1.5 rounded-xl bg-white border border-black/[0.08] text-[12.5px] w-64 focus:outline-none focus:ring-2 focus:ring-[#0071e3]/25"
+              className="pl-8 pr-3 py-1.5 rounded-xl bg-white border border-black/[0.08] text-[12.5px] w-72 focus:outline-none focus:ring-2 focus:ring-[#0071e3]/25"
             />
           </div>
           <span
@@ -995,6 +1043,489 @@ export const NodesView: React.FC<Props> = React.memo(({
         </div>
       )}
 
+      {/* Fixed-Geometry Traffic Summary Card (zero layout shift on live numeric updates) */}
+      {state.nodes.length > 0 && (() => {
+        const todayUp = traffic?.grandToday.uploadBytes ?? 0;
+        const todayDown = traffic?.grandToday.downloadBytes ?? 0;
+        const totalUp = traffic?.grandTotal.uploadBytes ?? 0;
+        const totalDown = traffic?.grandTotal.downloadBytes ?? 0;
+        const liveUp = traffic?.grandLive.uploadBps ?? 0;
+        const liveDown = traffic?.grandLive.downloadBps ?? 0;
+        const liveConns = traffic?.grandLive.activeConnections ?? 0;
+        const hasLiveFlow = liveUp > 0 || liveDown > 0;
+
+        return (
+          <div className="mac-card rounded-2xl overflow-hidden">
+            {/* Compact single-line header */}
+            <div className="px-4 h-10 flex items-center justify-between gap-3 border-b border-black/[0.05]">
+              <div className="flex items-center gap-2 min-w-0">
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    traffic?.collectorConnected
+                      ? "bg-emerald-500"
+                      : engine?.running
+                      ? "bg-amber-400"
+                      : "bg-slate-300"
+                  }`}
+                />
+                <span className="text-[12.5px] font-semibold text-[#1d1d1f] whitespace-nowrap">
+                  流量统计
+                </span>
+                {traffic?.activeSlotCollectors ? (
+                  <span className="px-1.5 py-0.5 rounded bg-teal-500/10 text-teal-700 text-[10.5px] font-medium whitespace-nowrap">
+                    含 {traffic.activeSlotCollectors} 个硬件槽
+                  </span>
+                ) : null}
+                {engine?.running && traffic && !traffic.collectorConnected && (
+                  <span className="text-[11px] text-amber-700 truncate">
+                    重载代理引擎后自动启用
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <div className="inline-flex rounded-lg bg-black/[0.045] p-0.5 text-[11.5px]">
+                  <button
+                    type="button"
+                    onClick={() => setTrafficPeriod("today")}
+                    className={`btn-press px-2.5 py-0.5 rounded-md font-medium ${
+                      trafficPeriod === "today"
+                        ? "bg-white text-[#1d1d1f] shadow-xs"
+                        : "text-[#6e6e73] hover:text-[#1d1d1f]"
+                    }`}
+                  >
+                    今日
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTrafficPeriod("total")}
+                    className={`btn-press px-2.5 py-0.5 rounded-md font-medium ${
+                      trafficPeriod === "total"
+                        ? "bg-white text-[#1d1d1f] shadow-xs"
+                        : "text-[#6e6e73] hover:text-[#1d1d1f]"
+                    }`}
+                  >
+                    累计
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setHistoryChartOpen((v) => !v)}
+                  className={`btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium whitespace-nowrap ${
+                    historyChartOpen
+                      ? "bg-[#0071e3]/12 text-[#0071e3]"
+                      : "bg-black/[0.04] hover:bg-black/[0.08] text-[#424245]"
+                  }`}
+                >
+                  <TrendingUp className="w-3 h-3" />
+                  <span>历史曲线</span>
+                  <ChevronDown
+                    className={`w-3 h-3 transition-transform duration-150 ${
+                      historyChartOpen ? "rotate-180" : ""
+                    }`}
+                  />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setIpTrafficOpen((v) => !v)}
+                  className={`btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium whitespace-nowrap ${
+                    ipTrafficOpen
+                      ? "bg-[#0071e3]/12 text-[#0071e3]"
+                      : "bg-black/[0.04] hover:bg-black/[0.08] text-[#424245]"
+                  }`}
+                >
+                  <Globe className="w-3 h-3" />
+                  <span>按 IP 明细</span>
+                  <span className="font-mono tabular-nums text-[11px] opacity-75">
+                    ({traffic?.ips.length ?? 0})
+                  </span>
+                  <ChevronDown
+                    className={`w-3 h-3 transition-transform duration-150 ${
+                      ipTrafficOpen ? "rotate-180" : ""
+                    }`}
+                  />
+                </button>
+
+                {onResetTrafficStats && (
+                  confirmResetAll ? (
+                    <div className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={resettingTraffic}
+                        onClick={async () => {
+                          setResettingTraffic(true);
+                          try {
+                            await onResetTrafficStats(
+                              trafficPeriod === "today" ? "today" : "all"
+                            );
+                          } finally {
+                            setResettingTraffic(false);
+                            setConfirmResetAll(false);
+                          }
+                        }}
+                        className="btn-press px-2 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-medium whitespace-nowrap disabled:opacity-50"
+                      >
+                        {trafficPeriod === "today" ? "确认清零今日" : "确认全部清零"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmResetAll(false)}
+                        className="btn-press px-1.5 py-1 rounded-lg bg-black/[0.04] hover:bg-black/[0.08] text-[#6e6e73] text-[11px]"
+                      >
+                        取消
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmResetAll(true)}
+                      className="btn-press px-2 py-1 rounded-lg hover:bg-black/[0.06] text-[#86868b] hover:text-[#1d1d1f] text-[11.5px] whitespace-nowrap"
+                      title={
+                        trafficPeriod === "today"
+                          ? "清零今日上传与下载流量"
+                          : "清零所有节点与出口 IP 的累计流量"
+                      }
+                    >
+                      清零
+                    </button>
+                  )
+                )}
+              </div>
+            </div>
+
+            {/* 3 equal fixed-geometry metric boxes — zero reflow when numbers update */}
+            <div className="grid grid-cols-3 divide-x divide-black/[0.06] bg-[#fafafc]/55 tabular-nums">
+              {/* Box 1: Today */}
+              <div className="px-4 py-2.5 space-y-1">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-[#86868b] font-medium">今日流量</span>
+                  <span className="font-mono font-semibold text-[#1d1d1f] w-[76px] text-right whitespace-nowrap">
+                    {formatTrafficBytes(todayUp + todayDown)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[11.5px] font-mono">
+                  <span className="inline-flex items-center gap-1 text-[#515154] whitespace-nowrap">
+                    <ArrowUp className="w-3 h-3 text-sky-600 shrink-0" />
+                    <span className="inline-block w-[68px] text-right">
+                      {formatTrafficBytes(todayUp)}
+                    </span>
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-[#515154] whitespace-nowrap">
+                    <ArrowDown className="w-3 h-3 text-emerald-600 shrink-0" />
+                    <span className="inline-block w-[68px] text-right">
+                      {formatTrafficBytes(todayDown)}
+                    </span>
+                  </span>
+                </div>
+              </div>
+
+              {/* Box 2: Cumulative */}
+              <div className="px-4 py-2.5 space-y-1">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-[#86868b] font-medium">累计流量</span>
+                  <span className="font-mono font-semibold text-[#1d1d1f] w-[76px] text-right whitespace-nowrap">
+                    {formatTrafficBytes(totalUp + totalDown)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[11.5px] font-mono">
+                  <span className="inline-flex items-center gap-1 text-[#515154] whitespace-nowrap">
+                    <ArrowUp className="w-3 h-3 text-sky-600 shrink-0" />
+                    <span className="inline-block w-[68px] text-right">
+                      {formatTrafficBytes(totalUp)}
+                    </span>
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-[#515154] whitespace-nowrap">
+                    <ArrowDown className="w-3 h-3 text-emerald-600 shrink-0" />
+                    <span className="inline-block w-[68px] text-right">
+                      {formatTrafficBytes(totalDown)}
+                    </span>
+                  </span>
+                </div>
+              </div>
+
+              {/* Box 3: Live Speed (always mounted at fixed size — never appears/disappears) */}
+              <div className="px-4 py-2.5 space-y-1">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="inline-flex items-center gap-1.5 text-[#86868b] font-medium">
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full shrink-0 transition-colors duration-200 ${
+                        hasLiveFlow
+                          ? "bg-emerald-500"
+                          : liveConns > 0
+                          ? "bg-emerald-500/45"
+                          : "bg-black/15"
+                      }`}
+                    />
+                    实时速率
+                  </span>
+                  <span className="font-mono text-[#86868b] w-[64px] text-right whitespace-nowrap">
+                    {liveConns > 0 ? `${liveConns} 连接` : "空闲"}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[11.5px] font-mono">
+                  <span
+                    className={`inline-flex items-center gap-1 whitespace-nowrap ${
+                      liveUp > 0 ? "text-sky-700 font-medium" : "text-[#a1a1a6]"
+                    }`}
+                  >
+                    <ArrowUp className="w-3 h-3 shrink-0" />
+                    <span className="inline-block w-[76px] text-right">
+                      {formatTrafficRate(liveUp)}
+                    </span>
+                  </span>
+                  <span
+                    className={`inline-flex items-center gap-1 whitespace-nowrap ${
+                      liveDown > 0 ? "text-emerald-700 font-medium" : "text-[#a1a1a6]"
+                    }`}
+                  >
+                    <ArrowDown className="w-3 h-3 shrink-0" />
+                    <span className="inline-block w-[76px] text-right">
+                      {formatTrafficRate(liveDown)}
+                    </span>
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {historyChartOpen && (() => {
+              const recordedNodes = Object.values(traffic?.nodes ?? {})
+                .filter((n) => n.total.uploadBytes + n.total.downloadBytes > 0)
+                .sort(
+                  (a, b) =>
+                    b.total.uploadBytes +
+                    b.total.downloadBytes -
+                    (a.total.uploadBytes + a.total.downloadBytes)
+                );
+              const recordedIps = traffic?.ips ?? [];
+
+              let chartPoints = traffic?.daily ?? [];
+              let chartTitle = "全部节点每日流量";
+              let effectiveScope = historyScope;
+              if (historyScope.startsWith("node:")) {
+                const nid = historyScope.slice(5);
+                const found = traffic?.nodes[nid];
+                if (found) {
+                  chartPoints = found.daily ?? [];
+                  chartTitle = `${found.nodeName} · 每日流量`;
+                } else {
+                  effectiveScope = "all";
+                }
+              } else if (historyScope.startsWith("ip:")) {
+                const ip = historyScope.slice(3);
+                const found = recordedIps.find((x) => x.ip === ip);
+                if (found) {
+                  chartPoints = found.daily ?? [];
+                  chartTitle = `出口 IP ${found.ip} · 每日流量`;
+                } else {
+                  effectiveScope = "all";
+                }
+              }
+
+              return (
+                <div className="border-t border-black/[0.06] bg-white px-4 py-3.5 space-y-3">
+                  {(recordedNodes.length > 0 || recordedIps.length > 0) && (
+                    <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setHistoryScope("all")}
+                        className={`btn-press px-2 py-0.5 rounded-md font-medium ${
+                          effectiveScope === "all"
+                            ? "bg-[#0071e3]/12 text-[#0071e3]"
+                            : "bg-black/[0.04] hover:bg-black/[0.07] text-[#515154]"
+                        }`}
+                      >
+                        全部汇总
+                      </button>
+                      {recordedNodes.map((n) => {
+                        const key = `node:${n.nodeId}`;
+                        return (
+                          <button
+                            key={key}
+                            type="button"
+                            onClick={() => setHistoryScope(key)}
+                            className={`btn-press px-2 py-0.5 rounded-md font-medium max-w-[160px] truncate ${
+                              effectiveScope === key
+                                ? "bg-[#0071e3]/12 text-[#0071e3]"
+                                : "bg-black/[0.04] hover:bg-black/[0.07] text-[#515154]"
+                            }`}
+                            title={n.nodeName}
+                          >
+                            {n.nodeName}
+                          </button>
+                        );
+                      })}
+                      {recordedIps.length > 0 && (
+                        <span className="text-black/15 px-0.5">|</span>
+                      )}
+                      {recordedIps.map((ip) => {
+                        const key = `ip:${ip.ip}`;
+                        return (
+                          <button
+                            key={key}
+                            type="button"
+                            onClick={() => setHistoryScope(key)}
+                            className={`btn-press px-2 py-0.5 rounded-md font-mono ${
+                              effectiveScope === key
+                                ? "bg-emerald-500/12 text-emerald-700 font-medium"
+                                : "bg-black/[0.035] hover:bg-black/[0.07] text-[#6e6e73]"
+                            }`}
+                          >
+                            {ip.ip}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <TrafficHistoryChart
+                    points={chartPoints}
+                    todayDate={traffic?.todayDate}
+                    days={historyDays}
+                    onChangeDays={setHistoryDays}
+                    title={chartTitle}
+                    height={158}
+                  />
+                </div>
+              );
+            })()}
+
+            {ipTrafficOpen && (
+              <div className="border-t border-black/[0.06] bg-white px-4 py-3">
+                {!traffic || traffic.ips.length === 0 ? (
+                  <div className="text-[12px] text-[#86868b] text-center py-3">
+                    暂无按出口 IP 归档的流量记录（有流量经过节点且已获取出口 IP 后会自动展示）
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full table-fixed text-left text-[12px] tabular-nums">
+                      <thead>
+                        <tr className="text-[11px] text-[#86868b] border-b border-black/[0.06]">
+                          <th className="py-1.5 pr-3 w-[220px] font-medium">出口 IP（点击看曲线）</th>
+                          <th className="py-1.5 pr-3 w-[140px] font-medium">归属节点</th>
+                          <th className="py-1.5 pr-3 w-[176px] font-medium">今日 ↑ / ↓</th>
+                          <th className="py-1.5 pr-3 w-[176px] font-medium">累计 ↑ / ↓</th>
+                          <th className="py-1.5 pr-3 w-[84px] text-right font-medium">累计总计</th>
+                          <th className="py-1.5 w-[52px] text-right font-medium">操作</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-black/[0.04]">
+                        {traffic.ips.map((entry) => {
+                          const loc = [entry.country, entry.city]
+                            .filter(Boolean)
+                            .join("/");
+                          const ipTotal =
+                            entry.total.uploadBytes + entry.total.downloadBytes;
+                          const isLive =
+                            entry.live.uploadBps > 0 || entry.live.downloadBps > 0;
+                          const ipChartExpanded = expandedIpChart === entry.ip;
+                          return (
+                            <React.Fragment key={entry.ip}>
+                              <tr
+                                onClick={() =>
+                                  setExpandedIpChart(ipChartExpanded ? null : entry.ip)
+                                }
+                                className={`cursor-pointer transition-colors ${
+                                  ipChartExpanded
+                                    ? "bg-[#0071e3]/[0.04]"
+                                    : "hover:bg-black/[0.02]"
+                                }`}
+                              >
+                                <td className="py-2 pr-3">
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <ChevronDown
+                                      className={`w-3 h-3 text-[#86868b] shrink-0 transition-transform duration-150 ${
+                                        ipChartExpanded ? "rotate-180 text-[#0071e3]" : "-rotate-90"
+                                      }`}
+                                    />
+                                    <span
+                                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                        isLive ? "bg-emerald-500" : "bg-black/15"
+                                      }`}
+                                    />
+                                    <span className="font-mono font-medium text-[#1d1d1f] shrink-0">
+                                      {entry.ip}
+                                    </span>
+                                    {loc && (
+                                      <span className="text-[11px] text-[#86868b] truncate">
+                                        {loc}
+                                      </span>
+                                    )}
+                                  </div>
+                                </td>
+                                <td className="py-2 pr-3 text-[#515154] truncate">
+                                  {entry.nodeNames.length > 0
+                                    ? entry.nodeNames.join("、")
+                                    : "历史节点"}
+                                </td>
+                                <td className="py-2 pr-3 font-mono text-[11.5px] whitespace-nowrap">
+                                  <span className="inline-block w-[74px] text-right text-sky-700">
+                                    ↑ {formatTrafficBytes(entry.today.uploadBytes)}
+                                  </span>
+                                  <span className="mx-1 text-black/15">/</span>
+                                  <span className="inline-block w-[74px] text-right text-emerald-700">
+                                    ↓ {formatTrafficBytes(entry.today.downloadBytes)}
+                                  </span>
+                                </td>
+                                <td className="py-2 pr-3 font-mono text-[11.5px] whitespace-nowrap">
+                                  <span className="inline-block w-[74px] text-right text-[#515154]">
+                                    ↑ {formatTrafficBytes(entry.total.uploadBytes)}
+                                  </span>
+                                  <span className="mx-1 text-black/15">/</span>
+                                  <span className="inline-block w-[74px] text-right text-[#515154]">
+                                    ↓ {formatTrafficBytes(entry.total.downloadBytes)}
+                                  </span>
+                                </td>
+                                <td className="py-2 pr-3 font-mono font-semibold text-[#1d1d1f] text-right whitespace-nowrap">
+                                  {formatTrafficBytes(ipTotal)}
+                                </td>
+                                <td
+                                  className="py-2 text-right"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  {onResetTrafficStats && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void onResetTrafficStats("ip", entry.ip)
+                                      }
+                                      className="btn-press px-1.5 py-0.5 rounded hover:bg-rose-50 text-[#86868b] hover:text-rose-600 text-[11px]"
+                                      title={`清零 IP ${entry.ip} 的流量记录`}
+                                    >
+                                      清零
+                                    </button>
+                                  )}
+                                </td>
+                              </tr>
+                              {ipChartExpanded && (
+                                <tr className="bg-[#fafafc]/85">
+                                  <td colSpan={6} className="px-3 py-3">
+                                    <TrafficHistoryChart
+                                      points={entry.daily ?? []}
+                                      todayDate={traffic.todayDate}
+                                      days={historyDays}
+                                      onChangeDays={setHistoryDays}
+                                      title={`出口 IP ${entry.ip} 历史趋势`}
+                                      height={126}
+                                      compact
+                                    />
+                                  </td>
+                                </tr>
+                              )}
+                            </React.Fragment>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
       {/* Calm Inset Grouped Node List */}
       {state.nodes.length === 0 ? (
         <div className="mac-card rounded-2xl p-10 text-center text-[#86868b] text-[13px]">
@@ -1036,6 +1567,33 @@ export const NodesView: React.FC<Props> = React.memo(({
                 !engine.clashDetour.ok
             );
             const probeAge = formatProbeAge(probe?.checkedAt);
+            const nodeTraffic = traffic?.nodes[node.id] ?? null;
+            const shownTraffic = nodeTraffic
+              ? trafficPeriod === "today"
+                ? nodeTraffic.today
+                : nodeTraffic.total
+              : null;
+            const shownSlotTraffic = nodeTraffic
+              ? trafficPeriod === "today"
+                ? nodeTraffic.hardwareSlotToday
+                : nodeTraffic.hardwareSlotTotal
+              : null;
+            const nodeInUse = boundItems.length > 0 || node.localSocksEnabled;
+            const nodeTrafficHasBytes = Boolean(
+              nodeTraffic &&
+                (nodeTraffic.total.uploadBytes > 0 ||
+                  nodeTraffic.total.downloadBytes > 0)
+            );
+            const showNodeTrafficRow = nodeInUse || nodeTrafficHasBytes;
+            const displayTraffic = shownTraffic ?? { uploadBytes: 0, downloadBytes: 0 };
+            const displayLive = nodeTraffic?.live ?? {
+              uploadBps: 0,
+              downloadBps: 0,
+              activeConnections: 0,
+            };
+            const hasNodeLiveRate =
+              displayLive.uploadBps > 0 || displayLive.downloadBps > 0;
+            const nodeTrafficExpanded = expandedNodeTrafficId === node.id;
 
             return (
               <React.Fragment key={node.id}>
@@ -1051,8 +1609,8 @@ export const NodesView: React.FC<Props> = React.memo(({
                 )}
                 <div
                   data-focus-target={`node:${node.id}`}
-                  className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 hover:bg-black/[0.015] transition-colors"
-                  style={{ contentVisibility: "auto", containIntrinsicSize: "auto 88px" }}
+                  className="group px-4 py-3 flex flex-wrap items-center justify-between gap-3 hover:bg-black/[0.015] transition-colors"
+                  style={{ contentVisibility: "auto", containIntrinsicSize: "auto 96px" }}
                 >
                 {/* Left: Identity, Clash Relay & Local SOCKS5 */}
                 <div className="min-w-0 flex-1 space-y-1">
@@ -1114,76 +1672,77 @@ export const NodesView: React.FC<Props> = React.memo(({
                     ))}
                   </div>
 
-                  {/* Concise 1-line probe summary + Local SOCKS5 endpoint chip */}
-                  <div className="pl-4 text-[12px] text-[#86868b] flex items-center gap-2 flex-wrap tabular-nums">
-                    {node.localSocksEnabled && node.localSocksPort && (
-                      <span className="inline-flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onCopyText(
-                              `socks5://127.0.0.1:${node.localSocksPort}`,
-                              "本地 SOCKS5 地址（指纹浏览器选 SOCKS5，账密留空）"
-                            )
-                          }
-                          className={`btn-press inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md font-mono text-[11.5px] ${
+                  {/* Local SOCKS5 endpoint row (kept separate from probe line to avoid awkward wrapping) */}
+                  {node.localSocksEnabled && node.localSocksPort && (
+                    <div className="pl-4 flex items-center gap-1.5 tabular-nums">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onCopyText(
+                            `socks5://127.0.0.1:${node.localSocksPort}`,
+                            "本地 SOCKS5 地址（指纹浏览器选 SOCKS5，账密留空）"
+                          )
+                        }
+                        className={`btn-press inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md font-mono text-[11.5px] ${
+                          socksUnhealthy
+                            ? "bg-rose-50 hover:bg-rose-100/80 text-rose-800 border border-rose-200/90"
+                            : socksChecking
+                            ? "bg-amber-50 hover:bg-amber-100/80 text-amber-800 border border-amber-200/80"
+                            : "bg-emerald-50 hover:bg-emerald-100/80 text-emerald-800"
+                        }`}
+                        title={
+                          socksUnhealthy
+                            ? socksBinding?.healthDetail ?? "本地 SOCKS5 通道已掉线"
+                            : socksChecking
+                            ? "正在执行端到端心跳验证..."
+                            : `点击复制 socks5://127.0.0.1:${node.localSocksPort}${
+                                socksHeartbeatTime
+                                  ? `（最近心跳通过：${socksHeartbeatTime}${
+                                      socksBinding?.latencyMs
+                                        ? ` · ${socksBinding.latencyMs}ms`
+                                        : ""
+                                    }）`
+                                  : ""
+                              }`
+                        }
+                      >
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
                             socksUnhealthy
-                              ? "bg-rose-50 hover:bg-rose-100/80 text-rose-800 border border-rose-200/90"
+                              ? "bg-rose-500 animate-pulse"
                               : socksChecking
-                              ? "bg-amber-50 hover:bg-amber-100/80 text-amber-800 border border-amber-200/80"
-                              : "bg-emerald-50 hover:bg-emerald-100/80 text-emerald-800"
+                              ? "bg-amber-400"
+                              : socksLive
+                              ? "bg-emerald-500"
+                              : "bg-amber-400"
                           }`}
-                          title={
-                            socksUnhealthy
-                              ? socksBinding?.healthDetail ?? "本地 SOCKS5 通道已掉线"
-                              : socksChecking
-                              ? "正在执行端到端心跳验证..."
-                              : `点击复制 socks5://127.0.0.1:${node.localSocksPort}${
-                                  socksHeartbeatTime
-                                    ? `（最近心跳通过：${socksHeartbeatTime}${
-                                        socksBinding?.latencyMs
-                                          ? ` · ${socksBinding.latencyMs}ms`
-                                          : ""
-                                      }）`
-                                    : ""
-                                }`
-                          }
-                        >
-                          <span
-                            className={`w-1.5 h-1.5 rounded-full ${
-                              socksUnhealthy
-                                ? "bg-rose-500 animate-pulse"
-                                : socksChecking
-                                ? "bg-amber-400"
-                                : socksLive
-                                ? "bg-emerald-500"
-                                : "bg-amber-400"
-                            }`}
-                          />
-                          SOCKS5 127.0.0.1:{node.localSocksPort}
-                          {socksUnhealthy ? (
-                            <span className="font-sans font-semibold text-[10.5px]">· 已掉线</span>
-                          ) : socksChecking ? (
-                            <span className="font-sans font-medium text-[10.5px]">· 检测中</span>
-                          ) : socksBinding?.latencyMs ? (
-                            <span className="font-sans text-[10.5px] opacity-85">
-                              · 在线 {socksBinding.latencyMs}ms
-                            </span>
-                          ) : null}
-                          <Copy className="w-3 h-3 opacity-70" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleTestSocks(node.id)}
-                          disabled={testingSocksId !== null}
-                          className="btn-press px-1.5 py-0.5 rounded-md bg-black/[0.04] hover:bg-black/[0.08] text-[11px] font-medium text-[#515154] disabled:opacity-45"
-                          title="直接走该本地 SOCKS5 端口实测实际出口 IP 与延迟"
-                        >
-                          {testingSocksId === node.id ? "实测中..." : "实测"}
-                        </button>
-                      </span>
-                    )}
+                        />
+                        SOCKS5 127.0.0.1:{node.localSocksPort}
+                        {socksUnhealthy ? (
+                          <span className="font-sans font-semibold text-[10.5px]">· 已掉线</span>
+                        ) : socksChecking ? (
+                          <span className="font-sans font-medium text-[10.5px]">· 检测中</span>
+                        ) : socksBinding?.latencyMs ? (
+                          <span className="font-sans text-[10.5px] opacity-85">
+                            · 在线 {socksBinding.latencyMs}ms
+                          </span>
+                        ) : null}
+                        <Copy className="w-3 h-3 opacity-70" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleTestSocks(node.id)}
+                        disabled={testingSocksId !== null}
+                        className="btn-press px-1.5 py-0.5 rounded-md bg-black/[0.04] hover:bg-black/[0.08] text-[11px] font-medium text-[#515154] disabled:opacity-45"
+                        title="直接走该本地 SOCKS5 端口实测实际出口 IP 与延迟"
+                      >
+                        {testingSocksId === node.id ? "实测中..." : "实测"}
+                      </button>
+                    </div>
+                  )}
 
+                  {/* Concise 1-line probe summary */}
+                  <div className="pl-4 text-[12px] text-[#86868b] flex items-center gap-2 flex-wrap tabular-nums">
                     {!probe ? (
                       <span>未测速</span>
                     ) : !probe.ok ? (
@@ -1253,6 +1812,118 @@ export const NodesView: React.FC<Props> = React.memo(({
                             切换 Clash 至 {engine.clashDetour.recommendedProxy}
                           </button>
                         )}
+                    </div>
+                  )}
+
+                  {/* Fixed-Geometry Per-Node Traffic Strip (aligned columns, zero reflow on rate/byte ticks) */}
+                  {showNodeTrafficRow && (
+                    <div className="pl-4 pt-1 space-y-1.5">
+                      <div className="flex items-center gap-2 tabular-nums">
+                        <div
+                          className="inline-flex items-center h-[26px] rounded-lg bg-[#f5f5f7]/85 border border-black/[0.05] divide-x divide-black/[0.06] text-[11px] shrink-0"
+                          title={`今日 ↑ ${formatTrafficBytes(
+                            nodeTraffic?.today.uploadBytes ?? 0
+                          )} / ↓ ${formatTrafficBytes(
+                            nodeTraffic?.today.downloadBytes ?? 0
+                          )} · 累计 ↑ ${formatTrafficBytes(
+                            nodeTraffic?.total.uploadBytes ?? 0
+                          )} / ↓ ${formatTrafficBytes(
+                            nodeTraffic?.total.downloadBytes ?? 0
+                          )}`}
+                        >
+                          <span className="px-2 text-[10.5px] text-[#86868b] font-medium whitespace-nowrap">
+                            {trafficPeriod === "today" ? "今日" : "累计"}
+                          </span>
+                          <span className="inline-flex items-center justify-between gap-1 px-2 w-[90px] shrink-0 font-mono">
+                            <ArrowUp className="w-2.5 h-2.5 text-sky-600 shrink-0" />
+                            <span className="text-[#1d1d1f] font-medium text-right whitespace-nowrap">
+                              {formatTrafficBytes(displayTraffic.uploadBytes)}
+                            </span>
+                          </span>
+                          <span className="inline-flex items-center justify-between gap-1 px-2 w-[90px] shrink-0 font-mono">
+                            <ArrowDown className="w-2.5 h-2.5 text-emerald-600 shrink-0" />
+                            <span className="text-[#1d1d1f] font-medium text-right whitespace-nowrap">
+                              {formatTrafficBytes(displayTraffic.downloadBytes)}
+                            </span>
+                          </span>
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-2 w-[196px] shrink-0 font-mono ${
+                              hasNodeLiveRate ? "text-[#1d1d1f]" : "text-[#a1a1a6]"
+                            }`}
+                            title={
+                              displayLive.activeConnections > 0
+                                ? `实时速率 · ${displayLive.activeConnections} 条活跃连接`
+                                : "实时速率 · 空闲"
+                            }
+                          >
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full shrink-0 transition-colors duration-200 ${
+                                hasNodeLiveRate ? "bg-emerald-500" : "bg-black/15"
+                              }`}
+                            />
+                            <span className="inline-block w-[76px] text-right whitespace-nowrap">
+                              ↑{formatTrafficRate(displayLive.uploadBps)}
+                            </span>
+                            <span className="inline-block w-[76px] text-right whitespace-nowrap">
+                              ↓{formatTrafficRate(displayLive.downloadBps)}
+                            </span>
+                          </span>
+                        </div>
+
+                        {shownSlotTraffic &&
+                          shownSlotTraffic.uploadBytes +
+                            shownSlotTraffic.downloadBytes >
+                            0 && (
+                            <span
+                              className="inline-flex items-center gap-1 px-1.5 h-[22px] rounded-md bg-teal-500/10 text-teal-700 font-mono text-[10.5px] whitespace-nowrap shrink-0"
+                              title="其中由 Docker 硬件隔离槽产生的流量"
+                            >
+                              <span className="font-sans">硬件槽</span>
+                              <span>
+                                {formatTrafficBytes(
+                                  shownSlotTraffic.uploadBytes +
+                                    shownSlotTraffic.downloadBytes
+                                )}
+                              </span>
+                            </span>
+                          )}
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedNodeTrafficId(
+                              nodeTrafficExpanded ? null : node.id
+                            )
+                          }
+                          className={`btn-press inline-flex items-center gap-1 px-2 h-[26px] rounded-lg text-[11px] font-medium whitespace-nowrap shrink-0 ${
+                            nodeTrafficExpanded
+                              ? "bg-[#0071e3]/12 text-[#0071e3]"
+                              : "bg-black/[0.035] hover:bg-black/[0.07] text-[#6e6e73] hover:text-[#1d1d1f]"
+                          }`}
+                          title="展开查看该节点历史天数流量曲线"
+                        >
+                          <TrendingUp className="w-3 h-3" />
+                          <span>曲线</span>
+                          <ChevronDown
+                            className={`w-3 h-3 transition-transform duration-150 ${
+                              nodeTrafficExpanded ? "rotate-180" : ""
+                            }`}
+                          />
+                        </button>
+
+                        {onResetTrafficStats && nodeTrafficHasBytes && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void onResetTrafficStats("node", node.id)
+                            }
+                            className="btn-press text-[11px] text-[#a1a1a6] hover:text-rose-600 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity duration-150 whitespace-nowrap shrink-0"
+                            title="清零该节点的流量统计"
+                          >
+                            清零
+                          </button>
+                        )}
+                      </div>
                     </div>
                   )}
                 </div>
@@ -1330,6 +2001,63 @@ export const NodesView: React.FC<Props> = React.memo(({
                     <Trash2 className="w-4 h-4" />
                   </button>
                 </div>
+
+                {showNodeTrafficRow && nodeTrafficExpanded && (
+                  <div className="w-full basis-full pt-1 pl-4">
+                    <div className="rounded-xl bg-[#f5f5f7]/75 border border-black/[0.05] p-3 space-y-2.5">
+                      <TrafficHistoryChart
+                        points={nodeTraffic?.daily ?? []}
+                        todayDate={traffic?.todayDate}
+                        days={historyDays}
+                        onChangeDays={setHistoryDays}
+                        title={`${node.name} 历史流量曲线`}
+                        height={132}
+                        compact
+                      />
+                      {nodeTraffic && nodeTraffic.byIp.length > 1 && (
+                        <div className="pt-2 border-t border-black/[0.06] space-y-1 text-[11px] tabular-nums">
+                          <div className="text-[10.5px] text-[#86868b] font-medium">
+                            节点历史出口 IP 分布（{nodeTraffic.byIp.length}）
+                          </div>
+                          {nodeTraffic.byIp.map((ipRow) => {
+                            const ipShown =
+                              trafficPeriod === "today"
+                                ? ipRow.today
+                                : ipRow.total;
+                            const loc = [ipRow.country, ipRow.city]
+                              .filter(Boolean)
+                              .join("/");
+                            return (
+                              <div
+                                key={ipRow.ip}
+                                className="flex items-center justify-between gap-3"
+                              >
+                                <span className="inline-flex items-center gap-1.5 min-w-0">
+                                  <span className="font-mono font-medium text-[#1d1d1f]">
+                                    {ipRow.ip}
+                                  </span>
+                                  {loc && (
+                                    <span className="text-[#86868b] truncate">
+                                      {loc}
+                                    </span>
+                                  )}
+                                </span>
+                                <span className="font-mono shrink-0 flex items-center gap-2 whitespace-nowrap">
+                                  <span className="inline-block w-[68px] text-right text-sky-700">
+                                    ↑ {formatTrafficBytes(ipShown.uploadBytes)}
+                                  </span>
+                                  <span className="inline-block w-[68px] text-right text-emerald-700">
+                                    ↓ {formatTrafficBytes(ipShown.downloadBytes)}
+                                  </span>
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
               </React.Fragment>
             );

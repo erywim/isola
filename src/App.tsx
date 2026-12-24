@@ -42,6 +42,7 @@ import type {
   SecurityGuardReport,
   ServiceAccountRuntimeInfo,
   StartupPermissions,
+  TrafficSnapshot,
 } from "./types";
 
 function extractPermissions(src: EngineStatus | StartupPermissions): StartupPermissions {
@@ -580,6 +581,7 @@ export function App() {
   const [state, setState] = useState<AppState | null>(null);
   const [preflight, setPreflight] = useState<PreflightReport | null>(null);
   const [engine, setEngine] = useState<EngineStatus | null>(null);
+  const [traffic, setTraffic] = useState<TrafficSnapshot | null>(null);
   const [startupPerms, setStartupPerms] = useState<StartupPermissions | null>(null);
   const [guardHealth, setGuardHealth] = useState<GuardHealth | null>(null);
   const [runtime, setRuntime] = useState<AccountRuntimeInfo[]>([]);
@@ -710,7 +712,7 @@ export function App() {
 
   const hydrateSecondaryData = useCallback(
     async (isInitialBoot = false) => {
-      const [engRes, pfRes, rtRes, plRes, sgRes, mbRes, srtRes, agRes, hwRes, ghRes] =
+      const [engRes, pfRes, rtRes, plRes, sgRes, mbRes, srtRes, agRes, hwRes, ghRes, trRes] =
         await Promise.allSettled([
           api.getEngineStatus(),
           api.getPreflight(),
@@ -722,11 +724,15 @@ export function App() {
           api.getAntigravityClashStatus(),
           api.getHardwareSlotsOverview(),
           api.getGuardHealth(),
+          api.getTrafficSnapshot(),
         ]);
       if (engRes.status === "fulfilled") {
         commitEngine(engRes.value);
         setEngineChecked(true);
         prevBtmDisabledRef.current = !!engRes.value.autostartDisabledBySystem;
+      }
+      if (trRes.status === "fulfilled") {
+        setTraffic(trRes.value);
       }
       if (pfRes.status === "fulfilled") {
         commitPreflight(pfRes.value);
@@ -1150,21 +1156,31 @@ export function App() {
     };
   }, [commitStartupPerms, commitState, hydrateSecondaryData, showToast]);
 
-  // Subscribe to instant push updates from the 24/7 background heartbeat monitor
+  // Subscribe to instant push updates from the 24/7 background heartbeat monitor & traffic collector
   useEffect(() => {
     let disposed = false;
-    let unlisten: (() => void) | null = null;
+    let unlistenHealth: (() => void) | null = null;
+    let unlistenTraffic: (() => void) | null = null;
     void listen<EngineStatus>("proxy-health-updated", (ev) => {
       if (!disposed && ev.payload) {
         commitEngine(ev.payload);
       }
     }).then((fn) => {
       if (disposed) fn();
-      else unlisten = fn;
+      else unlistenHealth = fn;
+    });
+    void listen<TrafficSnapshot>("traffic-updated", (ev) => {
+      if (!disposed && ev.payload) {
+        setTraffic(ev.payload);
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenTraffic = fn;
     });
     return () => {
       disposed = true;
-      if (unlisten) unlisten();
+      if (unlistenHealth) unlistenHealth();
+      if (unlistenTraffic) unlistenTraffic();
     };
   }, [commitEngine]);
 
@@ -1203,6 +1219,8 @@ export function App() {
           if (srtRes.status === "fulfilled") commitServiceRuntime(srtRes.value);
           if (agRes.status === "fulfilled") commitAntigravityStatus(agRes.value);
         });
+      } else if (nextTab === "nodes") {
+        void api.getTrafficSnapshot().then(setTraffic).catch(() => {});
       }
     },
     [
@@ -1585,6 +1603,27 @@ export function App() {
       showToast(false, "导入旧节点失败", String(err));
     }
   }, [refreshPreflightDomain, showToast]);
+
+  const handleResetTrafficStats = useCallback(
+    async (scope: "all" | "today" | "node" | "ip", target?: string | null) => {
+      try {
+        const next = await api.resetTrafficStats(scope, target);
+        setTraffic(next);
+        const label =
+          scope === "all"
+            ? "已清零全部节点与 IP 流量统计"
+            : scope === "today"
+            ? "已清零今日流量统计"
+            : scope === "ip"
+            ? `已清零出口 IP「${target ?? ""}」的流量统计`
+            : "已清零该节点的流量统计";
+        showToast(true, label);
+      } catch (err) {
+        showToast(false, "清零流量统计失败", String(err));
+      }
+    },
+    [showToast]
+  );
 
   const handleCopyText = useCallback(
     (text: string, label: string) => {
@@ -2952,6 +2991,8 @@ export function App() {
             <NodesView
               state={state}
               engine={engine}
+              traffic={traffic}
+              onResetTrafficStats={handleResetTrafficStats}
               detectedClashPort={preflight?.clashPort ?? null}
               clashDetected={preflight?.clashDetected ?? false}
               legacyAvailable={preflight?.legacyImportAvailable ?? false}

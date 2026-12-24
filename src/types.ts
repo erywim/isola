@@ -794,3 +794,68 @@ export interface HardwareSlotsOverview {
   hostMagpieRunning: boolean;
   checkedAt: string;
 }
+
+export interface TrafficCounters {
+  uploadBytes: number;
+  downloadBytes: number;
+}
+
+export interface DailyTrafficPoint {
+  date: string;
+  uploadBytes: number;
+  downloadBytes: number;
+}
+
+export interface LiveTrafficRate {
+  uploadBps: number;
+  downloadBps: number;
+  activeConnections: number;
+}
+
+export interface IpTrafficEntry {
+  ip: string;
+  country: string | null;
+  city: string | null;
+  total: TrafficCounters;
+  today: TrafficCounters;
+  todayDate: string;
+  daily?: Record<string, TrafficCounters>;
+  lastSeenAt: number;
+}
+
+export interface NodeTrafficView {
+  nodeId: string;
+  nodeName: string;
+  total: TrafficCounters;
+  today: TrafficCounters;
+  live: LiveTrafficRate;
+  hardwareSlotTotal: TrafficCounters;
+  hardwareSlotToday: TrafficCounters;
+  daily: DailyTrafficPoint[];
+  byIp: IpTrafficEntry[];
+  lastActiveAt: number;
+}
+
+export interface IpTrafficView {
+  ip: string;
+  country: string | null;
+  city: string | null;
+  nodeNames: string[];
+  total: TrafficCounters;
+  today: TrafficCounters;
+  live: LiveTrafficRate;
+  daily: DailyTrafficPoint[];
+  lastSeenAt: number;
+}
+
+export interface TrafficSnapshot {
+  todayDate: string;
+  collectorConnected: boolean;
+  activeSlotCollectors: number;
+  grandTotal: TrafficCounters;
+  grandToday: TrafficCounters;
+  grandLive: LiveTrafficRate;
+  daily: DailyTrafficPoint[];
+  nodes: Record<string, NodeTrafficView>;
+  ips: IpTrafficView[];
+}
