@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useDeferredValue, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -78,6 +78,7 @@ interface Props {
     localSocksPort?: number | null;
   }) => Promise<void>;
   onDeleteNode: (nodeId: string) => Promise<void>;
+  focusNodeRequest?: { nodeId: string; nonce: number } | null;
 }
 
 interface ParsedProxySnippet {
@@ -251,7 +252,13 @@ function parseProxySnippet(raw: string): ParsedProxySnippet | null {
   return null;
 }
 
-export const NodesView: React.FC<Props> = ({
+const HEARTBEAT_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+});
+
+export const NodesView: React.FC<Props> = React.memo(({
   state,
   engine,
   detectedClashPort,
@@ -272,6 +279,7 @@ export const NodesView: React.FC<Props> = ({
   onDeleteCheckerSite,
   onUpdateNode,
   onDeleteNode,
+  focusNodeRequest,
 }) => {
   const defaultClashPort = detectedClashPort ?? 7897;
 
@@ -303,6 +311,7 @@ export const NodesView: React.FC<Props> = ({
   const [importing, setImporting] = useState(false);
 
   const [search, setSearch] = useState("");
+  const deferredSearch = useDeferredValue(search);
   const [probingId, setProbingId] = useState<string | null>(null);
   const [socksBusyId, setSocksBusyId] = useState<string | null>(null);
   const [testingSocksId, setTestingSocksId] = useState<string | null>(null);
@@ -322,6 +331,11 @@ export const NodesView: React.FC<Props> = ({
   const [editSocksPort, setEditSocksPort] = useState("");
 
   useEffect(() => {
+    if (!focusNodeRequest) return;
+    setSearch("");
+  }, [focusNodeRequest]);
+
+  useEffect(() => {
     if (!editing) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") setEditing(null);
@@ -330,11 +344,15 @@ export const NodesView: React.FC<Props> = ({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [editing]);
 
-  // Map nodeId -> structured per-provider occupancy badges (Claude / Antigravity / future OpenAI)
+  // Map nodeId -> structured per-provider occupancy badges (Claude / Antigravity / Hardware Slot / OpenAI)
   const boundMap = useMemo(() => {
     const m = new Map<
       string,
-      { provider: "claude" | "antigravity" | "openai"; label: string; active?: boolean }[]
+      {
+        provider: "claude" | "antigravity" | "openai" | "hardware";
+        label: string;
+        active?: boolean;
+      }[]
     >();
     for (const acc of state.accounts) {
       if (acc.kind === "official" && acc.nodeId) {
@@ -368,8 +386,45 @@ export const NodesView: React.FC<Props> = ({
         m.set(sa.nodeId, list);
       }
     }
+    for (const slot of state.hardwareSlots ?? []) {
+      if (slot.nodeId) {
+        const list = m.get(slot.nodeId) ?? [];
+        const baseName = slot.name.includes("硬件") ? slot.name : `硬件槽 · ${slot.name}`;
+        const label = slot.sourceMagpieEmail
+          ? `${baseName} (${slot.sourceMagpieEmail})`
+          : baseName;
+        list.push({
+          provider: "hardware",
+          label,
+          active: slot.enabled,
+        });
+        m.set(slot.nodeId, list);
+      }
+    }
     return m;
-  }, [state.accounts, state.magpieBindings, state.serviceAccounts, state.antigravity?.activeAccountId]);
+  }, [
+    state.accounts,
+    state.magpieBindings,
+    state.serviceAccounts,
+    state.antigravity?.activeAccountId,
+    state.hardwareSlots,
+  ]);
+
+  const activePortNodeIdsKey = (() => {
+    const ids: string[] = [];
+    for (const p of engine?.activePorts ?? []) {
+      if (p.nodeId) ids.push(p.nodeId);
+    }
+    if (state.magpieSigninSlot?.nodeId) {
+      ids.push(state.magpieSigninSlot.nodeId);
+    }
+    ids.sort();
+    return ids.join("|");
+  })();
+
+  const activePortNodeIds = useMemo(() => {
+    return new Set(activePortNodeIdsKey ? activePortNodeIdsKey.split("|") : []);
+  }, [activePortNodeIdsKey]);
 
   // Live health & listening status for dedicated node SOCKS5 ports and any active bindings
   const socksBindingMap = useMemo(() => {
@@ -403,20 +458,52 @@ export const NodesView: React.FC<Props> = ({
     return `${Math.floor(hours / 24)}天前测速`;
   };
 
-  const filteredNodes = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) return state.nodes;
-    return state.nodes.filter((n) => {
-      const exitIp = n.lastProbe?.exitIp ?? "";
-      const socksStr = n.localSocksPort ? String(n.localSocksPort) : "";
-      return (
-        n.name.toLowerCase().includes(q) ||
-        n.server.toLowerCase().includes(q) ||
-        exitIp.toLowerCase().includes(q) ||
-        socksStr.includes(q)
-      );
-    });
-  }, [state.nodes, search]);
+  const { filteredNodes, inUseCount } = useMemo(() => {
+    const q = deferredSearch.trim().toLowerCase();
+    const getPriority = (node: ProxyNode): number => {
+      const bound = boundMap.get(node.id) ?? [];
+      const hasBound = bound.length > 0;
+      const hasActiveBound = bound.some((b) => b.active);
+      const socksOn = Boolean(node.localSocksEnabled);
+      const hasActivePort = activePortNodeIds.has(node.id);
+
+      if (socksOn && hasBound) return 0;
+      if (socksOn) return 1;
+      if (hasBound && hasActiveBound) return 2;
+      if (hasBound) return 3;
+      if (hasActivePort) return 4;
+      return 5;
+    };
+
+    const indexed = state.nodes
+      .map((node, origIndex) => ({
+        node,
+        origIndex,
+        priority: getPriority(node),
+      }))
+      .filter(({ node }) => {
+        if (!q) return true;
+        const exitIp = node.lastProbe?.exitIp ?? "";
+        const socksStr = node.localSocksPort ? String(node.localSocksPort) : "";
+        const boundMatch = (boundMap.get(node.id) ?? []).some((b) =>
+          b.label.toLowerCase().includes(q)
+        );
+        return (
+          node.name.toLowerCase().includes(q) ||
+          node.server.toLowerCase().includes(q) ||
+          exitIp.toLowerCase().includes(q) ||
+          socksStr.includes(q) ||
+          boundMatch
+        );
+      });
+
+    indexed.sort((a, b) => a.priority - b.priority || a.origIndex - b.origIndex);
+
+    return {
+      filteredNodes: indexed.map((item) => item.node),
+      inUseCount: indexed.filter((item) => item.priority < 5).length,
+    };
+  }, [state.nodes, deferredSearch, boundMap, activePortNodeIds]);
 
   const handleSmartPasteChange = (val: string) => {
     setSmartPaste(val);
@@ -598,7 +685,7 @@ export const NodesView: React.FC<Props> = ({
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder={`筛选 ${state.nodes.length} 个节点（名称 / IP / 端口）`}
+              placeholder={`筛选 ${state.nodes.length} 个节点（名称 / IP / 端口 / 账号）`}
               className="pl-8 pr-3 py-1.5 rounded-xl bg-white border border-black/[0.08] text-[12.5px] w-64 focus:outline-none focus:ring-2 focus:ring-[#0071e3]/25"
             />
           </div>
@@ -919,8 +1006,9 @@ export const NodesView: React.FC<Props> = ({
         </div>
       ) : (
         <div className="mac-card rounded-2xl overflow-hidden divide-y divide-black/[0.05]">
-          {filteredNodes.map((node) => {
+          {filteredNodes.map((node, nodeIdx) => {
             const boundItems = boundMap.get(node.id) ?? [];
+            const showGroupHeaders = inUseCount > 0 && inUseCount < filteredNodes.length;
             const probe = node.lastProbe;
             const score = probe?.ipReport?.compositeScore ?? probe?.netCoffee?.trustScore ?? null;
             const restricted = Boolean(
@@ -939,11 +1027,7 @@ export const NodesView: React.FC<Props> = ({
               socksBinding && socksBinding.listening && socksBinding.health === "checking"
             );
             const socksHeartbeatTime = socksBinding?.lastHeartbeatAt
-              ? new Date(socksBinding.lastHeartbeatAt * 1000).toLocaleTimeString([], {
-                  hour: "2-digit",
-                  minute: "2-digit",
-                  second: "2-digit",
-                })
+              ? HEARTBEAT_TIME_FMT.format(socksBinding.lastHeartbeatAt * 1000)
               : null;
             const isHomeportProxy = node.protocol === "http" || node.protocol === "socks";
             const clashDetourBadForNode = Boolean(
@@ -954,10 +1038,22 @@ export const NodesView: React.FC<Props> = ({
             const probeAge = formatProbeAge(probe?.checkedAt);
 
             return (
-              <div
-                key={node.id}
-                className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 hover:bg-black/[0.015] transition-colors"
-              >
+              <React.Fragment key={node.id}>
+                {showGroupHeaders && nodeIdx === 0 && (
+                  <div className="px-4 py-1.5 bg-[#f5f5f7]/80 text-[11px] font-medium text-[#6e6e73]">
+                    已启用 / 已绑定账号（{inUseCount}）
+                  </div>
+                )}
+                {showGroupHeaders && nodeIdx === inUseCount && (
+                  <div className="px-4 py-1.5 bg-[#f5f5f7]/80 text-[11px] font-medium text-[#86868b]">
+                    空闲节点（{filteredNodes.length - inUseCount}）
+                  </div>
+                )}
+                <div
+                  data-focus-target={`node:${node.id}`}
+                  className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 hover:bg-black/[0.015] transition-colors"
+                  style={{ contentVisibility: "auto", containIntrinsicSize: "auto 88px" }}
+                >
                 {/* Left: Identity, Clash Relay & Local SOCKS5 */}
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex items-center gap-2 flex-wrap">
@@ -999,10 +1095,20 @@ export const NodesView: React.FC<Props> = ({
                             ? "bg-violet-500/12 text-violet-700"
                             : b.provider === "openai"
                             ? "bg-emerald-500/12 text-emerald-700"
+                            : b.provider === "hardware"
+                            ? b.active
+                              ? "bg-teal-500/12 text-teal-700"
+                              : "bg-slate-500/10 text-slate-600"
                             : "bg-[#0071e3]/10 text-[#0071e3]"
                         }`}
                       >
-                        {b.active && <span className="w-1.5 h-1.5 rounded-full bg-violet-600" />}
+                        {b.active && (
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full ${
+                              b.provider === "hardware" ? "bg-teal-600" : "bg-violet-600"
+                            }`}
+                          />
+                        )}
                         {b.label}
                       </span>
                     ))}
@@ -1225,6 +1331,7 @@ export const NodesView: React.FC<Props> = ({
                   </button>
                 </div>
               </div>
+              </React.Fragment>
             );
           })}
         </div>
@@ -1399,4 +1506,4 @@ export const NodesView: React.FC<Props> = ({
       )}
     </div>
   );
-};
+});
