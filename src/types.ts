@@ -518,25 +518,6 @@ export interface LegacyImportResult {
   skippedDuplicates: number;
 }
 
-export interface FirewallLiveStatus {
-  luluAppInstalled: boolean;
-  littleSnitchInstalled: boolean;
-  extensionActive: boolean;
-  extensionKind: "lulu" | "little_snitch" | string | null;
-  luluPrefsReadable: boolean;
-  luluDisabled: boolean | null;
-  luluPassiveMode: boolean | null;
-  luluRulesReadable: boolean;
-  claudePublicBlocked: boolean;
-  claudeLoopbackAllowed: boolean;
-  claudeClashPortsBlocked: string[];
-  claudeDesktopInstalled: boolean;
-  claudeDesktopBlocked: boolean;
-  singboxRulesPresent: boolean;
-  rulesTemplateGenerated: boolean;
-  legacyRulesFileExists: boolean;
-}
-
 export interface PfGuardStatus {
   daemonInstalled: boolean;
   scriptInstalled: boolean;
@@ -585,18 +566,12 @@ export interface PreflightReport {
   hasChromiumBrowser: boolean;
   hasAdspower: boolean;
   hasIsolatedBrowser: boolean;
-  luluInstalled: boolean;
-  luluExtensionActive: boolean;
   claudeCliInstalled: boolean;
   shimInstalled: boolean;
   shellPathReady: boolean;
   singboxReady: boolean;
-  luluRulesGenerated: boolean;
-  luluRulesActive: boolean;
-  luluRulesHardened: boolean;
   unguardedShellCount: number;
   legacyNodesRemaining: number;
-  firewall: FirewallLiveStatus;
   pfGuard: PfGuardStatus;
   clashGuard: ClashGuardStatus;
   browserBrokerLoaded: boolean;

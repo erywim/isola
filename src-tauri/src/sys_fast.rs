@@ -1123,41 +1123,6 @@ pub fn keychain_generic_password_exists(service: &str) -> bool {
     exists
 }
 
-// systemextensionsctl list cache (10s TTL, invalidated on LuLu install/action)
-const SYSEXT_TTL: Duration = Duration::from_secs(10);
-static SYSEXT_CACHE: OnceLock<Mutex<Option<(Instant, Arc<String>)>>> = OnceLock::new();
-
-pub fn invalidate_sysext_cache() {
-    if let Some(m) = SYSEXT_CACHE.get() {
-        if let Ok(mut g) = m.lock() {
-            *g = None;
-        }
-    }
-}
-
-pub fn systemextensionsctl_list_output() -> Option<Arc<String>> {
-    let lock = SYSEXT_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(g) = lock.lock() {
-        if let Some((at, ref text)) = *g {
-            if at.elapsed() < SYSEXT_TTL {
-                return Some(Arc::clone(text));
-            }
-        }
-    }
-    let out = Command::new("systemextensionsctl")
-        .arg("list")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let arc = Arc::new(String::from_utf8_lossy(&out.stdout).to_string());
-    if let Ok(mut g) = lock.lock() {
-        *g = Some((Instant::now(), Arc::clone(&arc)));
-    }
-    Some(arc)
-}
-
 /// Invalidate all dynamic runtime caches after state-mutating system operations.
 pub fn invalidate_all_runtime_caches() {
     invalidate_process_cache();

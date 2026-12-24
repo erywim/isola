@@ -1,6 +1,6 @@
 use chrono::Utc;
 use flate2::read::GzDecoder;
-use serde_json::{json, Map, Value};
+use serde_json::Value;
 use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Write};
 use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
@@ -19,7 +19,7 @@ use crate::accounts::{
 use crate::guard_spec;
 use crate::models::{
     AccountKind, ActionFeedback, AppState, CheckStatus, ClashGuardStatus, DiagnosticCheck,
-    FirewallLiveStatus, FullDiagnosticReport, PfGuardStatus, PreflightItem, PreflightReport,
+    FullDiagnosticReport, PfGuardStatus, PreflightItem, PreflightReport,
 };
 use crate::singbox::{
     build_launch_agent_plist_xml, build_multi_account_or_standby_config, find_singbox_binary,
@@ -29,15 +29,13 @@ use crate::singbox::{
 };
 use crate::storage::{
     atomic_write, count_unimported_legacy_nodes, ensure_hub_dirs, find_legacy_config_path,
-    home_dir, hub_root, inspect_legacy_environment, is_port_listening, lulu_rules_path,
-    shim_bin_path, singbox_bin_path, singbox_config_path,
+    home_dir, hub_root, inspect_legacy_environment, is_port_listening, shim_bin_path,
+    singbox_bin_path, singbox_config_path,
 };
 use crate::sys_fast::{self, file_stamp, FileStamp};
 
 const LAUNCH_AGENT_LABEL: &str = "local.claude-proxy-hub.singbox";
-const OBJECTIVE_SEE_TEAM_ID: &str = "VBG97UB4TA";
 const GOOGLE_TEAM_ID: &str = "EQHXZ8M8AV";
-const BLOCKED_LOCAL_PROXY_PORTS: &[&str] = &["7897", "7890", "7891", "6152", "1080", "1087"];
 
 fn find_app_bundle(names: &[&str]) -> Option<PathBuf> {
     let user_apps = home_dir().join("Applications");
@@ -52,303 +50,6 @@ fn find_app_bundle(names: &[&str]) -> Option<PathBuf> {
         }
     }
     None
-}
-
-fn lulu_app_path() -> Option<PathBuf> {
-    find_app_bundle(&["LuLu.app"])
-}
-
-fn little_snitch_app_path() -> Option<PathBuf> {
-    find_app_bundle(&["Little Snitch.app"])
-}
-
-fn detect_firewall_extension() -> (bool, Option<String>) {
-    let Some(stdout) = sys_fast::systemextensionsctl_list_output() else {
-        return (false, None);
-    };
-    for line in stdout.lines() {
-        if !line.contains("activated enabled") {
-            continue;
-        }
-        if line.contains("com.objective-see.lulu.extension") {
-            return (true, Some("lulu".to_string()));
-        }
-        if line.contains("at.obdev.littlesnitch") {
-            return (true, Some("little_snitch".to_string()));
-        }
-    }
-    (false, None)
-}
-
-#[derive(Clone)]
-struct CachedLuluPlistInfo {
-    stamps: (Option<FileStamp>, Option<FileStamp>),
-    lulu_prefs_readable: bool,
-    lulu_rules_readable: bool,
-    lulu_disabled: Option<bool>,
-    lulu_passive_mode: Option<bool>,
-    claude_public_blocked: bool,
-    claude_loopback_allowed: bool,
-    claude_clash_ports_blocked: Vec<String>,
-    claude_desktop_blocked: bool,
-    singbox_rules_present: bool,
-}
-
-/// Strictly check macOS systemextensionsctl for LuLu or Little Snitch active network extension.
-pub fn is_lulu_extension_active() -> bool {
-    detect_firewall_extension().0
-}
-
-/// Inspect live LuLu rules (`/Library/Objective-See/LuLu/rules.plist`) & preferences
-/// (`/Library/Objective-See/LuLu/preferences.plist`) via zero-dependency macOS Foundation JXA.
-/// Never requires root, Xcode CLI, or Python.
-pub fn inspect_firewall_live_status() -> FirewallLiveStatus {
-    let lulu_app_installed = lulu_app_path().is_some();
-    let little_snitch_installed = little_snitch_app_path().is_some();
-    let (extension_active, extension_kind) = detect_firewall_extension();
-    let claude_desktop_installed = find_app_bundle(&["Claude.app"]).is_some();
-    let rules_template_generated = lulu_rules_path().is_file();
-    let legacy_rules_file_exists = home_dir()
-        .join("claude-proxy")
-        .join("lulu-rules.json")
-        .is_file();
-
-    let mut status = FirewallLiveStatus {
-        lulu_app_installed,
-        little_snitch_installed,
-        extension_active,
-        extension_kind,
-        lulu_prefs_readable: false,
-        lulu_disabled: None,
-        lulu_passive_mode: None,
-        lulu_rules_readable: false,
-        claude_public_blocked: false,
-        claude_loopback_allowed: false,
-        claude_clash_ports_blocked: Vec::new(),
-        claude_desktop_installed,
-        claude_desktop_blocked: false,
-        singbox_rules_present: false,
-        rules_template_generated,
-        legacy_rules_file_exists,
-    };
-
-    let prefs_path = Path::new("/Library/Objective-See/LuLu/preferences.plist");
-    let rules_path = Path::new("/Library/Objective-See/LuLu/rules.plist");
-    let stamps = (file_stamp(prefs_path), file_stamp(rules_path));
-    if stamps.0.is_none() && stamps.1.is_none() {
-        return status;
-    }
-
-    // Cache the JXA plist parse by exact (preferences.plist, rules.plist) FileStamps so
-    // we NEVER pay 200-600ms JavaScriptCore startup when LuLu's plists haven't changed!
-    static LULU_CACHE: OnceLock<Mutex<Option<CachedLuluPlistInfo>>> = OnceLock::new();
-    let lock = LULU_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(g) = lock.lock() {
-        if let Some(ref c) = *g {
-            if c.stamps == stamps {
-                status.lulu_prefs_readable = c.lulu_prefs_readable;
-                status.lulu_rules_readable = c.lulu_rules_readable;
-                status.lulu_disabled = c.lulu_disabled;
-                status.lulu_passive_mode = c.lulu_passive_mode;
-                status.claude_public_blocked = c.claude_public_blocked;
-                status.claude_loopback_allowed = c.claude_loopback_allowed;
-                status.claude_clash_ports_blocked = c.claude_clash_ports_blocked.clone();
-                status.claude_desktop_blocked = c.claude_desktop_blocked;
-                status.singbox_rules_present = c.singbox_rules_present;
-                return status;
-            }
-        }
-    }
-
-    const JXA_LULU_INSPECT: &str = r#"
-ObjC.import('Foundation');
-function readPlist(path) {
-  var data = $.NSData.dataWithContentsOfFile(path);
-  if (!data || data.isNil()) return null;
-  var format = Ref();
-  var err = Ref();
-  var obj = $.NSPropertyListSerialization.propertyListWithDataOptionsFormatError(data, 0, format, err);
-  if (!obj || obj.isNil()) return null;
-  return obj;
-}
-function unwrap(obj) {
-  if (!obj || obj.isNil()) return null;
-  var cls = ObjC.unwrap(obj.className);
-  if (cls.indexOf('String') >= 0 || cls.indexOf('Number') >= 0 || cls.indexOf('Boolean') >= 0) {
-    return ObjC.unwrap(obj);
-  }
-  if (cls.indexOf('Dictionary') >= 0) {
-    var out = {};
-    var keys = obj.allKeys;
-    var n = keys.count;
-    for (var i = 0; i < n; i++) {
-      var k = ObjC.unwrap(keys.objectAtIndex(i));
-      out[k] = unwrap(obj.objectForKey(k));
-    }
-    return out;
-  }
-  if (cls.indexOf('Array') >= 0) {
-    var arr = [];
-    var n = obj.count;
-    for (var i = 0; i < n; i++) arr.push(unwrap(obj.objectAtIndex(i)));
-    return arr;
-  }
-  var desc = ObjC.unwrap(obj.description);
-  var m = desc.match(/value\s*=\s*(\d+)/);
-  if (m) return { __uid: parseInt(m[1], 10) };
-  return null;
-}
-function deref(objs, v) {
-  if (v && typeof v === 'object' && typeof v.__uid === 'number') return objs[v.__uid];
-  return v;
-}
-var res = {
-  prefsReadable: false,
-  rulesReadable: false,
-  disabled: null,
-  passiveMode: null,
-  claudePublicBlocked: false,
-  claudeLoopbackAllowed: false,
-  claudeClashPortsBlocked: [],
-  claudeDesktopBlocked: false,
-  singboxRulesPresent: false
-};
-var prefsObj = readPlist('/Library/Objective-See/LuLu/preferences.plist');
-if (prefsObj) {
-  var prefs = unwrap(prefsObj);
-  if (prefs && typeof prefs === 'object') {
-    res.prefsReadable = true;
-    if (typeof prefs.disabled !== 'undefined') res.disabled = !!prefs.disabled;
-    if (typeof prefs.passiveMode !== 'undefined') res.passiveMode = !!prefs.passiveMode;
-  }
-}
-var rulesObj = readPlist('/Library/Objective-See/LuLu/rules.plist');
-if (rulesObj) {
-  var rules = unwrap(rulesObj);
-  if (rules && Array.isArray(rules.$objects)) {
-    res.rulesReadable = true;
-    var objs = rules.$objects;
-    var visited = {};
-    var clashBlockedSet = {};
-    function inspectRule(r) {
-      var key = String(deref(objs, r.key) || '');
-      var name = String(deref(objs, r.name) || '');
-      var path = String(deref(objs, r.path) || '');
-      var addr = String(deref(objs, r.endpointAddr) || '');
-      var port = String(deref(objs, r.endpointPort) || '');
-      var action = Number(deref(objs, r.action));
-      var isDisabled = !!deref(objs, r.isDisabled);
-      if (isDisabled) return;
-      var isClaudeCli = key.indexOf('com.anthropic.claude-code') >= 0 || (name === 'claude' && path.indexOf('/claude/versions/') >= 0);
-      if (isClaudeCli) {
-        if (action === 0 && addr === '*' && port === '*') res.claudePublicBlocked = true;
-        if (action === 1 && (addr === '127.0.0.1' || addr === 'localhost')) res.claudeLoopbackAllowed = true;
-        if (action === 0 && (addr === '127.0.0.1' || addr === 'localhost') && port && port !== '*') clashBlockedSet[port] = true;
-      }
-      var isClaudeDesktop = key.indexOf('com.anthropic.claudefordesktop') >= 0 || path.indexOf('/Claude.app/Contents/MacOS/Claude') >= 0;
-      if (isClaudeDesktop && action === 0 && addr === '*' && port === '*') {
-        res.claudeDesktopBlocked = true;
-      }
-      if (name === 'sing-box' || path.indexOf('/sing-box') >= 0) {
-        res.singboxRulesPresent = true;
-      }
-    }
-    function walk(node) {
-      if (!node || typeof node !== 'object') return;
-      if (typeof node.__uid === 'number') {
-        if (visited[node.__uid]) return;
-        visited[node.__uid] = true;
-        walk(objs[node.__uid]);
-        return;
-      }
-      if (typeof node.endpointAddr !== 'undefined' && typeof node.action !== 'undefined') {
-        inspectRule(node);
-        return;
-      }
-      if (Array.isArray(node)) {
-        for (var i = 0; i < node.length; i++) walk(node[i]);
-        return;
-      }
-      var keys = Object.keys(node);
-      for (var j = 0; j < keys.length; j++) {
-        if (keys[j] === '$class' || keys[j] === 'csInfo') continue;
-        walk(node[keys[j]]);
-      }
-    }
-    if (rules.$top && rules.$top.root) walk(rules.$top.root);
-    res.claudeClashPortsBlocked = Object.keys(clashBlockedSet).sort();
-  }
-}
-JSON.stringify(res);
-"#;
-
-    let Ok(mut child) = Command::new("/usr/bin/osascript")
-        .args(["-l", "JavaScript", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return status;
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(JXA_LULU_INSPECT.as_bytes());
-    }
-    let Ok(out) = child.wait_with_output() else {
-        return status;
-    };
-    if !out.status.success() {
-        return status;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    let Ok(v) = serde_json::from_str::<Value>(raw.trim()) else {
-        return status;
-    };
-
-    status.lulu_prefs_readable = v.get("prefsReadable").and_then(|x| x.as_bool()).unwrap_or(false);
-    status.lulu_rules_readable = v.get("rulesReadable").and_then(|x| x.as_bool()).unwrap_or(false);
-    status.lulu_disabled = v.get("disabled").and_then(|x| x.as_bool());
-    status.lulu_passive_mode = v.get("passiveMode").and_then(|x| x.as_bool());
-    status.claude_public_blocked = v
-        .get("claudePublicBlocked")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    status.claude_loopback_allowed = v
-        .get("claudeLoopbackAllowed")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    status.claude_clash_ports_blocked = v
-        .get("claudeClashPortsBlocked")
-        .and_then(|x| x.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-    status.claude_desktop_blocked = v
-        .get("claudeDesktopBlocked")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    status.singbox_rules_present = v
-        .get("singboxRulesPresent")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    if let Ok(mut g) = lock.lock() {
-        *g = Some(CachedLuluPlistInfo {
-            stamps,
-            lulu_prefs_readable: status.lulu_prefs_readable,
-            lulu_rules_readable: status.lulu_rules_readable,
-            lulu_disabled: status.lulu_disabled,
-            lulu_passive_mode: status.lulu_passive_mode,
-            claude_public_blocked: status.claude_public_blocked,
-            claude_loopback_allowed: status.claude_loopback_allowed,
-            claude_clash_ports_blocked: status.claude_clash_ports_blocked.clone(),
-            claude_desktop_blocked: status.claude_desktop_blocked,
-            singbox_rules_present: status.singbox_rules_present,
-        });
-    }
-    status
 }
 
 fn check_launch_guards(
@@ -600,7 +301,7 @@ pub fn detect_shadowed_claude_paths() -> Vec<String> {
     found
 }
 
-/// Detect regular local proxy ONLY for public GitHub / Chrome downloads (sing-box / LuLu / Chrome).
+/// Detect regular local proxy ONLY for public GitHub / Chrome downloads (sing-box / Chrome).
 /// STRICTLY excludes claude-hub's own residential sing-box ports so expensive residential IP
 /// bandwidth is NEVER burned by bulk software downloads!
 pub fn detect_github_download_proxy(_state: &AppState) -> Option<String> {
@@ -816,14 +517,15 @@ fn xml_escape(s: &str) -> String {
 }
 
 /// Safe onboarding order for a clean Mac:
-/// Inspects real live state of EVERY dependent component (sing-box, LuLu/Little Snitch + live rules.plist +
-/// preferences.plist, Claude CLI + shadowed brew/npm copies + Claude.app, Shell PATH, Unified Shim,
-/// Browsers, Magpie live listening, Shell/System Proxy & MCP, Docker/OrbStack, LaunchAgent).
+/// Inspects real live state of EVERY dependent component (sing-box, L2 pf guard, L3 Clash guard,
+/// L4 sing-box sandbox, browser broker, Claude CLI + shadowed brew/npm copies + Claude.app,
+/// Shell PATH, Unified Shim, Browsers, Magpie live listening, Shell/System Proxy & MCP,
+/// Docker/OrbStack, LaunchAgent).
 pub fn run_preflight(state: &AppState) -> PreflightReport {
     let mut items = Vec::new();
     let legacy_info = inspect_legacy_environment();
     let anthropic_proxy = detect_anthropic_proxy(state);
-    let fw = inspect_firewall_live_status();
+    let claude_desktop_installed = find_app_bundle(&["Claude.app"]).is_some();
     let legacy_nodes_remaining = count_unimported_legacy_nodes(&state.nodes);
     let clash_port = detect_clash_local();
     let local_proxy_apps = detect_local_proxy_apps();
@@ -892,20 +594,6 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
     let browser_broker_loaded = crate::accounts::browser_broker_loaded();
     items.push(build_browser_broker_item(browser_broker_loaded));
 
-    // Legacy compatibility fields (LuLu is no longer required or displayed in preflight items)
-    let lulu_installed = fw.lulu_app_installed;
-    let lulu_extension_active = fw.extension_active && fw.lulu_disabled != Some(true);
-    let lulu_rules_generated = fw.rules_template_generated;
-    let lulu_rules_active = if fw.extension_kind.as_deref() == Some("little_snitch") {
-        true
-    } else {
-        fw.claude_public_blocked
-    };
-    let lulu_rules_hardened = fw.claude_public_blocked
-        && fw.claude_loopback_allowed
-        && !fw.claude_clash_ports_blocked.is_empty()
-        && (!fw.claude_desktop_installed || fw.claude_desktop_blocked);
-
     // 4. Claude Code CLI (native binary + version + shadowed brew/npm warnings)
     let real_claude_bin = resolve_real_claude_bin();
     let claude_cli_version = real_claude_bin
@@ -914,7 +602,7 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
     let claude_cli_installed = real_claude_bin.is_some();
     if let Some(ref bin) = real_claude_bin {
         let ver = claude_cli_version.as_deref().unwrap_or("已安装");
-        let desktop_note = if fw.claude_desktop_installed {
+        let desktop_note = if claude_desktop_installed {
             "；⚠️ 检测到桌面版 Claude.app（不受 L1 垫片沙箱约束，请勿用于登录或建议卸载，L2 pf / L3 Clash 会阻断其直连 Anthropic）"
         } else {
             ""
@@ -938,7 +626,7 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
             items.push(PreflightItem {
                 id: "claude_cli".into(),
                 title: "Claude Code 原生 CLI".into(),
-                status: if fw.claude_desktop_installed {
+                status: if claude_desktop_installed {
                     CheckStatus::Warning
                 } else {
                     CheckStatus::Ok
@@ -1322,18 +1010,12 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
         has_chromium_browser,
         has_adspower,
         has_isolated_browser,
-        lulu_installed: lulu_installed || fw.little_snitch_installed,
-        lulu_extension_active,
         claude_cli_installed,
         shim_installed,
         shell_path_ready,
         singbox_ready,
-        lulu_rules_generated,
-        lulu_rules_active,
-        lulu_rules_hardened,
         unguarded_shell_count: guards.unguarded_shell_count,
         legacy_nodes_remaining,
-        firewall: fw,
         pf_guard,
         clash_guard,
         browser_broker_loaded,
@@ -1715,192 +1397,6 @@ pub async fn install_singbox_binary(download_proxy: Option<&str>) -> Result<Acti
     })
 }
 
-/// Automatically download official signed LuLu DMG from Objective-See GitHub Releases,
-/// auto-reusing our built-in sing-box proxy when Clash is not installed (zero-Clash!),
-/// strictly verify Apple Team ID (VBG97UB4TA), and install to /Applications via argv-safe AppleScript.
-pub async fn install_lulu_app(
-    state: &AppState,
-    download_proxy: Option<&str>,
-) -> Result<ActionFeedback, String> {
-    if let Some(existing) = lulu_app_path() {
-        let _ = Command::new("open").args(["-a", "LuLu"]).spawn();
-        return Ok(ActionFeedback {
-            ok: true,
-            message: format!("LuLu 已安装在 {}", existing.display()),
-            detail: None,
-        });
-    }
-
-    ensure_hub_dirs()?;
-    let eff_proxy = download_proxy
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| detect_github_download_proxy(state));
-    let client = build_http_client(eff_proxy.as_deref(), 180)?;
-
-    let release: Value = client
-        .get("https://api.github.com/repos/objective-see/LuLu/releases/latest")
-        .send()
-        .await
-        .map_err(|e| {
-            if eff_proxy.is_none() {
-                format!(
-                    "直连 GitHub 下载 LuLu 失败（本机未检测到 Clash）。请先在第 1 步粘贴你的代理节点并测通线路，软件将自动通过你的线路下载 LuLu，无需安装 Clash！({e})"
-                )
-            } else {
-                format!("获取 LuLu 最新版本失败: {e}")
-            }
-        })?
-        .error_for_status()
-        .map_err(|e| format!("GitHub API 错误: {e}"))?
-        .json()
-        .await
-        .map_err(|e| format!("解析 LuLu release 失败: {e}"))?;
-
-    let tag = release
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("latest")
-        .to_string();
-
-    let dmg_url = release
-        .get("assets")
-        .and_then(|a| a.as_array())
-        .and_then(|assets| {
-            assets.iter().find_map(|item| {
-                let name = item.get("name")?.as_str()?;
-                if name.ends_with(".dmg") {
-                    item.get("browser_download_url")?.as_str().map(String::from)
-                } else {
-                    None
-                }
-            })
-        })
-        .ok_or_else(|| format!("未在 LuLu {tag} Release 找到 .dmg 文件"))?;
-
-    let safe_url = validate_github_asset_url(&dmg_url)?;
-
-    let dmg_bytes = client
-        .get(safe_url)
-        .send()
-        .await
-        .map_err(|e| format!("下载 LuLu DMG 失败: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("下载 LuLu HTTP 错误: {e}"))?
-        .bytes()
-        .await
-        .map_err(|e| format!("读取 LuLu DMG 失败: {e}"))?;
-
-    // Stage DMG & mount point inside 0o700 hub runtime dir (not shared /tmp)
-    let work_id = Uuid::new_v4().to_string();
-    let dmg_path = hub_root().join("runtime").join(format!("LuLu-{work_id}.dmg"));
-    let mount_point = hub_root().join("runtime").join(format!("LuLu-mnt-{work_id}"));
-    atomic_write(&dmg_path, &dmg_bytes, 0o600)?;
-    fs::create_dir_all(&mount_point).map_err(|e| format!("创建挂载目录失败: {e}"))?;
-    let _ = fs::set_permissions(&mount_point, fs::Permissions::from_mode(0o700));
-
-    let attach = Command::new("hdiutil")
-        .args([
-            "attach",
-            "-readonly",
-            "-nobrowse",
-            "-noautoopen",
-            "-quiet",
-            "-mountpoint",
-        ])
-        .arg(&mount_point)
-        .arg(&dmg_path)
-        .output()
-        .map_err(|e| format!("挂载 DMG 失败: {e}"))?;
-
-    if !attach.status.success() {
-        let _ = fs::remove_file(&dmg_path);
-        let _ = fs::remove_dir_all(&mount_point);
-        return Err(format!(
-            "挂载 LuLu DMG 失败: {}",
-            String::from_utf8_lossy(&attach.stderr).trim()
-        ));
-    }
-
-    let src_app = mount_point.join("LuLu.app");
-    if !src_app.is_dir() {
-        let _ = Command::new("hdiutil")
-            .args(["detach", "-quiet", "-force"])
-            .arg(&mount_point)
-            .output();
-        let _ = fs::remove_file(&dmg_path);
-        let _ = fs::remove_dir_all(&mount_point);
-        return Err("挂载的 DMG 中未找到 LuLu.app".to_string());
-    }
-
-    // Strict Apple code signature + Objective-See Team ID (VBG97UB4TA) verification!
-    let requirement = format!(
-        "anchor apple generic and certificate leaf[subject.OU] = \"{OBJECTIVE_SEE_TEAM_ID}\""
-    );
-    let verify = Command::new("codesign")
-        .args(["--verify", "--deep", "--strict", "-R", &requirement])
-        .arg(&src_app)
-        .output();
-    let sig_ok = verify.map(|o| o.status.success()).unwrap_or(false);
-    if !sig_ok {
-        let _ = Command::new("hdiutil")
-            .args(["detach", "-quiet", "-force"])
-            .arg(&mount_point)
-            .output();
-        let _ = fs::remove_file(&dmg_path);
-        let _ = fs::remove_dir_all(&mount_point);
-        return Err(format!(
-            "LuLu.app 代码签名或 Objective-See Team ID ({OBJECTIVE_SEE_TEAM_ID}) 校验未通过，已终止安装！"
-        ));
-    }
-
-    // Copy into /Applications (try direct ditto first; fallback to argv-safe AppleScript admin prompt)
-    let direct = Command::new("ditto")
-        .arg(&src_app)
-        .arg("/Applications/LuLu.app")
-        .output();
-
-    let installed = match direct {
-        Ok(o) if o.status.success() && Path::new("/Applications/LuLu.app").is_dir() => true,
-        _ => {
-            let mut child = Command::new("/usr/bin/osascript")
-                .args(["-", &src_app.to_string_lossy()])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("拉起管理员授权弹窗失败: {e}"))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                let script = "on run argv\nset srcPath to quoted form of (item 1 of argv)\ndo shell script \"rm -rf /Applications/LuLu.app && ditto \" & srcPath & \" /Applications/LuLu.app\" with administrator privileges\nend run\n";
-                let _ = stdin.write_all(script.as_bytes());
-            }
-            let osa = child
-                .wait_with_output()
-                .map_err(|e| format!("等待管理员授权失败: {e}"))?;
-            osa.status.success() && Path::new("/Applications/LuLu.app").is_dir()
-        }
-    };
-
-    let _ = Command::new("hdiutil")
-        .args(["detach", "-quiet", "-force"])
-        .arg(&mount_point)
-        .output();
-    let _ = fs::remove_file(&dmg_path);
-    let _ = fs::remove_dir_all(&mount_point);
-
-    if !installed {
-        return Err("安装 LuLu 到 /Applications 未完成（可能取消了系统授权弹窗）".to_string());
-    }
-
-    let _ = Command::new("open").args(["-a", "LuLu"]).spawn();
-
-    Ok(ActionFeedback {
-        ok: true,
-        message: format!("LuLu ({tag}) 已通过 Team ID 签名校验并安装成功！"),
-        detail: Some("已自动拉起 LuLu，请在系统设置中开启网络扩展，随后导入防泄漏规则文件。".into()),
-    })
-}
-
 /// Automatically download official Google Chrome Universal DMG (via built-in sing-box or direct),
 /// strictly verify Google Apple Team ID (EQHXZ8M8AV), and install to /Applications/Google Chrome.app.
 pub async fn install_chrome_app(
@@ -2123,341 +1619,6 @@ pub fn stop_legacy_docker_proxy() -> Result<ActionFeedback, String> {
     })
 }
 
-pub fn open_lulu_and_privacy_settings() -> Result<ActionFeedback, String> {
-    let _ = Command::new("open").args(["-a", "LuLu"]).spawn();
-    let opened_modern = Command::new("open")
-        .arg("x-apple.systempreferences:com.apple.LoginItems-Settings.extension")
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !opened_modern {
-        let _ = Command::new("open")
-            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy")
-            .spawn();
-    }
-    Ok(ActionFeedback {
-        ok: true,
-        message: "已打开 LuLu 与系统设置扩展授权页".into(),
-        detail: Some(
-            "macOS 15/26 请在「通用 → 登录项与扩展 → 端点安全扩展」开启 LuLu；旧版系统请在「隐私与安全性」点击允许，完成后回本窗口点重新检测。".into(),
-        ),
-    })
-}
-
-fn read_verified_codesign(bin: &Path) -> Result<(String, Vec<String>), String> {
-    let cs_out = Command::new("codesign")
-        .args(["-dvv"])
-        .arg(bin)
-        .output()
-        .map_err(|e| format!("读取代码签名失败 {}: {e}", bin.display()))?;
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&cs_out.stdout),
-        String::from_utf8_lossy(&cs_out.stderr)
-    );
-    let cs_id = combined
-        .lines()
-        .find_map(|l| l.strip_prefix("Identifier=").map(|s| s.trim().to_string()))
-        .unwrap_or_default();
-    // Filter out "(unavailable)" or any parenthesized placeholder so we NEVER emit a dead LuLu rule!
-    let auths: Vec<String> = combined
-        .lines()
-        .filter_map(|l| l.strip_prefix("Authority=").map(|s| s.trim().to_string()))
-        .filter(|a| !a.is_empty() && !a.starts_with('('))
-        .collect();
-
-    if cs_id.is_empty() || auths.is_empty() || !auths[0].starts_with("Developer ID Application:") {
-        return Err(format!(
-            "无法验证 {} 的有效 Apple Developer ID 代码签名（Identifier='{}', Authorities={:?}）。拒绝生成失效的 LuLu 规则！请确认文件完整并在正常登录会话中重试。",
-            bin.display(),
-            cs_id,
-            auths
-        ));
-    }
-    Ok((cs_id, auths))
-}
-
-fn make_lulu_rule(
-    key: &str,
-    path: &Path,
-    name: &str,
-    cs_info: &Option<Value>,
-    addr: &str,
-    port: &str,
-    scope: u8,
-    action: u8,
-    now: &str,
-) -> Value {
-    let mut obj = json!({
-        "key": key,
-        "uuid": Uuid::new_v4().to_string().to_uppercase(),
-        "path": path.to_string_lossy(),
-        "name": name,
-        "endpointAddr": addr,
-        "endpointPort": port,
-        "isEndpointAddrRegex": 0,
-        "type": 3,
-        "isDisabled": 0,
-        "scope": scope,
-        "action": action,
-        "creation": now
-    });
-    if let (Some(map), Some(cs)) = (obj.as_object_mut(), cs_info.clone()) {
-        map.insert("csInfo".into(), cs);
-    }
-    obj
-}
-
-/// Generate hardened LuLu rules (optional extra layer; protection comes from L1/L2/L3):
-/// 1. `claude` CLI (code-signed): BLOCK common local Clash/airport ports (7897/7890/6152/1080/1087),
-///    ALLOW only the exact managed loopback ports (accounts / Magpie bindings / sign-in slot), BLOCK `*:*`.
-/// 2. `/Applications/Claude.app`, all `Claude Helper*.app`, and `ShipIt` (if present): BLOCK `*:*` (zero Desktop leak!).
-/// 3. Managed `sing-box` binary (if present & nodes configured): ALLOW ONLY configured node `(server, port)`
-///    + detour `127.0.0.1:<detour_port>`, then BLOCK `*:*` (zero blanket `*:*` allow!).
-pub fn generate_lulu_rules(state: &AppState, reveal_in_finder: bool) -> Result<ActionFeedback, String> {
-    ensure_hub_dirs()?;
-    let claude_bin = resolve_real_claude_bin()
-        .ok_or_else(|| "未找到 Claude Code 原生可执行文件，请先安装 Claude Code。".to_string())?;
-
-    let (cs_id, auths) = read_verified_codesign(&claude_bin)?;
-    let key = format!("{}:{}", cs_id, auths[0]);
-    let cs_info = Some(json!({
-        "signatureIdentifier": cs_id,
-        "signatureAuthorities": auths,
-        "signatureSigner": 3,
-        "signatureStatus": 0
-    }));
-    let now = Utc::now().format("%Y-%m-%dT%H:%M:%S+0000").to_string();
-
-    let mut rules_map = Map::new();
-
-    // 1. Claude Code CLI rules (block well-known local proxy ports + any active scutil system proxy port!)
-    let mut blocked_ports: Vec<String> = BLOCKED_LOCAL_PROXY_PORTS
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    if let Some(sys_port) = extract_localhost_port_from_scutil() {
-        let managed_ports: Vec<u16> = state
-            .accounts
-            .iter()
-            .filter_map(|a| a.local_port)
-            .collect();
-        let magpie_port = detect_magpie()
-            .1
-            .and_then(|u| Url::parse(&u).ok().and_then(|p| p.port_or_known_default()));
-        if !managed_ports.contains(&sys_port) && magpie_port != Some(sys_port) {
-            let ps = sys_port.to_string();
-            if !blocked_ports.contains(&ps) {
-                blocked_ports.push(ps);
-            }
-        }
-    }
-
-    // Exact managed loopback ports only (never `127.0.0.1:*`): account ports, Magpie binding ports,
-    // Magpie sign-in slot port and Magpie's own local gateway port.
-    let mut allowed_ports: Vec<u16> = state.accounts.iter().filter_map(|a| a.local_port).collect();
-    allowed_ports.extend(state.magpie_bindings.iter().filter_map(|b| b.local_port));
-    if let Some(slot) = state.magpie_signin_slot.as_ref() {
-        allowed_ports.push(slot.local_port);
-    }
-    allowed_ports.extend(crate::singbox::split_ports(state));
-    if let Some(mp) = detect_magpie()
-        .1
-        .and_then(|u| Url::parse(&u).ok().and_then(|p| p.port_or_known_default()))
-    {
-        allowed_ports.push(mp);
-    }
-    allowed_ports.retain(|p| {
-        *p > 0
-            && !guard_spec::KNOWN_LOCAL_PROXY_PORTS.contains(p)
-            && !blocked_ports.contains(&p.to_string())
-    });
-    allowed_ports.sort_unstable();
-    allowed_ports.dedup();
-
-    let mut claude_rules = Vec::new();
-    for bad_port in &blocked_ports {
-        claude_rules.push(make_lulu_rule(
-            &key,
-            &claude_bin,
-            "claude",
-            &cs_info,
-            "127.0.0.1",
-            bad_port,
-            1,
-            0,
-            &now,
-        ));
-    }
-    for ok_port in &allowed_ports {
-        claude_rules.push(make_lulu_rule(
-            &key,
-            &claude_bin,
-            "claude",
-            &cs_info,
-            "127.0.0.1",
-            &ok_port.to_string(),
-            1,
-            1,
-            &now,
-        ));
-    }
-    claude_rules.push(make_lulu_rule(
-        &key,
-        &claude_bin,
-        "claude",
-        &cs_info,
-        "*",
-        "*",
-        0,
-        0,
-        &now,
-    ));
-    rules_map.insert(key, Value::Array(claude_rules));
-
-    // 2. Lock down Claude Desktop / Helpers / ShipIt if installed in /Applications or ~/Applications
-    if let Some(desktop_app) = find_app_bundle(&["Claude.app"]) {
-        let desktop_binaries = [
-            ("Contents/MacOS/Claude", "Claude"),
-            (
-                "Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper",
-                "Claude Helper",
-            ),
-            (
-                "Contents/Frameworks/Claude Helper (Renderer).app/Contents/MacOS/Claude Helper (Renderer)",
-                "Claude Helper (Renderer)",
-            ),
-            (
-                "Contents/Frameworks/Claude Helper (GPU).app/Contents/MacOS/Claude Helper (GPU)",
-                "Claude Helper (GPU)",
-            ),
-            (
-                "Contents/Frameworks/Claude Helper (Plugin).app/Contents/MacOS/Claude Helper (Plugin)",
-                "Claude Helper (Plugin)",
-            ),
-            (
-                "Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt",
-                "ShipIt",
-            ),
-        ];
-        for (rel, label) in desktop_binaries {
-            let p = desktop_app.join(rel);
-            if p.is_file() {
-                if let Ok((d_id, d_auths)) = read_verified_codesign(&p) {
-                    let d_key = format!("{}:{}", d_id, d_auths[0]);
-                    let d_cs = Some(json!({
-                        "signatureIdentifier": d_id,
-                        "signatureAuthorities": d_auths,
-                        "signatureSigner": 3,
-                        "signatureStatus": 0
-                    }));
-                    rules_map.insert(
-                        d_key.clone(),
-                        json!([make_lulu_rule(
-                            &d_key, &p, label, &d_cs, "*", "*", 0, 0, &now
-                        )]),
-                    );
-                }
-            }
-        }
-    }
-
-    // 3. Strictly scoped sing-box allowlist (ONLY configured node endpoints + detour loopback, then BLOCK *:*)
-    if let Some(sb_bin) = find_singbox_binary() {
-        if !state.nodes.is_empty() {
-            let sb_key = sb_bin.to_string_lossy().to_string();
-            let mut sb_rules = Vec::new();
-            let mut seen_endpoints: std::collections::HashSet<(String, String)> =
-                std::collections::HashSet::new();
-
-            for node in &state.nodes {
-                let ep = (node.server.clone(), node.server_port.to_string());
-                if seen_endpoints.insert(ep.clone()) {
-                    sb_rules.push(make_lulu_rule(
-                        &sb_key,
-                        &sb_bin,
-                        "sing-box",
-                        &None,
-                        &ep.0,
-                        &ep.1,
-                        1,
-                        1,
-                        &now,
-                    ));
-                }
-                if node.detour_enabled {
-                    let dep = (node.detour_host.clone(), node.detour_port.to_string());
-                    if seen_endpoints.insert(dep.clone()) {
-                        sb_rules.push(make_lulu_rule(
-                            &sb_key,
-                            &sb_bin,
-                            "sing-box",
-                            &None,
-                            &dep.0,
-                            &dep.1,
-                            1,
-                            1,
-                            &now,
-                        ));
-                    }
-                }
-            }
-            // Block everything else from sing-box so even a config bug cannot leak directly to Anthropic!
-            sb_rules.push(make_lulu_rule(
-                &sb_key,
-                &sb_bin,
-                "sing-box",
-                &None,
-                "*",
-                "*",
-                0,
-                0,
-                &now,
-            ));
-            rules_map.insert(sb_key, Value::Array(sb_rules));
-        }
-    }
-
-    let rules = Value::Object(rules_map);
-    let out_path = lulu_rules_path();
-    let bytes = serde_json::to_vec_pretty(&rules).map_err(|e| e.to_string())?;
-    atomic_write(&out_path, &bytes, 0o600)?;
-
-    let _ = Command::new("sh")
-        .args(["-c", "printf '%s' \"$1\" | pbcopy", "--"])
-        .arg(&out_path)
-        .output();
-
-    if reveal_in_finder {
-        let _ = Command::new("open").args(["-R"]).arg(&out_path).spawn();
-    }
-
-    Ok(ActionFeedback {
-        ok: true,
-        message: "已按代码签名生成加固版 LuLu 防泄漏规则，路径已复制到剪贴板".into(),
-        detail: Some(format!(
-            "文件位置：{}。请在顶部菜单栏点 LuLu → Rules → 菜单栏 Rules → Import，按 ⌘+⇧+G 粘贴路径导入（注意：以后新增新节点 IP 后请重新生成并导入规则）。",
-            out_path.display()
-        )),
-    })
-}
-
-pub fn copy_lulu_rules_path(state: &AppState) -> Result<ActionFeedback, String> {
-    let out_path = lulu_rules_path();
-    if !out_path.is_file() {
-        generate_lulu_rules(state, false)?;
-    }
-    let _ = Command::new("sh")
-        .args(["-c", "printf '%s' \"$1\" | pbcopy", "--"])
-        .arg(&out_path)
-        .output();
-    Ok(ActionFeedback {
-        ok: true,
-        message: "已复制规则文件路径到剪贴板".into(),
-        detail: Some(out_path.to_string_lossy().to_string()),
-    })
-}
-
 /// Hard-gated Claude Code installer: NEVER hits claude.ai directly or via shared Clash (7897/7890)!
 /// Requires a residential node port held by the hub sing-box (see `detect_anthropic_proxy`),
 /// runs in scrubbed env with upper+lower proxy vars, `-q --noproxy ''`, and all telemetry disabled.
@@ -2496,7 +1657,7 @@ pub fn install_claude_cli_in_terminal(state: &AppState) -> Result<ActionFeedback
         message: format!(
             "已打开终端，经住宅节点代理 ({proxy}) 安装 Claude Code（消耗住宅流量，约 340 MB）"
         ),
-        detail: Some("全程已禁用遥测并屏蔽本地环境变量干扰。安装完成后回本界面点「重新检测」，随后立即生成并导入 LuLu 规则！".into()),
+        detail: Some("全程已禁用遥测并屏蔽本地环境变量干扰。安装完成后回本界面点「重新检测」，确认全局垫片与内置护栏已就绪。".into()),
     })
 }
 
@@ -5498,13 +4659,8 @@ mod tests {
     use crate::models::{default_checker_sites, AppState};
 
     #[test]
-    #[ignore = "requires local macOS host environment (LuLu / installed apps)"]
+    #[ignore = "requires local macOS host environment (installed apps / pf guard)"]
     fn live_firewall_and_preflight_smoke() {
-        let fw = inspect_firewall_live_status();
-        // If LuLu rules.plist exists on this Mac, parser must succeed without panicking
-        if Path::new("/Library/Objective-See/LuLu/rules.plist").is_file() {
-            assert!(fw.lulu_rules_readable, "LuLu rules.plist should be readable");
-        }
         let state = AppState {
             version: 1,
             default_account_id: "magpie".into(),

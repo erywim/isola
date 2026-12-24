@@ -1573,7 +1573,7 @@ fn classify_mcp_entry(
         transport: typ.to_string(),
         target,
         risk: "medium".to_string(),
-        reason: "本地子进程 MCP：LuLu 规则仅锁死 claude 主程序，不会锁死 npx/node/python 子进程；若该 MCP 自行联网且忽略 HTTP_PROXY 可能暴露真实 IP。".to_string(),
+        reason: "本地子进程 MCP：若脱离 L1 沙箱垫片运行或自行连接非 Anthropic 域名，不受 L2 pf / L3 Clash 拦截且可能忽略 HTTP_PROXY 暴露真实 IP。".to_string(),
     }
 }
 
@@ -2563,7 +2563,7 @@ apply_common_antitelemetry
 
 if [[ "$PROFILE_KIND" == "magpie" ]]; then
   # Frontend Magpie sessions only talk to loopback Magpie (ANTHROPIC_BASE_URL pinned below,
-  # all external egress sinkholed to 127.0.0.1:9 + LuLu *:* Block). Do NOT reject normal
+  # all external egress sinkholed to 127.0.0.1:9 + L1/L2/L3 kernel guards). Do NOT reject normal
   # frontend CLI flags such as --setting-sources=user,project,local passed by IDEs / frontends
   # when invoking Magpie models; Claude official account backends are strictly isolated above.
 
@@ -2815,8 +2815,7 @@ mod tests {
         assert!(String::from_utf8_lossy(&out_tui.stderr)
             .contains("尚未在 Isola 绑定独享 IP 节点"));
 
-        // 5. Bound Magpie dir whose sing-box port is NOT listening MUST fail closed
-        //    (and when LuLu IS active on this Mac, stderr MUST reach the port check — proving require_lulu_active passed!)
+        // 5. Bound Magpie dir whose sing-box port is NOT listening MUST fail closed.
         fs::write(
             fake_hub.join("runtime/magpie-bindings/dir-1122334455667788.sh"),
             "MB_ID='mb-1'\nMB_NAME='al***e@example.com'\nMB_NODE_BOUND='1'\nMB_PORT='19999'\nMB_TZ='America/Los_Angeles'\n",

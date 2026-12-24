@@ -16,11 +16,10 @@ use crate::accounts::{
 };
 use crate::commands::{auto_reload_if_running, auto_reload_singbox_if_running};
 use crate::installer::{
-    apply_and_restart_clash_guard, apply_clash_guard, copy_lulu_rules_path, detect_magpie,
-    fix_shell_path, generate_lulu_rules, install_chrome_app, install_claude_cli_in_terminal,
-    install_global_shim, install_lulu_app, install_pf_guard, install_singbox_binary,
-    open_app_management_settings, open_external_url, open_login_items_settings,
-    open_lulu_and_privacy_settings, restore_previous_shim, reveal_current_app_in_finder,
+    apply_and_restart_clash_guard, apply_clash_guard, detect_magpie, fix_shell_path,
+    install_chrome_app, install_claude_cli_in_terminal, install_global_shim, install_pf_guard,
+    install_singbox_binary, open_app_management_settings, open_external_url,
+    open_login_items_settings, restore_previous_shim, reveal_current_app_in_finder,
     run_full_diagnostics, set_autostart_launch_agent, stop_legacy_docker_proxy,
     uninstall_pf_guard, verify_firewall_ready_for_launch,
 };
@@ -477,7 +476,6 @@ pub async fn execute_preflight_action(
     let singbox = Arc::clone(&mgr.singbox);
     match action_id.as_str() {
         "install_singbox" => install_singbox_binary(clean_proxy.as_deref()).await,
-        "install_lulu" => install_lulu_app(&snapshot, clean_proxy.as_deref()).await,
         "install_chrome" => install_chrome_app(&snapshot, clean_proxy.as_deref()).await,
         "reload_singbox_sandbox" => start_or_reload_engine_inner(&mgr).await.map(|_| ActionFeedback {
             ok: true,
@@ -485,9 +483,6 @@ pub async fn execute_preflight_action(
             detail: None,
         }),
         _ => tokio::task::spawn_blocking(move || match action_id.as_str() {
-            "open_lulu_activation" => open_lulu_and_privacy_settings(),
-            "generate_and_reveal_lulu_rules" => generate_lulu_rules(&snapshot, true),
-            "copy_lulu_rules_path" => copy_lulu_rules_path(&snapshot),
             "install_claude_cli" => install_claude_cli_in_terminal(&snapshot),
             "fix_shell_path" => fix_shell_path(),
             "isolate_shell_proxies" => isolate_shell_proxy_lines(),

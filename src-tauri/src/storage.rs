@@ -71,10 +71,6 @@ pub fn traffic_stats_path() -> PathBuf {
     hub_root().join("traffic-stats.json")
 }
 
-pub fn lulu_rules_path() -> PathBuf {
-    hub_root().join("lulu").join("lulu-rules.json")
-}
-
 pub fn shim_bin_path() -> PathBuf {
     hub_root().join("bin").join("claude-hub-shim")
 }
@@ -117,7 +113,6 @@ pub fn ensure_hub_dirs() -> Result<(), String> {
         "runtime/profiles",
         "runtime/open-shim",
         "runtime/magpie-open-shim",
-        "lulu",
         "accounts",
         "service-accounts",
         "slots",

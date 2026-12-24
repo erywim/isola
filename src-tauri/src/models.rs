@@ -835,37 +835,6 @@ pub struct LegacyImportResult {
     pub skipped_duplicates: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct FirewallLiveStatus {
-    pub lulu_app_installed: bool,
-    pub little_snitch_installed: bool,
-    pub extension_active: bool,
-    /// "lulu" | "little_snitch" | null
-    pub extension_kind: Option<String>,
-    pub lulu_prefs_readable: bool,
-    pub lulu_disabled: Option<bool>,
-    pub lulu_passive_mode: Option<bool>,
-    pub lulu_rules_readable: bool,
-    /// Active (non-disabled) `*:* Block` rule for com.anthropic.claude-code in LuLu rules.plist
-    pub claude_public_blocked: bool,
-    /// Active (non-disabled) `127.0.0.1` Allow rule for com.anthropic.claude-code in LuLu rules.plist
-    pub claude_loopback_allowed: bool,
-    /// Local proxy ports (e.g. 7897, 7890) explicitly blocked for claude in live LuLu rules.plist
-    #[serde(default)]
-    pub claude_clash_ports_blocked: Vec<String>,
-    /// Whether `/Applications/Claude.app` or `~/Applications/Claude.app` exists on this Mac
-    pub claude_desktop_installed: bool,
-    /// Whether an active `*:* Block` rule exists for Claude Desktop in live LuLu rules.plist
-    pub claude_desktop_blocked: bool,
-    /// Whether live LuLu rules.plist contains rules for sing-box
-    pub singbox_rules_present: bool,
-    /// Whether our managed `lulu-rules.json` file exists
-    pub rules_template_generated: bool,
-    /// Whether legacy `~/claude-proxy/lulu-rules.json` exists
-    pub legacy_rules_file_exists: bool,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreflightReport {
@@ -889,18 +858,12 @@ pub struct PreflightReport {
     pub has_chromium_browser: bool,
     pub has_adspower: bool,
     pub has_isolated_browser: bool,
-    pub lulu_installed: bool,
-    pub lulu_extension_active: bool,
     pub claude_cli_installed: bool,
     pub shim_installed: bool,
     pub shell_path_ready: bool,
     pub singbox_ready: bool,
-    pub lulu_rules_generated: bool,
-    pub lulu_rules_active: bool,
-    pub lulu_rules_hardened: bool,
     pub unguarded_shell_count: usize,
     pub legacy_nodes_remaining: usize,
-    pub firewall: FirewallLiveStatus,
     /// L2 root pf guard live status.
     #[serde(default)]
     pub pf_guard: PfGuardStatus,
