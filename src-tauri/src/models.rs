@@ -422,27 +422,61 @@ pub struct AppState {
 impl ProxyNode {
     /// Strip sensitive proxy credentials before returning across Tauri IPC to the WebView.
     pub fn redacted(&self) -> Self {
-        let mut cloned = self.clone();
-        cloned.raw_link = String::new();
-        cloned.outbound_json = Value::Null;
-        cloned
+        Self {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            protocol: self.protocol.clone(),
+            server: self.server.clone(),
+            server_port: self.server_port,
+            raw_link: String::new(),
+            outbound_json: Value::Null,
+            detour_enabled: self.detour_enabled,
+            detour_host: self.detour_host.clone(),
+            detour_port: self.detour_port,
+            local_socks_enabled: self.local_socks_enabled,
+            local_socks_port: self.local_socks_port,
+            last_probe: self.last_probe.clone(),
+            created_at: self.created_at.clone(),
+            updated_at: self.updated_at.clone(),
+        }
     }
 }
 
 impl AppState {
     pub fn redacted_for_ui(&self) -> Self {
-        let mut cloned = self.clone();
-        cloned.nodes = self.nodes.iter().map(ProxyNode::redacted).collect();
-        for b in &mut cloned.magpie_bindings {
-            b.email = crate::magpie_bridge::mask_email(&b.email);
+        Self {
+            version: self.version,
+            default_account_id: self.default_account_id.clone(),
+            auto_start_engine: self.auto_start_engine,
+            nodes: self.nodes.iter().map(ProxyNode::redacted).collect(),
+            accounts: self.accounts.clone(),
+            checker_sites: self.checker_sites.clone(),
+            magpie_bindings: self
+                .magpie_bindings
+                .iter()
+                .map(|b| {
+                    let mut c = b.clone();
+                    c.email = crate::magpie_bridge::mask_email(&b.email);
+                    c
+                })
+                .collect(),
+            magpie_auto_guard: self.magpie_auto_guard,
+            magpie_signin_slot: self.magpie_signin_slot.clone(),
+            service_accounts: self.service_accounts.clone(),
+            antigravity: self.antigravity.clone(),
+            hardware_slots: self
+                .hardware_slots
+                .iter()
+                .map(|s| {
+                    let mut c = s.clone();
+                    c.gateway_key = String::new();
+                    if let Some(ref em) = s.source_magpie_email {
+                        c.source_magpie_email = Some(crate::magpie_bridge::mask_email(em));
+                    }
+                    c
+                })
+                .collect(),
         }
-        for s in &mut cloned.hardware_slots {
-            s.gateway_key = String::new();
-            if let Some(ref em) = s.source_magpie_email {
-                s.source_magpie_email = Some(crate::magpie_bridge::mask_email(em));
-            }
-        }
-        cloned
     }
 }
 
@@ -745,6 +779,18 @@ pub struct EngineStatus {
     pub monitor_last_sweep_at: Option<i64>,
     #[serde(default)]
     pub monitor_interval_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupPermissions {
+    pub autostart_installed: bool,
+    pub autostart_loaded: bool,
+    pub autostart_disabled_by_system: bool,
+    pub app_management_granted: bool,
+    pub app_management_needs_restart: bool,
+    pub app_management_state: String,
+    pub app_bundle_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1140,4 +1186,16 @@ pub struct HardwareSlotsOverview {
     pub host_magpie_installed: bool,
     pub host_magpie_running: bool,
     pub checked_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareSlotDownloadProgress {
+    pub component: String,
+    pub label: String,
+    pub route: String,
+    pub stage: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub speed_bytes_per_sec: u64,
 }

@@ -2,7 +2,9 @@ use base64::Engine;
 use chrono::Utc;
 use percent_encoding::percent_decode_str;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 use url::Url;
 use uuid::Uuid;
 
@@ -37,37 +39,52 @@ fn is_inet_aton_numeric_label(label: &str) -> bool {
     label.chars().all(|c| c.is_ascii_digit())
 }
 
+#[inline]
+fn normalize_host<'a>(host: &'a str) -> Cow<'a, str> {
+    let trimmed = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
+    }
+}
+
+#[inline]
+fn matches_domain_or_subdomain(h: &str, suffix: &str) -> bool {
+    h == suffix
+        || (h.len() > suffix.len()
+            && h.as_bytes()[h.len() - suffix.len() - 1] == b'.'
+            && h.ends_with(suffix))
+}
+
 /// Hosts like `127.1`, `2130706433`, `0x7f000001`, `0177.0.0.1`, `1.2.3.4.5` are resolved by
 /// `getaddrinfo`/`inet_aton` (or rejected) in surprising ways — never trust them as public servers.
 fn is_non_canonical_ipv4_spelling(h: &str) -> bool {
-    let labels: Vec<&str> = h.split('.').collect();
-    if labels.iter().all(|l| is_inet_aton_numeric_label(l)) {
+    if h.split('.').all(is_inet_aton_numeric_label) {
         // Only a canonical dotted-quad (no leading zeros, each octet <= 255) is acceptable.
         return h.parse::<std::net::Ipv4Addr>().is_err();
     }
     false
 }
 
-pub fn is_private_or_local_host(host: &str) -> bool {
-    let h = host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+fn is_private_or_local_normalized(h: &str) -> bool {
     if h.is_empty() {
         return true;
     }
     if LOCAL_NAME_SUFFIXES
         .iter()
-        .any(|s| h == *s || h.ends_with(&format!(".{s}")))
+        .any(|s| matches_domain_or_subdomain(h, s))
     {
         return true;
     }
     if let Ok(ip) = h.parse::<std::net::IpAddr>() {
         return is_private_ip(ip);
     }
-    if is_non_canonical_ipv4_spelling(&h) {
+    if is_non_canonical_ipv4_spelling(h) {
         return true;
     }
     // Single-label names (e.g. `router`, `nas`) only resolve via LAN search domains / mDNS.
@@ -77,24 +94,48 @@ pub fn is_private_or_local_host(host: &str) -> bool {
     false
 }
 
-fn cidr_contains(cidr: &str, ip: std::net::IpAddr) -> bool {
-    let Some((net, len)) = cidr.split_once('/') else {
-        return false;
-    };
-    let Ok(len) = len.parse::<u32>() else {
-        return false;
-    };
-    match (net.parse::<std::net::IpAddr>(), ip) {
-        (Ok(std::net::IpAddr::V4(n)), std::net::IpAddr::V4(a)) if len <= 32 => {
-            let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
-            (u32::from(n) & mask) == (u32::from(a) & mask)
+pub fn is_private_or_local_host(host: &str) -> bool {
+    let h = normalize_host(host);
+    is_private_or_local_normalized(&h)
+}
+
+struct ParsedAnthropicCidrs {
+    v4: Vec<(u32, u32)>,
+    v6: Vec<(u128, u128)>,
+}
+
+fn parsed_anthropic_cidrs() -> &'static ParsedAnthropicCidrs {
+    static CIDRS: OnceLock<ParsedAnthropicCidrs> = OnceLock::new();
+    CIDRS.get_or_init(|| {
+        use crate::guard_spec::{ANTHROPIC_BLOCK_V4, ANTHROPIC_BLOCK_V6};
+        let mut v4 = Vec::with_capacity(ANTHROPIC_BLOCK_V4.len());
+        let mut v6 = Vec::with_capacity(ANTHROPIC_BLOCK_V6.len());
+        for cidr in ANTHROPIC_BLOCK_V4 {
+            if let Some((net, len_s)) = cidr.split_once('/') {
+                if let (Ok(std::net::IpAddr::V4(n)), Ok(len)) =
+                    (net.parse::<std::net::IpAddr>(), len_s.parse::<u32>())
+                {
+                    if len <= 32 {
+                        let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
+                        v4.push((u32::from(n) & mask, mask));
+                    }
+                }
+            }
         }
-        (Ok(std::net::IpAddr::V6(n)), std::net::IpAddr::V6(a)) if len <= 128 => {
-            let mask = if len == 0 { 0 } else { u128::MAX << (128 - len) };
-            (u128::from(n) & mask) == (u128::from(a) & mask)
+        for cidr in ANTHROPIC_BLOCK_V6 {
+            if let Some((net, len_s)) = cidr.split_once('/') {
+                if let (Ok(std::net::IpAddr::V6(n)), Ok(len)) =
+                    (net.parse::<std::net::IpAddr>(), len_s.parse::<u32>())
+                {
+                    if len <= 128 {
+                        let mask = if len == 0 { 0 } else { u128::MAX << (128 - len) };
+                        v6.push((u128::from(n) & mask, mask));
+                    }
+                }
+            }
         }
-        _ => false,
-    }
+        ParsedAnthropicCidrs { v4, v6 }
+    })
 }
 
 /// `true` when `host` is (a subdomain of) a Claude/Anthropic domain in
@@ -102,16 +143,11 @@ fn cidr_contains(cidr: &str, ip: std::net::IpAddr) -> bool {
 /// (IPv4-mapped IPv6 included). No DNS lookup. A proxy node must never point at these:
 /// sing-box would dial Anthropic straight from this Mac.
 pub fn is_anthropic_host(host: &str) -> bool {
-    use crate::guard_spec::{ANTHROPIC_BLOCK_V4, ANTHROPIC_BLOCK_V6, CLAUDE_REJECT_DOMAINS};
-    let h = host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    use crate::guard_spec::CLAUDE_REJECT_DOMAINS;
+    let h = normalize_host(host);
     if CLAUDE_REJECT_DOMAINS
         .iter()
-        .any(|d| h == *d || h.ends_with(&format!(".{d}")))
+        .any(|d| matches_domain_or_subdomain(&h, d))
     {
         return true;
     }
@@ -125,10 +161,17 @@ pub fn is_anthropic_host(host: &str) -> bool {
             .unwrap_or(std::net::IpAddr::V6(v6)),
         v4 => v4,
     };
-    ANTHROPIC_BLOCK_V4
-        .iter()
-        .chain(ANTHROPIC_BLOCK_V6.iter())
-        .any(|c| cidr_contains(c, ip))
+    let cidrs = parsed_anthropic_cidrs();
+    match ip {
+        std::net::IpAddr::V4(a) => {
+            let bits = u32::from(a);
+            cidrs.v4.iter().any(|&(net, mask)| (bits & mask) == net)
+        }
+        std::net::IpAddr::V6(a) => {
+            let bits = u128::from(a);
+            cidrs.v6.iter().any(|&(net, mask)| (bits & mask) == net)
+        }
+    }
 }
 
 pub fn is_private_ip(ip: std::net::IpAddr) -> bool {
@@ -192,60 +235,60 @@ fn resolved_addr_is_private(ip: std::net::IpAddr) -> bool {
     is_private_ip(ip)
 }
 
-fn resolve_cache() -> &'static std::sync::Mutex<HashMap<String, (std::time::Instant, bool)>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (std::time::Instant, bool)>>> =
-        std::sync::OnceLock::new();
+fn resolve_cache(
+) -> &'static std::sync::Mutex<HashMap<String, (std::time::Instant, std::time::Duration, bool)>> {
+    static CACHE: OnceLock<
+        std::sync::Mutex<HashMap<String, (std::time::Instant, std::time::Duration, bool)>>,
+    > = OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
 /// DNS-rebinding guard: `true` if ANY address `host` resolves to is loopback/LAN/reserved.
 /// IP literals are classified directly (no lookup). Resolution failure/timeout => `false`
 /// (sing-box cannot dial it either; the config stays fail-closed). Results are cached for 5 min
-/// and lookups are bounded to ~2.5s so status polling never hangs on a dead resolver.
+/// (negative/timeout results for 60s) and lookups are bounded to ~2.5s so status polling never hangs.
 pub fn resolves_to_private(host: &str, port: u16) -> bool {
     use std::net::ToSocketAddrs;
-    let h = host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let h = normalize_host(host);
     if h.is_empty() {
         return true;
     }
     if let Ok(ip) = h.parse::<std::net::IpAddr>() {
         return is_private_ip(ip);
     }
-    if is_private_or_local_host(&h) {
+    if is_private_or_local_normalized(&h) {
         return true;
     }
-    let key = format!("{h}:{port}");
-    let ttl = std::time::Duration::from_secs(300);
+    // DNS A/AAAA resolution is independent of port — key by normalized hostname only.
     if let Ok(cache) = resolve_cache().lock() {
-        if let Some((at, verdict)) = cache.get(&key) {
+        if let Some(&(at, ttl, verdict)) = cache.get(h.as_ref()) {
             if at.elapsed() < ttl {
-                return *verdict;
+                return verdict;
             }
         }
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    let lookup_host = h.clone();
+    let lookup_host = h.into_owned();
+    let thread_host = lookup_host.clone();
     std::thread::spawn(move || {
-        let res = (lookup_host.as_str(), port)
+        let res = (thread_host.as_str(), port)
             .to_socket_addrs()
             .map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>());
         let _ = tx.send(res);
     });
-    let verdict = match rx.recv_timeout(std::time::Duration::from_millis(2500)) {
-        Ok(Ok(addrs)) => {
-            let v = addrs.into_iter().any(resolved_addr_is_private);
-            if let Ok(mut cache) = resolve_cache().lock() {
-                cache.insert(key, (std::time::Instant::now(), v));
-            }
-            v
-        }
-        _ => false,
+    let (verdict, entry_ttl) = match rx.recv_timeout(std::time::Duration::from_millis(2500)) {
+        Ok(Ok(addrs)) => (
+            addrs.into_iter().any(resolved_addr_is_private),
+            std::time::Duration::from_secs(300),
+        ),
+        _ => (false, std::time::Duration::from_secs(60)),
     };
+    if let Ok(mut cache) = resolve_cache().lock() {
+        if cache.len() > 512 {
+            cache.retain(|_, (at, ttl, _)| at.elapsed() < *ttl);
+        }
+        cache.insert(lookup_host, (std::time::Instant::now(), entry_ttl, verdict));
+    }
     verdict
 }
 
@@ -255,26 +298,22 @@ fn is_ip_literal(host: &str) -> bool {
 }
 
 fn decode_b64_flexible(input: &str) -> Result<String, String> {
-    let cleaned: String = input
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .map(|c| match c {
-            '-' => '+',
-            '_' => '/',
+    let mut cleaned = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        cleaned.push(match b {
+            b'-' => b'+',
+            b'_' => b'/',
             other => other,
-        })
-        .collect();
-    let rem = cleaned.len() % 4;
-    if rem == 1 {
+        });
+    }
+    if cleaned.len() % 4 == 1 {
         return Err("Base64 长度无效".to_string());
     }
-    let padded = match rem {
-        2 => format!("{cleaned}=="),
-        3 => format!("{cleaned}="),
-        _ => cleaned,
-    };
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(padded)
+    let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(&cleaned)
         .map_err(|e| format!("Base64 解码失败: {e}"))?;
     String::from_utf8(bytes).map_err(|e| format!("VMess JSON 非法 UTF-8: {e}"))
 }
@@ -1126,20 +1165,26 @@ fn parse_delimited_proxy_line(raw: &str) -> Result<ProxyNode, String> {
     Err("仅支持 vless://、vmess://、http://、socks5://、curl --proxy ... 或 IP:端口:用户名:密码".to_string())
 }
 
+#[inline]
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
 pub fn parse_link(raw: &str) -> Result<ProxyNode, String> {
     let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("vless://") {
+    if starts_with_ignore_ascii_case(trimmed, "vless://") {
         parse_vless(trimmed)
-    } else if lower.starts_with("vmess://") {
+    } else if starts_with_ignore_ascii_case(trimmed, "vmess://") {
         parse_vmess(trimmed)
-    } else if lower.starts_with("curl ") || lower.starts_with("curl\t") {
+    } else if starts_with_ignore_ascii_case(trimmed, "curl ")
+        || starts_with_ignore_ascii_case(trimmed, "curl\t")
+    {
         parse_curl_proxy_command(trimmed)
-    } else if lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("socks5://")
-        || lower.starts_with("socks5h://")
-        || lower.starts_with("socks://")
+    } else if starts_with_ignore_ascii_case(trimmed, "http://")
+        || starts_with_ignore_ascii_case(trimmed, "https://")
+        || starts_with_ignore_ascii_case(trimmed, "socks5://")
+        || starts_with_ignore_ascii_case(trimmed, "socks5h://")
+        || starts_with_ignore_ascii_case(trimmed, "socks://")
     {
         parse_http_or_socks_url(trimmed, None, None, None)
     } else {
@@ -1147,9 +1192,27 @@ pub fn parse_link(raw: &str) -> Result<ProxyNode, String> {
     }
 }
 
+/// Extract candidate `(host, port)` from a raw link cheaply so batch imports can warm DNS concurrently.
+fn extract_candidate_host_for_dns(line: &str) -> Option<(String, u16)> {
+    if starts_with_ignore_ascii_case(line, "vless://")
+        || starts_with_ignore_ascii_case(line, "http://")
+        || starts_with_ignore_ascii_case(line, "https://")
+        || starts_with_ignore_ascii_case(line, "socks5://")
+        || starts_with_ignore_ascii_case(line, "socks5h://")
+        || starts_with_ignore_ascii_case(line, "socks://")
+    {
+        let u = Url::parse(line).ok()?;
+        let host = u.host_str()?.to_string();
+        if !is_ip_literal(&host) {
+            return Some((host, u.port().unwrap_or(443)));
+        }
+    }
+    None
+}
+
 pub fn parse_links_batch(text: &str) -> (Vec<ProxyNode>, Vec<String>) {
     // Join backslash line continuations (e.g. multi-line `curl \` commands) before splitting lines
-    let mut logical_lines: Vec<(usize, String)> = Vec::new();
+    let mut logical_lines: Vec<(usize, Cow<'_, str>)> = Vec::new();
     let mut acc = String::new();
     let mut start_line = 1usize;
     for (idx, raw_line) in text.lines().enumerate() {
@@ -1161,25 +1224,56 @@ pub fn parse_links_batch(text: &str) -> (Vec<ProxyNode>, Vec<String>) {
         if let Some(without_slash) = trimmed_end.strip_suffix('\\') {
             acc.push_str(without_slash.trim());
             acc.push(' ');
+        } else if acc.is_empty() {
+            let t = raw_line.trim();
+            if !t.is_empty() && !t.starts_with('#') {
+                logical_lines.push((line_no, Cow::Borrowed(t)));
+            }
         } else {
-            if acc.is_empty() {
-                logical_lines.push((line_no, raw_line.trim().to_string()));
-            } else {
-                acc.push_str(raw_line.trim());
-                logical_lines.push((start_line, std::mem::take(&mut acc)));
+            acc.push_str(raw_line.trim());
+            let joined = std::mem::take(&mut acc);
+            let t = joined.trim();
+            if !t.is_empty() && !t.starts_with('#') {
+                logical_lines.push((start_line, Cow::Owned(t.to_string())));
             }
         }
     }
     if !acc.trim().is_empty() {
-        logical_lines.push((start_line, acc.trim().to_string()));
+        let t = acc.trim();
+        if !t.starts_with('#') {
+            logical_lines.push((start_line, Cow::Owned(t.to_string())));
+        }
     }
 
-    let mut nodes = Vec::new();
+    // Pre-warm DNS resolution in parallel for distinct domain hosts in multi-link batches.
+    if logical_lines.len() >= 2 {
+        let mut unique_hosts: Vec<(String, u16)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for (_, line) in &logical_lines {
+            if let Some((host, port)) = extract_candidate_host_for_dns(line) {
+                let norm = normalize_host(&host).into_owned();
+                if seen.insert(norm.clone()) {
+                    unique_hosts.push((norm, port));
+                }
+            }
+        }
+        if unique_hosts.len() >= 2 {
+            let chunk_size = ((unique_hosts.len() + 15) / 16).max(1);
+            std::thread::scope(|scope| {
+                for chunk in unique_hosts.chunks(chunk_size) {
+                    scope.spawn(move || {
+                        for (host, port) in chunk {
+                            let _ = resolves_to_private(host, *port);
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    let mut nodes = Vec::with_capacity(logical_lines.len());
     let mut errors = Vec::new();
     for (line_no, trimmed) in logical_lines {
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
         match parse_link(&trimmed) {
             Ok(node) => nodes.push(node),
             Err(err) => errors.push(format!("第 {} 行: {}", line_no, err)),

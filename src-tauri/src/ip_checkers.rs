@@ -11,21 +11,6 @@ use crate::singbox::{restricted_region_name, trust_score_label};
 
 const NEUTRAL_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-fn json_str(v: &Value, ptr: &str) -> Option<String> {
-    match v.pointer(ptr) {
-        Some(Value::String(s)) => {
-            let t = s.trim();
-            if t.is_empty() {
-                None
-            } else {
-                Some(t.to_string())
-            }
-        }
-        Some(Value::Number(n)) => Some(n.to_string()),
-        _ => None,
-    }
-}
-
 /// Convert `NetCoffeeCheckResult` into a normalized `IpProviderResult` for unified multi-source aggregation.
 pub fn netcoffee_to_provider_result(
     nc: &NetCoffeeCheckResult,
@@ -85,33 +70,49 @@ pub fn netcoffee_to_provider_result(
     }
 }
 
+#[inline]
+fn field_str(obj: Option<&Value>, key: &str) -> Option<String> {
+    obj?.get(key)?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+#[inline]
+fn normalize_asn(raw: String) -> String {
+    if raw.len() >= 2 && raw.as_bytes()[..2].eq_ignore_ascii_case(b"AS") {
+        raw.to_ascii_uppercase()
+    } else {
+        format!("AS{raw}")
+    }
+}
+
 /// Parse `https://api.ipquery.io/{ip}?format=json` into normalized `IpProviderResult`.
 pub fn parse_ipquery_response(ip: &str, v: &Value, latency_ms: Option<u64>) -> IpProviderResult {
-    let is_datacenter = v.pointer("/risk/is_datacenter").and_then(|x| x.as_bool());
-    let is_vpn = v.pointer("/risk/is_vpn").and_then(|x| x.as_bool());
-    let is_proxy = v.pointer("/risk/is_proxy").and_then(|x| x.as_bool());
-    let is_tor = v.pointer("/risk/is_tor").and_then(|x| x.as_bool());
-    let is_mobile = v.pointer("/risk/is_mobile").and_then(|x| x.as_bool());
+    let risk = v.get("risk");
+    let location = v.get("location");
+    let isp = v.get("isp");
+
+    let is_datacenter = risk.and_then(|r| r.get("is_datacenter")).and_then(|x| x.as_bool());
+    let is_vpn = risk.and_then(|r| r.get("is_vpn")).and_then(|x| x.as_bool());
+    let is_proxy = risk.and_then(|r| r.get("is_proxy")).and_then(|x| x.as_bool());
+    let is_tor = risk.and_then(|r| r.get("is_tor")).and_then(|x| x.as_bool());
+    let is_mobile = risk.and_then(|r| r.get("is_mobile")).and_then(|x| x.as_bool());
     let is_residential = is_datacenter.map(|dc| !dc);
 
-    let raw_risk = v
-        .pointer("/risk/risk_score")
+    let raw_risk = risk
+        .and_then(|r| r.get("risk_score"))
         .and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f.round() as u64)))
         .map(|n| n.min(100) as u32);
 
-    let country = json_str(v, "/location/country");
-    let country_code = json_str(v, "/location/country_code").map(|c| c.to_ascii_uppercase());
-    let region = json_str(v, "/location/state");
-    let city = json_str(v, "/location/city");
-    let timezone = json_str(v, "/location/timezone");
-    let asn = json_str(v, "/isp/asn").map(|raw| {
-        if raw.to_ascii_uppercase().starts_with("AS") {
-            raw.to_ascii_uppercase()
-        } else {
-            format!("AS{raw}")
-        }
-    });
-    let org = json_str(v, "/isp/org").or_else(|| json_str(v, "/isp/isp"));
+    let country = field_str(location, "country");
+    let country_code = field_str(location, "country_code").map(|c| c.to_ascii_uppercase());
+    let region = field_str(location, "state");
+    let city = field_str(location, "city");
+    let timezone = field_str(location, "timezone");
+    let asn = field_str(isp, "asn").map(normalize_asn);
+    let org = field_str(isp, "org").or_else(|| field_str(isp, "isp"));
 
     let mut notes = Vec::new();
     if let Some(rr) = raw_risk {
@@ -252,19 +253,13 @@ pub fn parse_proxycheck_response(ip: &str, v: &Value, latency_ms: Option<u64>) -
         .and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f.round() as u64)))
         .map(|n| n.min(100) as u32);
 
-    let country = json_str(obj, "/country");
-    let country_code = json_str(obj, "/isocode").map(|c| c.to_ascii_uppercase());
-    let region = json_str(obj, "/region");
-    let city = json_str(obj, "/city");
-    let timezone = json_str(obj, "/timezone");
-    let asn = json_str(obj, "/asn").map(|raw| {
-        if raw.to_ascii_uppercase().starts_with("AS") {
-            raw.to_ascii_uppercase()
-        } else {
-            format!("AS{raw}")
-        }
-    });
-    let org = json_str(obj, "/provider").or_else(|| json_str(obj, "/organisation"));
+    let country = field_str(Some(obj), "country");
+    let country_code = field_str(Some(obj), "isocode").map(|c| c.to_ascii_uppercase());
+    let region = field_str(Some(obj), "region");
+    let city = field_str(Some(obj), "city");
+    let timezone = field_str(Some(obj), "timezone");
+    let asn = field_str(Some(obj), "asn").map(normalize_asn);
+    let org = field_str(Some(obj), "provider").or_else(|| field_str(Some(obj), "organisation"));
 
     let mut notes = Vec::new();
     if let Some(rr) = raw_risk {
@@ -362,17 +357,41 @@ pub async fn run_extra_risk_providers(
     client: &reqwest::Client,
     ip: &str,
 ) -> Vec<IpProviderResult> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
     let Ok(parsed_ip) = ip.trim().parse::<IpAddr>() else {
         return Vec::new();
     };
     let ip_str = parsed_ip.to_string();
 
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<IpProviderResult>)>>> =
+        OnceLock::new();
+    const CACHE_TTL: Duration = Duration::from_secs(300);
+
+    let lock = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = lock.lock() {
+        if let Some((at, results)) = g.get(&ip_str) {
+            if at.elapsed() < CACHE_TTL {
+                return results.clone();
+            }
+        }
+    }
+
     let (ipquery_res, proxycheck_res) = tokio::join!(
         fetch_ipquery(client, &ip_str),
         fetch_proxycheck(client, &ip_str),
     );
-
-    vec![ipquery_res, proxycheck_res]
+    let out = vec![ipquery_res, proxycheck_res];
+    if out.iter().all(|r| r.status == "ok") {
+        if let Ok(mut g) = lock.lock() {
+            if g.len() > 128 {
+                g.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
+            }
+            g.insert(ip_str, (Instant::now(), out.clone()));
+        }
+    }
+    out
 }
 
 async fn fetch_ipquery(client: &reqwest::Client, ip: &str) -> IpProviderResult {
@@ -383,7 +402,7 @@ async fn fetch_ipquery(client: &reqwest::Client, ip: &str) -> IpProviderResult {
         .header("Accept", "application/json")
         .header("Accept-Language", "en-US,en;q=0.9")
         .header("User-Agent", NEUTRAL_UA)
-        .timeout(Duration::from_secs(9))
+        .timeout(Duration::from_secs(6))
         .send()
         .await
     {
@@ -433,7 +452,7 @@ async fn fetch_proxycheck(client: &reqwest::Client, ip: &str) -> IpProviderResul
         .header("Accept", "application/json")
         .header("Accept-Language", "en-US,en;q=0.9")
         .header("User-Agent", NEUTRAL_UA)
-        .timeout(Duration::from_secs(9))
+        .timeout(Duration::from_secs(6))
         .send()
         .await
     {
@@ -481,27 +500,25 @@ pub async fn run_browserleaks_dns_check(
     client: &reqwest::Client,
     exit_is_restricted: bool,
 ) -> DnsLeakSourceResult {
-    let mut futs = Vec::new();
-    for _ in 0..3 {
-        let token = Uuid::new_v4().simple().to_string()[..12].to_string();
-        let url = format!("https://{token}.dns4.browserleaks.org/");
-        futs.push(async move {
-            let resp = client
-                .get(&url)
-                .header("Accept", "application/json")
-                .header("User-Agent", NEUTRAL_UA)
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await
-                .ok()?;
-            if !resp.status().is_success() {
-                return None;
-            }
-            resp.json::<Value>().await.ok()
-        });
-    }
+    let probe_one = || async {
+        let mut buf = [0u8; 32];
+        let hex = Uuid::new_v4().simple().encode_lower(&mut buf);
+        let url = format!("https://{}.dns4.browserleaks.org/", &hex[..12]);
+        let resp = client
+            .get(&url)
+            .header("Accept", "application/json")
+            .header("User-Agent", NEUTRAL_UA)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json::<Value>().await.ok()
+    };
 
-    let (r1, r2, r3) = tokio::join!(futs.remove(0), futs.remove(0), futs.remove(0));
+    let (r1, r2, r3) = tokio::join!(probe_one(), probe_one(), probe_one());
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut resolvers: Vec<(String, String, String)> = Vec::new();
