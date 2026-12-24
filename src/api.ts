@@ -51,6 +51,17 @@ export interface NotificationClickTarget {
   recommendedProxy?: string | null;
 }
 
+export interface ClashAutoSwitchEvent {
+  group: string;
+  oldLeaf: string;
+  newProxy: string;
+  recoveredCount: number;
+  nodeId: string;
+  port: number;
+  label: string;
+  latencyMs?: number | null;
+}
+
 export const api = {
   getState: () => dedupInFlight("get_state", () => invoke<AppState>("get_state")),
   getStartupPermissions: () =>

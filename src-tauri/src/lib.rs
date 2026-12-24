@@ -64,8 +64,9 @@ use crate::antigravity::{
     cleanup_deleted_service_account, get_service_account_chrome_pids,
     get_service_accounts_runtime_info, import_clash_antigravity_nodes_into_state,
     inspect_antigravity_clash_status, inspect_clash_detour_health, open_service_account_browser,
-    probe_clash_detour_live, remove_antigravity_clash_routing as remove_ag_clash,
-    restart_clash_verge_and_verify, run_antigravity_http_probe, sanitize_extra_process_names,
+    prepare_clash_detour_failover, probe_clash_detour_live,
+    remove_antigravity_clash_routing as remove_ag_clash, restart_clash_verge_and_verify,
+    run_antigravity_http_probe, sanitize_extra_process_names, select_clash_group_proxy,
     switch_clash_detour_to_healthy_node, sync_antigravity_clash_scripts_if_enabled,
     terminate_service_account_chrome,
 };
@@ -157,6 +158,8 @@ pub struct ManagedState {
     pub monitor_wake: Arc<(Mutex<bool>, Condvar)>,
     /// Per-node / Clash-detour last desktop notification state to prevent notification spam.
     pub monitor_last_notified: Mutex<HashMap<String, MonitorNotifyRecord>>,
+    /// Timestamp of the last automatic Clash detour failover attempt (anti-flapping cooldown).
+    pub last_clash_auto_failover: Mutex<Option<Instant>>,
     /// Pending click target from a native macOS notification (for cold-launch or pre-mount clicks).
     pub pending_notification_target: Mutex<Option<NotificationClickTarget>>,
     /// Live health summary line inside the macOS menu bar tray menu.
@@ -310,6 +313,75 @@ mod macos_notifications {
 
 const CLASH_DETOUR_NOTIFY_KEY: &str = "__clash_detour__";
 const NOTIFY_REMIND_INTERVAL: Duration = Duration::from_secs(600);
+const CLASH_FAILOVER_COOLDOWN_WHEN_DEAD: Duration = Duration::from_secs(15);
+const CLASH_FAILOVER_COOLDOWN_WHEN_ALIVE: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClashAutoSwitchEvent {
+    group: String,
+    old_leaf: String,
+    new_proxy: String,
+    recovered_count: usize,
+    node_id: String,
+    port: u16,
+    label: String,
+    latency_ms: Option<u64>,
+}
+
+fn should_attempt_clash_auto_failover(
+    clash_itself_bad: bool,
+    last_attempt: Option<Instant>,
+    now: Instant,
+) -> bool {
+    let cooldown = if clash_itself_bad {
+        CLASH_FAILOVER_COOLDOWN_WHEN_DEAD
+    } else {
+        CLASH_FAILOVER_COOLDOWN_WHEN_ALIVE
+    };
+    match last_attempt {
+        None => true,
+        Some(prev) => now.duration_since(prev) >= cooldown,
+    }
+}
+
+fn build_clash_auto_switched_notification(ev: &ClashAutoSwitchEvent) -> HealthNotificationDispatch {
+    let subtitle = if ev.recovered_count <= 1 {
+        format!(
+            "原节点「{}」异常 · {} (:{}) 已恢复",
+            ev.old_leaf, ev.label, ev.port
+        )
+    } else {
+        format!(
+            "原节点「{}」异常 · {} 等 {} 个通道已恢复",
+            ev.old_leaf, ev.label, ev.recovered_count
+        )
+    };
+    let lat = ev
+        .latency_ms
+        .map(|m| format!("（{}ms）", m))
+        .unwrap_or_default();
+    HealthNotificationDispatch {
+        identifier: "isola-clash-detour".to_string(),
+        title: format!("已自动切换 Clash 节点至「{}」", ev.new_proxy),
+        subtitle,
+        body: format!(
+            "代理组 {}：{} → {}{}，点击查看节点详情",
+            ev.group, ev.old_leaf, ev.new_proxy, lat
+        ),
+        target: NotificationClickTarget {
+            nonce: 0,
+            tab: "nodes".to_string(),
+            target_id: format!("node:{}", ev.node_id),
+            kind: "clash_switched".to_string(),
+            node_id: Some(ev.node_id.clone()),
+            port: Some(ev.port),
+            clash_leaf: Some(ev.new_proxy.clone()),
+            recommended_proxy: None,
+        },
+        urgent: false,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HealthNotificationDispatch {
@@ -707,7 +779,7 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
 
     // Run all distinct node HTTP-204 heartbeats CONCURRENTLY via async reqwest (tiny 40ms stagger,
     // zero `/usr/bin/curl` forks, 10x-20x faster when monitoring multiple nodes!).
-    let raw_results: Vec<(crate::models::ProxyNode, u16, String, Result<u64, String>)> =
+    let mut raw_results: Vec<(crate::models::ProxyNode, u16, String, Result<u64, String>)> =
         tauri::async_runtime::block_on(async move {
             let mut handles = Vec::with_capacity(targets.len());
             for (idx, (node, port, label, port_owned)) in targets.into_iter().enumerate() {
@@ -740,6 +812,177 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
         });
 
     let mut clash_live_checked: Option<crate::models::ClashDetourHealth> = None;
+    let mut auto_switch_event: Option<ClashAutoSwitchEvent> = None;
+    let mut auto_switched_clash_only_to: Option<String> = None;
+
+    // Immediate automatic Clash node failover: as soon as ANY Clash-detour proxy heartbeat fails,
+    // probe Clash detour live and switch immediately to a verified healthy candidate node.
+    let failed_detour_indices: Vec<usize> = raw_results
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (node, _, _, outcome))| {
+            if !node.detour_enabled {
+                return None;
+            }
+            let Err(err) = outcome else {
+                return None;
+            };
+            if err.starts_with("本地端口 ") || err.starts_with("本地 Clash 跳板端口 ") {
+                return None;
+            }
+            Some(idx)
+        })
+        .collect();
+
+    if !failed_detour_indices.is_empty() {
+        let now = Instant::now();
+        let last_attempt = mgr
+            .last_clash_auto_failover
+            .lock()
+            .ok()
+            .and_then(|g| *g);
+        let (mut cd, mut plan_opt) = prepare_clash_detour_failover(false);
+        let clash_itself_bad = cd.checked && !cd.ok && cd.clash_running;
+
+        if cd.clash_running
+            && should_attempt_clash_auto_failover(clash_itself_bad, last_attempt, now)
+        {
+            if !clash_itself_bad {
+                // Clash leaf answered gstatic.com, yet residential proxy handshake via Clash failed:
+                // refresh group delays so we can test up to 2 alternative fast Clash nodes.
+                let (refreshed_cd, refreshed_plan) = prepare_clash_detour_failover(true);
+                cd = refreshed_cd;
+                plan_opt = refreshed_plan;
+            }
+
+            if let Some(plan) = plan_opt {
+                if !plan.candidates.is_empty() {
+                    let max_tries = if clash_itself_bad { 3 } else { 2 };
+                    let sample_idx = failed_detour_indices[0];
+                    let sample_port = raw_results[sample_idx].1;
+                    let mut first_healthy_clash_cand: Option<String> = None;
+                    let mut verified_switch: Option<(String, u64)> = None;
+
+                    for (cand_name, _cand_delay) in plan.candidates.iter().take(max_tries) {
+                        match select_clash_group_proxy(
+                            &plan.selector_group,
+                            cand_name,
+                            Some(&plan.original_leaf),
+                        ) {
+                            Ok(after) if after.ok => {
+                                first_healthy_clash_cand
+                                    .get_or_insert_with(|| cand_name.clone());
+                                std::thread::sleep(Duration::from_millis(120));
+                                let retest = tauri::async_runtime::block_on(
+                                    run_lightweight_heartbeat_via_port_async(sample_port),
+                                );
+                                if let Ok(ms) = retest {
+                                    verified_switch = Some((cand_name.clone(), ms));
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if let Ok(mut g) = mgr.last_clash_auto_failover.lock() {
+                        *g = Some(Instant::now());
+                    }
+
+                    if let Some((new_proxy, sample_ms)) = verified_switch {
+                        raw_results[sample_idx].3 = Ok(sample_ms);
+
+                        // Immediately re-verify all other failed detour nodes over the newly selected Clash node.
+                        if failed_detour_indices.len() > 1 {
+                            let rest: Vec<(usize, u16)> = failed_detour_indices[1..]
+                                .iter()
+                                .map(|&i| (i, raw_results[i].1))
+                                .collect();
+                            let retested: Vec<(usize, Result<u64, String>)> =
+                                tauri::async_runtime::block_on(async move {
+                                    let mut handles = Vec::with_capacity(rest.len());
+                                    for (pos, (idx, port)) in rest.into_iter().enumerate() {
+                                        handles.push(tokio::spawn(async move {
+                                            if pos > 0 {
+                                                tokio::time::sleep(Duration::from_millis(
+                                                    (pos as u64) * 40,
+                                                ))
+                                                .await;
+                                            }
+                                            (idx, run_lightweight_heartbeat_via_port_async(port).await)
+                                        }));
+                                    }
+                                    let mut out = Vec::with_capacity(handles.len());
+                                    for h in handles {
+                                        if let Ok(item) = h.await {
+                                            out.push(item);
+                                        }
+                                    }
+                                    out
+                                });
+                            for (idx, res) in retested {
+                                raw_results[idx].3 = res;
+                            }
+                        }
+
+                        let recovered_count = failed_detour_indices
+                            .iter()
+                            .filter(|&&i| raw_results[i].3.is_ok())
+                            .count();
+                        clash_live_checked = Some(inspect_clash_detour_health());
+                        let (ref first_node, first_port, ref first_label, _) =
+                            raw_results[sample_idx];
+                        auto_switch_event = Some(ClashAutoSwitchEvent {
+                            group: plan.selector_group,
+                            old_leaf: if plan.original_leaf.is_empty() {
+                                plan.original_selection
+                            } else {
+                                plan.original_leaf
+                            },
+                            new_proxy,
+                            recovered_count,
+                            node_id: first_node.id.clone(),
+                            port: first_port,
+                            label: first_label.clone(),
+                            latency_ms: Some(sample_ms),
+                        });
+                    } else if !clash_itself_bad {
+                        // Original Clash node was healthy and switching Clash did not fix the residential proxy:
+                        // restore user's original Clash selection so we never disturb working Clash routing.
+                        let _ = select_clash_group_proxy(
+                            &plan.selector_group,
+                            &plan.original_selection,
+                            None,
+                        );
+                        clash_live_checked = Some(inspect_clash_detour_health());
+                    } else if let Some(healthy_cand) = first_healthy_clash_cand {
+                        // Original Clash node was dead: keep Clash switched onto a healthy node even though
+                        // the upstream residential proxy itself is also failing.
+                        let after = select_clash_group_proxy(
+                            &plan.selector_group,
+                            &healthy_cand,
+                            Some(&plan.original_leaf),
+                        )
+                        .unwrap_or_else(|_| inspect_clash_detour_health());
+                        clash_live_checked = Some(after);
+                        auto_switched_clash_only_to = Some(healthy_cand);
+                    } else {
+                        clash_live_checked = Some(cd);
+                    }
+                } else {
+                    if let Ok(mut g) = mgr.last_clash_auto_failover.lock() {
+                        *g = Some(Instant::now());
+                    }
+                    clash_live_checked = Some(cd);
+                }
+            } else {
+                clash_live_checked = Some(cd);
+            }
+        } else {
+            clash_live_checked = Some(cd);
+        }
+    }
+
     let mut notify_inputs: Vec<SweepNodeNotificationInput> = Vec::with_capacity(raw_results.len());
 
     for (node, port, label, raw_outcome) in raw_results {
@@ -765,6 +1008,11 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
                                 raw_err
                             )
                         }))
+                    } else if let Some(ref switched_to) = auto_switched_clash_only_to {
+                        Err(format!(
+                            "上游节点「{}」心跳超时/断连（已自动切换 Clash 至「{}」仍无法连通：{}）",
+                            node.name, switched_to, raw_err
+                        ))
                     } else {
                         Err(format!(
                             "上游节点「{}」心跳超时/断连（{}）",
@@ -802,16 +1050,41 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
         });
     }
 
-    let dispatches = if let Ok(mut n_map) = mgr.monitor_last_notified.lock() {
-        plan_health_notifications(
-            Instant::now(),
+    let mut dispatches = Vec::new();
+    if let Ok(mut n_map) = mgr.monitor_last_notified.lock() {
+        let now = Instant::now();
+        if let Some(ref sw) = auto_switch_event {
+            // Mark Clash detour and all recovered detour nodes healthy before planning any remaining alerts
+            // so we emit ONE clear "auto-switched" notification instead of duplicate drop/recovery banners.
+            n_map.insert(
+                CLASH_DETOUR_NOTIFY_KEY.to_string(),
+                MonitorNotifyRecord {
+                    ok: true,
+                    sent_at: now,
+                    clash_detour: false,
+                },
+            );
+            for input in &notify_inputs {
+                if input.detour_enabled && input.ok {
+                    n_map.insert(
+                        input.node_id.clone(),
+                        MonitorNotifyRecord {
+                            ok: true,
+                            sent_at: now,
+                            clash_detour: false,
+                        },
+                    );
+                }
+            }
+            dispatches.push(build_clash_auto_switched_notification(sw));
+        }
+        dispatches.extend(plan_health_notifications(
+            now,
             &mut n_map,
             &notify_inputs,
             clash_live_checked.as_ref(),
-        )
-    } else {
-        Vec::new()
-    };
+        ));
+    }
 
     for dispatch in dispatches {
         macos_notifications::send_health_notification(&dispatch);
@@ -821,6 +1094,9 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
     let eng = mgr.singbox.status(&snapshot);
     update_tray_health_indicator(app, &eng);
     let _ = app.emit("proxy-health-updated", &eng);
+    if let Some(ref sw) = auto_switch_event {
+        let _ = app.emit("clash-auto-switched", sw);
+    }
     eng
 }
 
@@ -1833,18 +2109,28 @@ async fn test_node_local_socks(
         return Err(msg);
     }
 
+    let mut clash_auto_switch_note: Option<String> = None;
     if detour_enabled {
         let cd = inspect_clash_detour_health();
         if cd.checked && !cd.ok {
-            mgr.singbox
-                .record_node_live_probe(&node_id, false, cd.detail.clone());
-            return Ok(ActionFeedback {
-                ok: false,
-                message: format!(
-                    "SOCKS5 127.0.0.1:{port} 无法连通：Clash 跳板当前节点异常"
-                ),
-                detail: cd.detail,
-            });
+            let switched = tokio::task::spawn_blocking(|| switch_clash_detour_to_healthy_node(None))
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+            if let Some(fb) = switched {
+                clash_auto_switch_note = Some(format!("{} · ", fb.message));
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            } else {
+                mgr.singbox
+                    .record_node_live_probe(&node_id, false, cd.detail.clone());
+                return Ok(ActionFeedback {
+                    ok: false,
+                    message: format!(
+                        "SOCKS5 127.0.0.1:{port} 无法连通：Clash 跳板当前节点异常且未找到可用备选节点"
+                    ),
+                    detail: cd.detail,
+                });
+            }
         }
     }
 
@@ -1874,6 +2160,7 @@ async fn test_node_local_socks(
             } else {
                 ""
             };
+            let clash_note = clash_auto_switch_note.as_deref().unwrap_or("");
             Ok(ActionFeedback {
                 ok: true,
                 message: format!(
@@ -1881,12 +2168,73 @@ async fn test_node_local_socks(
                     rep.exit_ip, rep.elapsed_ms
                 ),
                 detail: Some(format!(
-                    "{sync_note}Google {} ✓ · {anthropic_note} · 遥测拦截 ✓ · 本地地址 socks5://127.0.0.1:{port}（指纹浏览器选 SOCKS5，主机 127.0.0.1，端口 {port}，账密留空）",
+                    "{clash_note}{sync_note}Google {} ✓ · {anthropic_note} · 遥测拦截 ✓ · 本地地址 socks5://127.0.0.1:{port}（指纹浏览器选 SOCKS5，主机 127.0.0.1，端口 {port}，账密留空）",
                     rep.google_status
                 )),
             })
         }
         Err(first_err) => {
+            // If Clash detour is enabled and the probe failed, try switching Clash node immediately
+            // before concluding the residential proxy itself is broken.
+            if detour_enabled {
+                let failover = tokio::task::spawn_blocking(|| prepare_clash_detour_failover(true))
+                    .await
+                    .ok();
+                if let Some((cd_live, Some(plan))) = failover {
+                    let clash_bad = cd_live.checked && !cd_live.ok;
+                    let max_tries = if clash_bad { 3 } else { 2 };
+                    let mut recovered_via_clash = None;
+                    for (cand, _) in plan.candidates.iter().take(max_tries) {
+                        let grp = plan.selector_group.clone();
+                        let c = cand.clone();
+                        let old = plan.original_leaf.clone();
+                        let sw_ok = tokio::task::spawn_blocking(move || {
+                            select_clash_group_proxy(&grp, &c, Some(&old))
+                        })
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .is_some_and(|after| after.ok);
+                        if !sw_ok {
+                            continue;
+                        }
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        if let Ok(rep) = run_strict_socks5_live_probe(port).await {
+                            recovered_via_clash = Some((cand.clone(), rep));
+                            break;
+                        }
+                    }
+                    if let Some((new_proxy, rep)) = recovered_via_clash {
+                        mgr.singbox.record_node_live_probe(&node_id, true, None);
+                        let anthropic_note = if rep.anthropic_status == 403 {
+                            "Anthropic 403(⚠️风控)".to_string()
+                        } else {
+                            format!("Anthropic {} ✓", rep.anthropic_status)
+                        };
+                        return Ok(ActionFeedback {
+                            ok: true,
+                            message: format!(
+                                "已自动切换 Clash 至「{new_proxy}」·「{node_name}」实测通过 · 出口 IP {} ({}ms)",
+                                rep.exit_ip, rep.elapsed_ms
+                            ),
+                            detail: Some(format!(
+                                "代理组 {}：{} → {} · Google {} ✓ · {anthropic_note} · 遥测拦截 ✓ · 本地地址 socks5://127.0.0.1:{port}",
+                                plan.selector_group,
+                                plan.original_leaf,
+                                new_proxy,
+                                rep.google_status
+                            )),
+                        });
+                    } else if !clash_bad {
+                        let grp = plan.selector_group.clone();
+                        let orig = plan.original_selection.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            select_clash_group_proxy(&grp, &orig, None)
+                        })
+                        .await;
+                    }
+                }
+            }
             // Self-heal: if this residential node is still configured as HTTP upstream (e.g. Webshare HTTP CONNECT
             // resetting HTTPS/Cloudflare connections with EOF), test SOCKS5 with the SAME strict 4-way probe,
             // persist onto the fresh node, reload sing-box loudly, and re-verify on the ACTUAL live port!
@@ -2153,6 +2501,42 @@ async fn probe_node(
 
     let mut result = probe_node_ephemeral(&node).await?;
     let mut upgraded_to_socks = false;
+
+    // Self-heal Clash detour failure during manual node speedtest: if the node routes via Clash
+    // and probe failed because the Clash leaf is offline/incompatible, immediately switch Clash
+    // to a verified healthy candidate and re-probe.
+    if node.detour_enabled && !result.ok && result.exit_ip.is_none() {
+        let failover = tokio::task::spawn_blocking(|| prepare_clash_detour_failover(false))
+            .await
+            .ok();
+        if let Some((cd_live, Some(plan))) = failover {
+            let clash_bad = cd_live.checked && !cd_live.ok && cd_live.clash_running;
+            if clash_bad {
+                for (cand, _) in plan.candidates.iter().take(2) {
+                    let grp = plan.selector_group.clone();
+                    let c = cand.clone();
+                    let old = plan.original_leaf.clone();
+                    let sw_ok = tokio::task::spawn_blocking(move || {
+                        select_clash_group_proxy(&grp, &c, Some(&old))
+                    })
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .is_some_and(|after| after.ok);
+                    if !sw_ok {
+                        continue;
+                    }
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    if let Ok(reprobe) = probe_node_ephemeral(&node).await {
+                        if reprobe.ok || reprobe.exit_ip.is_some() {
+                            result = reprobe;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // Self-heal residential HTTP proxies (e.g. Webshare) whose HTTP CONNECT resets on Cloudflare/IPv6
     // domains (Anthropic / ip.net.coffee) while SOCKS5 on the exact same IP:port succeeds 100%!
@@ -5959,6 +6343,7 @@ pub fn run() {
         watchdog_alert: Mutex::new(None),
         monitor_wake: Arc::new((Mutex::new(false), Condvar::new())),
         monitor_last_notified: Mutex::new(HashMap::new()),
+        last_clash_auto_failover: Mutex::new(None),
         pending_notification_target: Mutex::new(None),
         tray_status_item: Mutex::new(None),
         main_window_revealed: AtomicBool::new(false),
@@ -6467,4 +6852,55 @@ mod tests {
         assert!(d3[1].urgent);
     }
 
+    #[test]
+    fn clash_auto_failover_cooldown_and_notification_payload() {
+        let t0 = Instant::now();
+        // First failure always attempts failover immediately
+        assert!(should_attempt_clash_auto_failover(true, None, t0));
+        assert!(should_attempt_clash_auto_failover(false, None, t0));
+
+        // When Clash leaf itself is dead, cooldown is 15s (immediate recovery without tight-looping)
+        assert!(!should_attempt_clash_auto_failover(
+            true,
+            Some(t0),
+            t0 + Duration::from_secs(10)
+        ));
+        assert!(should_attempt_clash_auto_failover(
+            true,
+            Some(t0),
+            t0 + Duration::from_secs(15)
+        ));
+
+        // When Clash leaf passed gstatic, cooldown is 60s to avoid flapping on a dead residential IP
+        assert!(!should_attempt_clash_auto_failover(
+            false,
+            Some(t0),
+            t0 + Duration::from_secs(30)
+        ));
+        assert!(should_attempt_clash_auto_failover(
+            false,
+            Some(t0),
+            t0 + Duration::from_secs(60)
+        ));
+
+        let ev = ClashAutoSwitchEvent {
+            group: "Proxies".into(),
+            old_leaf: "TW-07".into(),
+            new_proxy: "JP-01".into(),
+            recovered_count: 2,
+            node_id: "node-1".into(),
+            port: 18081,
+            label: "住宅节点 A".into(),
+            latency_ms: Some(112),
+        };
+        let notif = build_clash_auto_switched_notification(&ev);
+        assert_eq!(notif.identifier, "isola-clash-detour");
+        assert!(notif.title.contains("JP-01"));
+        assert!(notif.subtitle.contains("TW-07"));
+        assert!(notif.subtitle.contains("2 个通道"));
+        assert_eq!(notif.target.tab, "nodes");
+        assert_eq!(notif.target.target_id, "node:node-1");
+        assert_eq!(notif.target.kind, "clash_switched");
+        assert!(!notif.urgent);
+    }
 }

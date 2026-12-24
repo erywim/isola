@@ -20,7 +20,7 @@ import {
   XCircle,
 } from "lucide-react";
 import isolaIcon from "./assets/isola-icon.png";
-import { api, type NotificationClickTarget } from "./api";
+import { api, type ClashAutoSwitchEvent, type NotificationClickTarget } from "./api";
 import { AccountsView } from "./components/AccountsView";
 import { AntigravityView } from "./components/AntigravityView";
 import { DiagnosticsView } from "./components/DiagnosticsView";
@@ -1268,10 +1268,12 @@ export function App() {
     [commitEngine, handleJumpToResource, showToast, switchTab]
   );
 
-  // Route native macOS notification clicks (and cold-launch clicks) directly to the relevant Isola detail view
+  // Route native macOS notification clicks (and cold-launch clicks) directly to the relevant Isola detail view,
+  // and surface in-app toast feedback whenever the monitor auto-switches a dead Clash node.
   useEffect(() => {
     let disposed = false;
     let unlistenNotif: (() => void) | null = null;
+    let unlistenClashSwitch: (() => void) | null = null;
 
     void listen<NotificationClickTarget>("notification-clicked", (ev) => {
       if (!disposed && ev.payload) {
@@ -1280,6 +1282,25 @@ export function App() {
     }).then((fn) => {
       if (disposed) fn();
       else unlistenNotif = fn;
+    });
+
+    void listen<ClashAutoSwitchEvent>("clash-auto-switched", (ev) => {
+      if (!disposed && ev.payload) {
+        const sw = ev.payload;
+        const lat = sw.latencyMs ? ` (${sw.latencyMs}ms)` : "";
+        const scope =
+          sw.recoveredCount <= 1
+            ? `${sw.label} (:${sw.port}) 已恢复${lat}`
+            : `${sw.label} 等 ${sw.recoveredCount} 个通道已恢复${lat}`;
+        showToast(
+          true,
+          `已自动切换 Clash 节点：${sw.oldLeaf} → ${sw.newProxy}`,
+          `代理组 ${sw.group} · ${scope}`
+        );
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenClashSwitch = fn;
     });
 
     void api
@@ -1294,12 +1315,13 @@ export function App() {
     return () => {
       disposed = true;
       if (unlistenNotif) unlistenNotif();
+      if (unlistenClashSwitch) unlistenClashSwitch();
       if (clashBannerFlashTimerRef.current !== null) {
         window.clearTimeout(clashBannerFlashTimerRef.current);
         clashBannerFlashTimerRef.current = null;
       }
     };
-  }, [handleNotificationClick]);
+  }, [handleNotificationClick, showToast]);
 
   const focusNodeRequest = useMemo(() => {
     if (focusRequest?.tab === "nodes" && focusRequest.targetId.startsWith("node:")) {
