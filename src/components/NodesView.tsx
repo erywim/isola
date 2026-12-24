@@ -1610,7 +1610,6 @@ export const NodesView: React.FC<Props> = React.memo(({
                 <div
                   data-focus-target={`node:${node.id}`}
                   className="group px-4 py-3 flex flex-wrap items-center justify-between gap-3 hover:bg-black/[0.015] transition-colors"
-                  style={{ contentVisibility: "auto", containIntrinsicSize: "auto 96px" }}
                 >
                 {/* Left: Identity, Clash Relay & Local SOCKS5 */}
                 <div className="min-w-0 flex-1 space-y-1">
