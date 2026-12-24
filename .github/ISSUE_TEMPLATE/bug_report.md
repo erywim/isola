@@ -28,7 +28,6 @@ What actually happened (please redact proxy passwords, UUIDs, tokens, emails, an
 - **Architecture**: Apple Silicon (`arm64`) / Intel (`x86_64`)
 - **Optional integrations enabled**:
   - [ ] Clash Verge Rev
-  - [ ] LuLu Firewall
   - [ ] L2 `pf` Guard
   - [ ] Antigravity Guard
   - [ ] Docker Hardware Isolation Slots

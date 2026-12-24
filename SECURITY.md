@@ -24,9 +24,9 @@ Isola follows a **fail-closed** model:
 - Local `sing-box` configs must never fall back to a `direct` outbound for protected accounts.
 - Sensitive proxy credentials (`password`, `uuid`, `token`, Clash API secrets) are redacted from IPC payloads sent to the frontend WebView and kept out of logs.
 - Optional privileged operations (such as installing the `pf` anchor daemon) are isolated to explicit user-triggered actions and validated against fixed constants in `src-tauri/src/guard_spec.rs`.
-- Third-party runtime binaries downloaded from inside the app (`sing-box`, `LuLu`) are fetched over HTTPS from official upstream releases and verified (checksum / Apple code signature where applicable).
+- Third-party runtime binaries downloaded from inside the app (`sing-box`, etc.) are fetched over HTTPS from official upstream releases and verified before installation.
 
 ## Out of Scope
 
-- Third-party vulnerabilities inside upstream tools (`sing-box`, Clash Verge / Mihomo, LuLu, Docker, Claude Code, Antigravity) — please report those directly to the respective upstream maintainers.
+- Third-party vulnerabilities inside upstream tools (`sing-box`, Clash Verge / Mihomo, Docker, Claude Code, Antigravity) — please report those directly to the respective upstream maintainers.
 - Issues requiring pre-existing arbitrary root code execution on the host machine.

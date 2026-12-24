@@ -12,7 +12,7 @@ Isola provides **one-account-per-dedicated-IP, fail-closed, zero-direct-leak** l
 
 ### 1. Multi-Layer Fail-Closed Guards (L1 – L4)
 - **L1 Process Kernel Sandbox (`sandbox-exec`)**: Wraps isolated `claude` CLI sessions and Antigravity split-routed processes with macOS Seatbelt profiles that restrict outbound network access strictly to their assigned `127.0.0.1:<port>`.
-- **L2 Host Firewall Integration**: Generates signed-binary **LuLu** outbound rules and supports an optional root `pf` anchor daemon (`com.apple/claude-proxy-hub`) to block accidental direct connections if a proxy drops.
+- **L2 Built-in System Firewall (`pf` Guard)**: Uses macOS native `pf` via a root LaunchDaemon anchor (`com.apple/claude-proxy-hub`) with **zero third-party firewall dependency (no LuLu required)**, blocking direct connections to Anthropic IP ranges even if a process bypasses the CLI shim.
 - **L3 Clash Verge Rule Guard**: Injects clearly delimited routing guards into Clash Verge `Script.js` so protected AI traffic is not accidentally misrouted.
 - **L4 Sandboxed `sing-box` with Zero `direct` Outbound**: Runs `sing-box` itself under `sandbox-exec` whitelisted only to configured upstream servers and loopback ports, enforcing strict 1:1 `inbound → outbound` bindings, zero `direct` outbound fallback, and telemetry domain blocking.
 
@@ -44,7 +44,7 @@ flowchart TD
     AG["Antigravity CLI / Language Server (Split Sandbox Guard)"] --> Engine
     Docker["Optional Docker Hardware Slots (Isolated Container sing-box)"] --> Upstreams
     Engine --> Upstreams["Dedicated Proxy Nodes / Clash Detour"]
-    PF["Optional L2 pf Anchor & LuLu Rules"] -.-> Claude
+    PF["L2 Built-in pf Anchor Guard"] -.-> Claude
     PF -.-> AG
 ```
 
@@ -64,7 +64,6 @@ flowchart TD
 | Tool | Purpose | Required? |
 | --- | --- | --- |
 | **Clash Verge Rev** | Upstream detour chaining for residential proxies, L3 rule guard, and automatic detour failover | Optional |
-| **LuLu Firewall** | Outbound firewall rules preventing direct `claude` egress (L2 guard) | Recommended |
 | **Google Chrome / AdsPower** | Isolated browser profiles for OAuth sign-in and IP verification | Optional |
 | **Docker Desktop / OrbStack** | Runs optional Docker Hardware Isolation Slots | Optional |
 | **Magpie** | Multi-account local gateway bridge and proxy synchronization | Optional |
@@ -157,4 +156,4 @@ rm -rf /Applications/Isola.app
 ## Disclaimer & License
 
 - **Disclaimer**: Isola is a local proxy orchestration and environment isolation utility intended for legitimate software engineering, network isolation, and privacy workflows. Users are solely responsible for complying with applicable laws and the Terms of Service of any third-party AI platforms they access.
-- **License**: Licensed under the [MIT License](./LICENSE). External third-party binaries downloaded at runtime (`sing-box`, `LuLu`, etc.) remain subject to their respective upstream licenses.
+- **License**: Licensed under the [MIT License](./LICENSE). External third-party binaries downloaded at runtime (`sing-box`, etc.) remain subject to their respective upstream licenses.

@@ -12,7 +12,7 @@ Isola 为 **Claude Code**、**Antigravity** 及可选的 **Docker 硬件隔离�
 
 ### 1. 多层 Fail-Closed 安全护栏（L1 – L4）
 - **L1 进程内核沙箱 (`sandbox-exec`)**：为隔离启动的 `claude` CLI 与 Antigravity 分流进程注入 Seatbelt 规则，仅允许访问其绑定的本地 `127.0.0.1:<port>`，阻止绕过代理直连外网。
-- **L2 本机防火墙联动**：支持一键生成/更新 **LuLu** 规则，并可选安装常驻 `pf` 锚点护栏（`com.apple/claude-proxy-hub`），在代理断开时拦截高风险直连流量。
+- **L2 系统级断网护栏（`pf`）**：内置 macOS 原生 `pf` 锚点护栏（`com.apple/claude-proxy-hub`，root LaunchDaemon 常驻，**免装 LuLu 等第三方防火墙**），在代理断开或进程绕过垫片时拦截本机直连 Anthropic 官方 IP 段。
 - **L3 Clash Verge 规则守护**：在已启用 Clash Verge 的环境中，以带边界标记的区块注入路由规则，确保目标 AI 流量不被误分流。
 - **L4 `sing-box` 自身沙箱与零 `direct` 出站**：以 `sandbox-exec` 约束 `sing-box` 仅可连接配置白名单内的上游服务器/回环端口，配置内严格一对一 `inbound → outbound`、无 `direct` 出站，并拦截遥测域名。
 
@@ -44,7 +44,7 @@ flowchart TD
     AG["Antigravity CLI / Language Server (Split Sandbox Guard)"] --> Engine
     Docker["Optional Docker Hardware Slots (Isolated Container sing-box)"] --> Upstreams
     Engine --> Upstreams["Dedicated Proxy Nodes / Clash Detour"]
-    PF["Optional L2 pf Anchor & LuLu Rules"] -.-> Claude
+    PF["L2 Built-in pf Anchor Guard"] -.-> Claude
     PF -.-> AG
 ```
 
@@ -64,7 +64,6 @@ flowchart TD
 | 外部工具 | 作用 | 是否必需 |
 | --- | --- | --- |
 | **Clash Verge Rev** | 为住宅代理提供前置跳板、Antigravity L3 规则联动与故障自动切节点 | 可选（直连节点无需安装） |
-| **LuLu Firewall** | macOS 出站防火墙，防止 `claude` 绕过代理直连（L2 护栏） | 推荐 |
 | **Google Chrome / AdsPower** | OAuth 登录与 IP 检测时的独立隔离浏览器环境 | 可选（任选其一） |
 | **Docker Desktop / OrbStack** | 运行高级「Docker 硬件隔离槽」容器 | 可选 |
 | **Magpie** | 多账号本地网关桥接与代理同步 | 可选 |
@@ -157,4 +156,4 @@ rm -rf /Applications/Isola.app
 ## 免责声明与开源协议
 
 - **免责声明**：本项目为本地网络代理编排与多环境开发隔离工具，仅供合法合规的开发测试、网络隔离与隐私保护使用。请严格遵守所在地区法律法规及各 AI 服务商的服务条款（Terms of Service），使用本软件所产生的一切后果由使用者自行承担。
-- **许可证**：基于 [MIT License](./LICENSE) 开源。外部按需下载的 `sing-box`、`LuLu` 等第三方组件分别遵循其各自的开源许可证。
+- **许可证**：基于 [MIT License](./LICENSE) 开源。外部按需下载的 `sing-box` 等第三方组件分别遵循其各自的开源许可证。

@@ -41,7 +41,7 @@ CLAUDE_HUB_HOME=/tmp/isola-dev pnpm tauri dev
   - `commands/mod.rs` — Shared validation and reload helpers.
 - `singbox.rs`: `sing-box` config generation, L4 `sandbox-exec` profile builder, fail-closed whitelist verifier, and process/LaunchAgent lifecycle.
 - `accounts.rs`, `ag_guard.rs`, `antigravity.rs`, `hardware_slots.rs`, `magpie_bridge.rs`: Domain isolation engines.
-- `installer.rs`: Preflight inspection, binary download/verification, LuLu rules, `pf` anchor guard, and Clash L3 guard.
+- `installer.rs`: Preflight inspection, binary download/verification, L2 `pf` anchor guard, and L3 Clash guard.
 - `notifications.rs` & `window_mgmt.rs`: Native macOS `UNUserNotificationCenter` FFI, notification planning/cooldown, window activation, and watchdog.
 - `traffic.rs`: Per-node, per-exit-IP, and hardware-slot traffic aggregation with 90-day daily history persistence.
 - `guard_spec.rs`, `models.rs`, `parser.rs`, `storage.rs`, `ip_checkers.rs`, `sys_fast.rs`: Shared invariants, models, proxy URI parser, atomic state persistence, and fast macOS helpers.
