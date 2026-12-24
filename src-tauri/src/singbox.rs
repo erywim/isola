@@ -1,6 +1,6 @@
 use chrono::Utc;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::net::IpAddr;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -16,13 +16,17 @@ use crate::ip_checkers::{
 };
 use crate::models::{
     AccountKind, AppState, EngineStatus, NetCoffeeCheckResult, NetCoffeeThreat, NodeProbeResult,
-    PortBinding, Protocol, ProxyNode,
+    PortBinding, Protocol, ProxyNode, ServiceProvider,
 };
-use crate::parser::is_private_or_local_host;
+use crate::guard_spec::KNOWN_LOCAL_PROXY_PORTS;
+use crate::parser::{is_anthropic_host, is_private_or_local_host, resolves_to_private};
 use crate::storage::{
     allocate_ephemeral_port, atomic_write, ensure_hub_dirs, hub_root, is_port_listening,
-    singbox_bin_path, singbox_config_path, singbox_log_path, singbox_pid_path,
+    is_reserved_local_port, singbox_bin_path, singbox_config_path, singbox_log_path,
+    singbox_pid_path, singbox_sandbox_profile_path,
 };
+
+pub const SANDBOX_EXEC_BIN: &str = "/usr/bin/sandbox-exec";
 
 pub const TELEMETRY_DOMAINS: &[&str] = &[
     // Statsig (including official anti-adblock proxy domains)
@@ -70,6 +74,12 @@ pub const TELEMETRY_DOMAINS: &[&str] = &[
     "bugsnag.com",
     "rudderlabs.com",
     "heapanalytics.com",
+    // Claude Code crash reporter / Statsig CDN + asset mirrors / Anthropic analytics endpoints
+    "bun.report",
+    "featureassets.org",
+    "statsigcdn.com",
+    "a-api.anthropic.com",
+    "a-cdn.anthropic.com",
 ];
 
 const RESTRICTED_COUNTRIES: &[&str] = &["CN", "HK", "MO", "RU", "BY", "IR", "KP", "CU", "SY", "VE"];
@@ -185,7 +195,7 @@ pub fn find_singbox_binary() -> Option<PathBuf> {
 
 /// Detect whether `port` is currently bound by an EXTERNAL process (e.g. user's Docker container)
 /// rather than our own managed sing-box.
-fn is_port_held_by_external_process(port: u16) -> bool {
+pub fn is_port_held_by_external_process(port: u16) -> bool {
     if !is_port_listening(port) {
         return false;
     }
@@ -213,39 +223,53 @@ fn is_port_held_by_external_process(port: u16) -> bool {
     false
 }
 
-/// Automatically reassign any official account or Magpie binding port that collided with another Docker container / local service!
+/// Automatically reassign any official account / Magpie binding / sign-in slot / node SOCKS port that
+/// collided with another Docker container / local service, sits on a well-known local proxy port
+/// (Clash 7890/7897, v2rayN 10808 ...) or a node's Clash jump port, or duplicates an earlier binding.
 pub fn auto_resolve_port_conflicts(state: &mut AppState) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
-    let mut used: HashSet<u16> = state.accounts.iter().filter_map(|a| a.local_port).collect();
-    used.extend(state.magpie_bindings.iter().filter_map(|b| b.local_port));
-    used.extend(state.nodes.iter().filter_map(|n| n.local_socks_port));
-    if let Some(ref slot) = state.magpie_signin_slot {
-        used.insert(slot.local_port);
-    }
+    let mut used: HashSet<u16> = crate::storage::hub_used_ports(state);
+    let detour_ports: HashSet<u16> = state.nodes.iter().map(|n| n.detour_port).collect();
+    let is_reserved =
+        |p: u16| p == 0 || KNOWN_LOCAL_PROXY_PORTS.contains(&p) || detour_ports.contains(&p);
+    // Ports already confirmed for an earlier binding in config order (accounts -> Magpie -> slot -> SOCKS).
+    let mut claimed: HashSet<u16> = HashSet::new();
+    let pick = |used: &HashSet<u16>, ranges: &mut dyn Iterator<Item = u16>| -> Option<u16> {
+        for p in ranges {
+            if !used.contains(&p) && !is_reserved(p) && !is_port_listening(p) {
+                return Some(p);
+            }
+        }
+        None
+    };
+    let needs_new = |claimed: &HashSet<u16>, cur: Option<u16>| -> bool {
+        match cur {
+            None => true,
+            Some(p) => {
+                claimed.contains(&p) || is_reserved(p) || is_port_held_by_external_process(p)
+            }
+        }
+    };
 
     for acc in &mut state.accounts {
         if acc.kind != AccountKind::Official || acc.node_id.is_none() {
             continue;
         }
-        let needs_new = match acc.local_port {
-            None => true,
-            Some(p) => is_port_held_by_external_process(p),
-        };
-        if needs_new {
+        if needs_new(&claimed, acc.local_port) {
             let old_port = acc.local_port;
-            let new_port = (2081u16..=2199)
-                .chain(12081u16..=12999)
-                .find(|p| !used.contains(p) && !is_port_listening(*p))
+            let new_port = pick(&used, &mut (2081u16..=2199).chain(12081u16..=12999))
                 .ok_or_else(|| "无法找到空闲本地端口，请检查是否过多服务占用 2081-2199/12081-12999".to_string())?;
             if let Some(op) = old_port {
-                used.remove(&op);
                 notes.push(format!(
-                    "检测到账号「{}」原端口 {} 被本机其他程序（如 Docker）占用，已自动改用空闲端口 {}",
+                    "检测到账号「{}」原端口 {} 与其他程序/代理软件常用端口/其他绑定冲突，已自动改用空闲端口 {}",
                     acc.name, op, new_port
                 ));
             }
             used.insert(new_port);
             acc.local_port = Some(new_port);
+        }
+        if let Some(p) = acc.local_port {
+            claimed.insert(p);
         }
     }
 
@@ -253,40 +277,97 @@ pub fn auto_resolve_port_conflicts(state: &mut AppState) -> Result<Vec<String>, 
         if b.node_id.is_none() {
             continue;
         }
-        let needs_new = match b.local_port {
-            None => true,
-            Some(p) => is_port_held_by_external_process(p),
-        };
-        if needs_new {
+        if needs_new(&claimed, b.local_port) {
             let old_port = b.local_port;
-            let new_port = (2081u16..=2199)
-                .chain(12081u16..=12999)
-                .find(|p| !used.contains(p) && !is_port_listening(*p))
+            let new_port = pick(&used, &mut (2081u16..=2199).chain(12081u16..=12999))
                 .ok_or_else(|| "无法找到空闲本地端口，请检查是否过多服务占用 2081-2199/12081-12999".to_string())?;
             if let Some(op) = old_port {
-                used.remove(&op);
                 notes.push(format!(
-                    "检测到 Magpie 账号「{}」原端口 {} 被占用，已自动改用空闲端口 {}",
+                    "检测到 Magpie 账号「{}」原端口 {} 被占用或冲突，已自动改用空闲端口 {}",
                     b.label, op, new_port
                 ));
             }
             used.insert(new_port);
             b.local_port = Some(new_port);
         }
+        if let Some(p) = b.local_port {
+            claimed.insert(p);
+        }
     }
 
     if let Some(ref mut slot) = state.magpie_signin_slot {
-        if slot.expires_at_unix > Utc::now().timestamp()
-            && is_port_held_by_external_process(slot.local_port)
-        {
-            let old_port = slot.local_port;
-            let new_port = (2081u16..=2199)
-                .chain(12081u16..=12999)
-                .find(|p| !used.contains(p) && !is_port_listening(*p))
-                .ok_or_else(|| "无法找到空闲本地端口供 Magpie 登录通道使用".to_string())?;
-            used.remove(&old_port);
+        if slot.expires_at_unix > Utc::now().timestamp() {
+            if needs_new(&claimed, Some(slot.local_port)) {
+                let new_port = pick(&used, &mut (2081u16..=2199).chain(12081u16..=12999))
+                    .ok_or_else(|| "无法找到空闲本地端口供 Magpie 登录通道使用".to_string())?;
+                used.insert(new_port);
+                slot.local_port = new_port;
+            }
+            claimed.insert(slot.local_port);
+        }
+    }
+
+    // Antigravity fixed Clash gateway port (kept stable once allocated so IP switches never restart Clash)
+    let active_ag_has_node = state
+        .antigravity
+        .active_account_id
+        .as_deref()
+        .and_then(|aid| {
+            state
+                .service_accounts
+                .iter()
+                .find(|a| a.id == aid && a.provider == ServiceProvider::Antigravity)
+        })
+        .and_then(|a| a.node_id.as_ref())
+        .is_some();
+    if state.antigravity.clash_routing_enabled || active_ag_has_node {
+        if needs_new(&claimed, state.antigravity.gateway_port) {
+            let old_port = state.antigravity.gateway_port;
+            let new_port = pick(&used, &mut (2200u16..=2299).chain(12200u16..=12999))
+                .ok_or_else(|| "无法找到空闲本地端口供 Antigravity 固定网关使用 (2200-2299)".to_string())?;
+            if let Some(op) = old_port {
+                notes.push(format!(
+                    "检测到 Antigravity 固定网关原端口 {} 被占用或冲突，已自动改用端口 {}",
+                    op, new_port
+                ));
+            }
             used.insert(new_port);
-            slot.local_port = new_port;
+            state.antigravity.gateway_port = Some(new_port);
+        }
+        if let Some(p) = state.antigravity.gateway_port {
+            claimed.insert(p);
+        }
+    }
+
+    // Per-service-account dedicated ports (Antigravity / future OpenAI isolated browsers & probes)
+    for acc in &mut state.service_accounts {
+        if acc.node_id.is_none() {
+            continue;
+        }
+        if needs_new(&claimed, acc.local_port) {
+            let old_port = acc.local_port;
+            let new_port = pick(&used, &mut (2200u16..=2299).chain(12200u16..=12999))
+                .ok_or_else(|| {
+                    format!(
+                        "无法找到空闲本地端口供 {} 账号「{}」使用 (2200-2299)",
+                        acc.provider.label(),
+                        acc.name
+                    )
+                })?;
+            if let Some(op) = old_port {
+                notes.push(format!(
+                    "检测到 {} 账号「{}」原端口 {} 被占用或冲突，已自动改用端口 {}",
+                    acc.provider.label(),
+                    acc.name,
+                    op,
+                    new_port
+                ));
+            }
+            used.insert(new_port);
+            acc.local_port = Some(new_port);
+        }
+        if let Some(p) = acc.local_port {
+            claimed.insert(p);
         }
     }
 
@@ -294,25 +375,21 @@ pub fn auto_resolve_port_conflicts(state: &mut AppState) -> Result<Vec<String>, 
         if !node.local_socks_enabled {
             continue;
         }
-        let needs_new = match node.local_socks_port {
-            None => true,
-            Some(p) => is_port_held_by_external_process(p),
-        };
-        if needs_new {
+        if needs_new(&claimed, node.local_socks_port) {
             let old_port = node.local_socks_port;
-            let new_port = (10801u16..=10999)
-                .chain(13801u16..=13999)
-                .find(|p| !used.contains(p) && !is_port_listening(*p))
+            let new_port = pick(&used, &mut (10801u16..=10999).chain(13801u16..=13999))
                 .ok_or_else(|| "无法找到空闲本地端口供 SOCKS5 节点出口使用 (10801-10999)".to_string())?;
             if let Some(op) = old_port {
-                used.remove(&op);
                 notes.push(format!(
-                    "检测到节点「{}」本地 SOCKS5 端口 {} 被占用，已自动改用端口 {}",
+                    "检测到节点「{}」本地 SOCKS5 端口 {} 被占用或冲突，已自动改用端口 {}",
                     node.name, op, new_port
                 ));
             }
             used.insert(new_port);
             node.local_socks_port = Some(new_port);
+        }
+        if let Some(p) = node.local_socks_port {
+            claimed.insert(p);
         }
     }
 
@@ -374,7 +451,71 @@ pub fn is_launch_agent_disabled_by_system() -> bool {
     false
 }
 
-fn build_node_outbounds(node: &ProxyNode, target_tag: &str) -> Result<Vec<Value>, String> {
+fn strip_brackets(host: &str) -> &str {
+    host.trim().trim_start_matches('[').trim_end_matches(']')
+}
+
+/// `true` only for a canonical loopback IP literal (127.0.0.0/8 or ::1). Hostnames such as
+/// `localhost` are NOT accepted (they go through the resolver and could be redirected).
+pub fn is_loopback_ip_literal(host: &str) -> bool {
+    strip_brackets(host)
+        .parse::<IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+fn outbound_tls_enabled(ob: &Value) -> bool {
+    ob.pointer("/tls/enabled").and_then(|v| v.as_bool()) == Some(true)
+}
+
+fn outbound_port_valid(ob: &Value) -> bool {
+    ob.get("server_port")
+        .and_then(|v| v.as_u64())
+        .map(|p| (1..=65535).contains(&p))
+        .unwrap_or(false)
+}
+
+/// Cleartext-exit guard shared by the config builder and `verify_fail_closed`.
+/// Returns a Chinese error when the exit outbound would leak credentials / targets in cleartext.
+fn exit_outbound_security_error(typ: &str, ob: &Value, has_detour: bool, label: &str) -> Option<String> {
+    match typ {
+        "vless" => {
+            if !outbound_tls_enabled(ob) {
+                return Some(format!(
+                    "安全拦截：VLESS 节点「{label}」未启用 TLS/REALITY（security=none），流量为明文，已拒绝"
+                ));
+            }
+        }
+        "vmess" => {
+            let sec = ob
+                .get("security")
+                .and_then(|v| v.as_str())
+                .unwrap_or("auto")
+                .trim()
+                .to_ascii_lowercase();
+            if (sec == "none" || sec == "zero") && !outbound_tls_enabled(ob) {
+                return Some(format!(
+                    "安全拦截：VMess 节点「{label}」加密方式为 {sec} 且未启用 TLS，流量为明文，已拒绝"
+                ));
+            }
+        }
+        "http" | "socks" => {
+            if !has_detour && !outbound_tls_enabled(ob) {
+                return Some(format!(
+                    "安全拦截：HTTP/SOCKS5 出口节点「{label}」既未启用 Clash 跳板也未启用 TLS，代理账号密码和访问目标会从本机真实 IP 明文发出，已拒绝。建议改用 https:// 加密代理或 VLESS / VMess 节点。注意：开启「Clash 跳板」只是把到住宅代理的这一跳交给 Clash 按其规则/模式转发，可能走 DIRECT，这一跳仍是明文，并不加密"
+                ));
+            }
+        }
+        _ => {
+            return Some(format!(
+                "拒绝非法的出站协议类型: '{typ}'（仅允许 vless / vmess / http / socks）"
+            ))
+        }
+    }
+    None
+}
+
+pub(crate) fn build_node_outbounds(node: &ProxyNode, target_tag: &str) -> Result<Vec<Value>, String> {
     let typ = node
         .outbound_json
         .get("type")
@@ -385,71 +526,157 @@ fn build_node_outbounds(node: &ProxyNode, target_tag: &str) -> Result<Vec<Value>
             "拒绝非法的出站协议类型: '{typ}'（仅允许 vless / vmess / http / socks）"
         ));
     }
-    if is_private_or_local_host(&node.server) {
-        return Err(format!("拒绝指向内网/回环地址的节点: {}", node.server));
+    // The address sing-box actually dials is `outbound_json.server`; check it AND `node.server`
+    // (state.json may have been tampered so the two disagree).
+    let ob_server = node
+        .outbound_json
+        .get("server")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    for host in [node.server.as_str(), ob_server.as_str()] {
+        if is_private_or_local_host(host) {
+            return Err(format!("拒绝指向内网/回环地址的节点: {host}"));
+        }
+        if is_anthropic_host(host) {
+            return Err(format!(
+                "安全拦截：节点「{}」的服务器地址 {host} 属于 Anthropic/Claude，sing-box 会从本机直接连接它，已拒绝。请检查节点链接是否填错",
+                node.name
+            ));
+        }
+    }
+    if !outbound_port_valid(&node.outbound_json) {
+        return Err(format!("节点「{}」端口无效", node.name));
+    }
+    let ob_port = node
+        .outbound_json
+        .get("server_port")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u16;
+    if resolves_to_private(&ob_server, ob_port) {
+        return Err(format!(
+            "安全拦截：节点「{}」的服务器域名 {} 解析到了内网/回环地址，已拒绝",
+            node.name, ob_server
+        ));
+    }
+    if let Some(err) =
+        exit_outbound_security_error(typ, &node.outbound_json, node.detour_enabled, &node.name)
+    {
+        return Err(err);
     }
 
     let mut base = node.outbound_json.clone();
+    let m = base
+        .as_object_mut()
+        .ok_or_else(|| format!("节点「{}」出站配置格式无效", node.name))?;
+    m.insert("tag".into(), json!(target_tag));
     if !node.detour_enabled {
-        if let Some(m) = base.as_object_mut() {
-            m.insert("tag".into(), json!(target_tag));
-            m.remove("detour");
-        }
+        m.remove("detour");
         return Ok(vec![base]);
     }
 
+    // Strict relay chain: exit outbound ALWAYS dials through the local Clash HTTP jump.
+    // No urltest, no `-direct` twin: if the jump is down the connection fails (fail-closed),
+    // it never falls back to dialing the exit from the real IP.
+    if !is_loopback_ip_literal(&node.detour_host) {
+        return Err(format!(
+            "安全拦截：节点「{}」的跳板主机必须是本机回环 IP（127.0.0.1 / ::1），收到: {}",
+            node.name, node.detour_host
+        ));
+    }
+    if node.detour_port == 0 {
+        return Err(format!("安全拦截：节点「{}」的 Clash 跳板端口无效 (0)", node.name));
+    }
+    let jump_host = strip_brackets(&node.detour_host)
+        .parse::<IpAddr>()
+        .map(|ip| ip.to_string())
+        .map_err(|_| format!("跳板主机无效: {}", node.detour_host))?;
     let jump_tag = format!("{target_tag}-jump");
+    m.insert("detour".into(), json!(jump_tag));
     let ob_jump = json!({
         "type": "http",
         "tag": jump_tag,
-        "server": node.detour_host,
+        "server": jump_host,
         "server_port": node.detour_port
     });
+    // Non-jump outbound FIRST: sing-box's implicit default `final` is the first outbound.
+    Ok(vec![base, ob_jump])
+}
 
-    // Homeport strict relay chain for HTTP/SOCKS5 residential exit proxies:
-    // ALWAYS dial through local Clash jump (encrypted transport) -> remote residential exit proxy.
-    // Never fall back to cleartext direct ISP handshake and never run urltest probes burning paid residential quota!
-    if typ == "http" || typ == "socks" {
-        if let Some(m) = base.as_object_mut() {
-            m.insert("tag".into(), json!(target_tag));
-            m.insert("detour".into(), json!(jump_tag));
-        }
-        return Ok(vec![ob_jump, base]);
+/// Claim `port` for one config inbound; refuse reserved ports and duplicates (a silent skip
+/// would make two accounts share one exit IP).
+fn claim_listen_port(
+    used: &mut HashMap<u16, String>,
+    state: &AppState,
+    port: u16,
+    owner: String,
+) -> Result<(), String> {
+    if is_reserved_local_port(state, port) {
+        return Err(format!(
+            "安全拦截：{owner} 的本地端口 {port} 是 Clash / v2rayN 等代理软件常用端口或节点的 Clash 跳板端口，禁止监听。请点击「启动/重载引擎」自动重新分配端口，或手动更换端口"
+        ));
     }
-
-    let direct_tag = format!("{target_tag}-direct");
-    let chain_tag = format!("{target_tag}-chain");
-
-    let mut ob_direct = base.clone();
-    if let Some(m) = ob_direct.as_object_mut() {
-        m.insert("tag".into(), json!(direct_tag));
-        m.remove("detour");
+    if let Some(prev) = used.get(&port) {
+        return Err(format!(
+            "端口冲突：{owner} 与 {prev} 使用了同一个本地端口 {port}，已拒绝生成配置（否则两个账号会共用同一出口 IP）。请为其中一个更换端口后重试"
+        ));
     }
+    used.insert(port, owner);
+    Ok(())
+}
 
-    let mut ob_chain = base;
-    if let Some(m) = ob_chain.as_object_mut() {
-        m.insert("tag".into(), json!(chain_tag));
-        m.insert("detour".into(), json!(jump_tag));
+/// Build `node`'s outbounds once per config (cached by node id, so every binding sharing a refused
+/// node is refused too). On success the outbounds are appended to `outbounds`.
+fn node_outbounds_once(
+    node: &ProxyNode,
+    out_tag: &str,
+    outbounds: &mut Vec<Value>,
+    built: &mut HashMap<String, Result<(), String>>,
+) -> Result<(), String> {
+    built
+        .entry(node.id.clone())
+        .or_insert_with(|| build_node_outbounds(node, out_tag).map(|obs| outbounds.extend(obs)))
+        .clone()
+}
+
+fn no_inbound_error(refused: &[String]) -> String {
+    if refused.is_empty() {
+        "尚未有绑定了代理节点的账号或已开放本地 SOCKS5 的节点，无需启动 sing-box".to_string()
+    } else {
+        format!(
+            "安全拦截：所有绑定的节点都未通过安全检查，引擎没有可开放的端口：{}",
+            refused.join("；")
+        )
     }
+}
 
-    let ob_urltest = json!({
-        "type": "urltest",
-        "tag": target_tag,
-        "outbounds": [chain_tag, direct_tag],
-        "url": "https://www.gstatic.com/generate_204",
-        "interval": "5m",
-        "tolerance": 50
-    });
-
-    Ok(vec![ob_chain, ob_direct, ob_jump, ob_urltest])
+fn refused_bindings_warning(refused: &[String]) -> String {
+    format!(
+        "安全拦截：以下绑定的节点未通过安全检查，已从引擎中移除，对应本地端口保持关闭（连接会被拒绝）：{}",
+        refused.join("；")
+    )
 }
 
 /// Build strict fail-closed multi-inbound -> multi-outbound sing-box config.
-/// Zero `direct` outbound; sniff enabled; 37 telemetry domains rejected; conditioned catch-all reject.
+/// Zero `direct` outbound; sniff enabled; all 43 TELEMETRY_DOMAINS rejected; conditioned catch-all reject.
+/// Any listen-port collision or reserved port is a hard error (never silently skipped).
 pub fn build_multi_account_config(
     state: &AppState,
     log_file: Option<&Path>,
 ) -> Result<Value, String> {
+    match build_multi_account_config_parts(state, log_file)? {
+        (Some(cfg), _) => Ok(cfg),
+        (None, refused) => Err(no_inbound_error(&refused)),
+    }
+}
+
+/// Same as `build_multi_account_config`, but a binding whose node is refused by
+/// `build_node_outbounds` is left out (no inbound, no route: its port stays closed) and reported in
+/// the returned warnings instead of failing the whole config. `None` = no inbound at all.
+fn build_multi_account_config_parts(
+    state: &AppState,
+    log_file: Option<&Path>,
+) -> Result<(Option<Value>, Vec<String>), String> {
     let node_map: HashMap<&str, &ProxyNode> =
         state.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
 
@@ -457,9 +684,10 @@ pub fn build_multi_account_config(
     let mut inbound_tags: Vec<String> = Vec::new();
     let mut outbounds: Vec<Value> = Vec::new();
     let mut account_rules: Vec<Value> = Vec::new();
-    let mut seen_nodes: HashSet<String> = HashSet::new();
+    let mut node_built: HashMap<String, Result<(), String>> = HashMap::new();
+    let mut refused: Vec<String> = Vec::new();
 
-    let mut used_listen_ports: HashSet<u16> = HashSet::new();
+    let mut used_listen_ports: HashMap<u16, String> = HashMap::new();
 
     for acc in &state.accounts {
         if acc.kind != AccountKind::Official {
@@ -471,13 +699,21 @@ pub fn build_multi_account_config(
         let Some(node) = node_map.get(node_id.as_str()) else {
             continue;
         };
-        if !used_listen_ports.insert(port) {
-            continue;
-        }
+        claim_listen_port(
+            &mut used_listen_ports,
+            state,
+            port,
+            format!("账号「{}」", acc.name),
+        )?;
 
         let in_tag = format!("in-acc-{}", acc.alias);
         // Use full UUID to prevent any 8-char prefix collision
         let out_tag = format!("node-{}", node.id);
+
+        if let Err(e) = node_outbounds_once(node, &out_tag, &mut outbounds, &mut node_built) {
+            refused.push(format!("账号「{}」（端口 {port}）：{e}", acc.name));
+            continue;
+        }
 
         inbounds.push(json!({
             "type": "mixed",
@@ -486,10 +722,6 @@ pub fn build_multi_account_config(
             "listen_port": port
         }));
         inbound_tags.push(in_tag.clone());
-
-        if seen_nodes.insert(node.id.clone()) {
-            outbounds.extend(build_node_outbounds(node, &out_tag)?);
-        }
 
         account_rules.push(json!({
             "inbound": [in_tag],
@@ -507,12 +739,20 @@ pub fn build_multi_account_config(
         let Some(node) = node_map.get(node_id.as_str()) else {
             continue;
         };
-        if !used_listen_ports.insert(port) {
-            continue;
-        }
+        claim_listen_port(
+            &mut used_listen_ports,
+            state,
+            port,
+            format!("Magpie 账号「{}」", b.label),
+        )?;
 
         let in_tag = format!("in-magpie-{}", b.dir_hash);
         let out_tag = format!("node-{}", node.id);
+
+        if let Err(e) = node_outbounds_once(node, &out_tag, &mut outbounds, &mut node_built) {
+            refused.push(format!("Magpie 账号「{}」（端口 {port}）：{e}", b.label));
+            continue;
+        }
 
         inbounds.push(json!({
             "type": "mixed",
@@ -521,10 +761,6 @@ pub fn build_multi_account_config(
             "listen_port": port
         }));
         inbound_tags.push(in_tag.clone());
-
-        if seen_nodes.insert(node.id.clone()) {
-            outbounds.extend(build_node_outbounds(node, &out_tag)?);
-        }
 
         account_rules.push(json!({
             "inbound": [in_tag],
@@ -539,9 +775,19 @@ pub fn build_multi_account_config(
     if let Some(ref slot) = state.magpie_signin_slot {
         if slot.expires_at_unix > now_unix {
             if let Some(node) = node_map.get(slot.node_id.as_str()) {
-                if used_listen_ports.insert(slot.local_port) {
-                    let in_tag = "in-magpie-signin".to_string();
-                    let out_tag = format!("node-{}", node.id);
+                claim_listen_port(
+                    &mut used_listen_ports,
+                    state,
+                    slot.local_port,
+                    "Magpie 安全登录通道".to_string(),
+                )?;
+                let in_tag = "in-magpie-signin".to_string();
+                let out_tag = format!("node-{}", node.id);
+                if let Err(e) =
+                    node_outbounds_once(node, &out_tag, &mut outbounds, &mut node_built)
+                {
+                    refused.push(format!("Magpie 安全登录通道（端口 {}）：{e}", slot.local_port));
+                } else {
                     inbounds.push(json!({
                         "type": "mixed",
                         "tag": in_tag,
@@ -549,9 +795,6 @@ pub fn build_multi_account_config(
                         "listen_port": slot.local_port
                     }));
                     inbound_tags.push(in_tag.clone());
-                    if seen_nodes.insert(node.id.clone()) {
-                        outbounds.extend(build_node_outbounds(node, &out_tag)?);
-                    }
                     account_rules.push(json!({
                         "inbound": [in_tag],
                         "network": ["tcp"],
@@ -563,6 +806,94 @@ pub fn build_multi_account_config(
         }
     }
 
+    // Antigravity fixed Clash Verge gateway inbound: routes to whichever node the active Antigravity
+    // account is bound to (zero Clash restart when switching active Antigravity account or IP node!).
+    if let (Some(gw_port), Some(active_id)) = (
+        state.antigravity.gateway_port,
+        state.antigravity.active_account_id.as_deref(),
+    ) {
+        if let Some(active_ag) = state
+            .service_accounts
+            .iter()
+            .find(|a| a.id == active_id && a.provider == ServiceProvider::Antigravity)
+        {
+            if let Some(node_id) = active_ag.node_id.as_deref() {
+                if let Some(node) = node_map.get(node_id) {
+                    claim_listen_port(
+                        &mut used_listen_ports,
+                        state,
+                        gw_port,
+                        format!("Antigravity 固定网关（{}）", active_ag.name),
+                    )?;
+                    let in_tag = "in-antigravity-gateway".to_string();
+                    let out_tag = format!("node-{}", node.id);
+                    if let Err(e) =
+                        node_outbounds_once(node, &out_tag, &mut outbounds, &mut node_built)
+                    {
+                        refused.push(format!(
+                            "Antigravity 固定网关（{}，端口 {gw_port}）：{e}",
+                            active_ag.name
+                        ));
+                    } else {
+                        inbounds.push(json!({
+                            "type": "mixed",
+                            "tag": in_tag,
+                            "listen": "127.0.0.1",
+                            "listen_port": gw_port
+                        }));
+                        inbound_tags.push(in_tag.clone());
+                        account_rules.push(json!({
+                            "inbound": [in_tag],
+                            "network": ["tcp"],
+                            "action": "route",
+                            "outbound": out_tag
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    // Per-service-account dedicated inbounds (Antigravity / future OpenAI: isolated browser + direct test;
+    // safely shares `node-<id>` outbounds with Claude or other providers!)
+    for acc in &state.service_accounts {
+        let (Some(node_id), Some(port)) = (&acc.node_id, acc.local_port) else {
+            continue;
+        };
+        let Some(node) = node_map.get(node_id.as_str()) else {
+            continue;
+        };
+        claim_listen_port(
+            &mut used_listen_ports,
+            state,
+            port,
+            format!("{} 账号「{}」", acc.provider.label(), acc.name),
+        )?;
+        let in_tag = format!("in-svc-{}", acc.id);
+        let out_tag = format!("node-{}", node.id);
+        if let Err(e) = node_outbounds_once(node, &out_tag, &mut outbounds, &mut node_built) {
+            refused.push(format!(
+                "{} 账号「{}」（端口 {port}）：{e}",
+                acc.provider.label(),
+                acc.name
+            ));
+            continue;
+        }
+        inbounds.push(json!({
+            "type": "mixed",
+            "tag": in_tag,
+            "listen": "127.0.0.1",
+            "listen_port": port
+        }));
+        inbound_tags.push(in_tag.clone());
+        account_rules.push(json!({
+            "inbound": [in_tag],
+            "network": ["tcp"],
+            "action": "route",
+            "outbound": out_tag
+        }));
+    }
+
     // Dedicated Node Local SOCKS5/HTTP Gateways (for AdsPower / fingerprint browsers / local apps)
     for node in &state.nodes {
         if !node.local_socks_enabled {
@@ -571,11 +902,18 @@ pub fn build_multi_account_config(
         let Some(port) = node.local_socks_port else {
             continue;
         };
-        if !used_listen_ports.insert(port) {
-            continue;
-        }
+        claim_listen_port(
+            &mut used_listen_ports,
+            state,
+            port,
+            format!("节点「{}」的本地 SOCKS5 网关", node.name),
+        )?;
         let in_tag = format!("in-socks-{}", node.id);
         let out_tag = format!("node-{}", node.id);
+        if let Err(e) = node_outbounds_once(node, &out_tag, &mut outbounds, &mut node_built) {
+            refused.push(format!("节点「{}」的本地 SOCKS5 网关（端口 {port}）：{e}", node.name));
+            continue;
+        }
         inbounds.push(json!({
             "type": "mixed",
             "tag": in_tag,
@@ -583,9 +921,6 @@ pub fn build_multi_account_config(
             "listen_port": port
         }));
         inbound_tags.push(in_tag.clone());
-        if seen_nodes.insert(node.id.clone()) {
-            outbounds.extend(build_node_outbounds(node, &out_tag)?);
-        }
         account_rules.push(json!({
             "inbound": [in_tag],
             "network": ["tcp"],
@@ -595,7 +930,7 @@ pub fn build_multi_account_config(
     }
 
     if inbounds.is_empty() {
-        return Err("尚未有绑定了代理节点的账号或已开放本地 SOCKS5 的节点，无需启动 sing-box".to_string());
+        return Ok((None, refused));
     }
 
     let mut rules: Vec<Value> = Vec::new();
@@ -632,14 +967,15 @@ pub fn build_multi_account_config(
         }
     }
 
-    Ok(json!({
+    let cfg = json!({
         "log": log_obj,
         "inbounds": inbounds,
         "outbounds": outbounds,
         "route": {
             "rules": rules
         }
-    }))
+    });
+    Ok((Some(cfg), refused))
 }
 
 /// Build a strictly fail-closed 0-port standby sing-box config so macOS LaunchAgent
@@ -678,41 +1014,453 @@ pub fn build_multi_account_or_standby_config(
     state: &AppState,
     log_file: Option<&Path>,
 ) -> Result<(Value, bool), String> {
-    let has_any_valid_binding = {
-        let node_ids: HashSet<&str> = state.nodes.iter().map(|n| n.id.as_str()).collect();
-        let now_unix = Utc::now().timestamp();
-        state.accounts.iter().any(|a| {
-            a.kind == AccountKind::Official
-                && a.local_port.is_some()
-                && a.node_id
-                    .as_deref()
-                    .map(|nid| node_ids.contains(nid))
-                    .unwrap_or(false)
-        }) || state.magpie_bindings.iter().any(|b| {
-            b.local_port.is_some()
-                && b.node_id
-                    .as_deref()
-                    .map(|nid| node_ids.contains(nid))
-                    .unwrap_or(false)
-        }) || state
-            .magpie_signin_slot
-            .as_ref()
-            .map(|s| s.expires_at_unix > now_unix && node_ids.contains(s.node_id.as_str()))
-            .unwrap_or(false)
-            || state
-                .nodes
-                .iter()
-                .any(|n| n.local_socks_enabled && n.local_socks_port.is_some())
-    };
-
-    if has_any_valid_binding {
-        Ok((build_multi_account_config(state, log_file)?, false))
-    } else {
-        Ok((build_standby_config(log_file), true))
+    // No usable binding (none bound, or every bound node refused) => 0-port standby.
+    match build_multi_account_config_parts(state, log_file)? {
+        (Some(cfg), _) => Ok((cfg, false)),
+        (None, _) => Ok((build_standby_config(log_file), true)),
     }
 }
 
+/// Live config exactly as `start_or_reload` uses it: the 0-port standby config only when the
+/// LaunchAgent is loaded or its plist exists. `None` = nothing to serve and no standby allowed.
+/// Also returns the warnings for bindings refused because of an unsafe node.
+fn build_live_config(
+    state: &AppState,
+    log_path: &Path,
+) -> Result<(Option<(Value, bool)>, Vec<String>), String> {
+    let allow_standby = is_launch_agent_loaded() || launch_agent_plist_path().is_file();
+    let (cfg, refused) = build_multi_account_config_parts(state, Some(log_path))?;
+    let cfg = match cfg {
+        Some(c) => Some((c, false)),
+        None if allow_standby => Some((build_standby_config(Some(log_path)), true)),
+        None => None,
+    };
+    Ok((cfg, refused))
+}
+
+fn verify_live_config(cfg: &Value, is_standby: bool) -> Result<(), String> {
+    let verified = if is_standby {
+        verify_standby_fail_closed(cfg)
+    } else {
+        verify_fail_closed(cfg)
+    };
+    if verified {
+        Ok(())
+    } else {
+        Err("安全拦截：生成的配置未通过 fail-closed 校验！".to_string())
+    }
+}
+
+/// Summary of the Seatbelt network policy derived from a validated sing-box config.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SingboxSandboxSpec {
+    pub listen_ports: BTreeSet<u16>,
+    pub direct_ports: BTreeSet<u16>,
+    pub jump_ports: BTreeSet<u16>,
+    pub needs_dns: bool,
+}
+
+/// Extract exact allowed local bind ports, outbound direct ports, loopback jump ports, and DNS need
+/// from a validated sing-box config. Outbounds with `detour` never dial their target directly.
+pub fn extract_singbox_sandbox_spec(cfg: &Value) -> SingboxSandboxSpec {
+    let mut spec = SingboxSandboxSpec::default();
+    if let Some(inbounds) = cfg.get("inbounds").and_then(|v| v.as_array()) {
+        for ib in inbounds {
+            if let Some(port) = ib.get("listen_port").and_then(|v| v.as_u64()) {
+                if (1..=65535).contains(&port) {
+                    spec.listen_ports.insert(port as u16);
+                }
+            }
+        }
+    }
+    if let Some(outbounds) = cfg.get("outbounds").and_then(|v| v.as_array()) {
+        for ob in outbounds {
+            // Outbounds with a detour tunnel through their jump outbound and never dial directly.
+            if ob
+                .get("detour")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                continue;
+            }
+            let Some(server) = ob.get("server").and_then(|v| v.as_str()).map(str::trim) else {
+                continue;
+            };
+            let Some(port) = ob.get("server_port").and_then(|v| v.as_u64()) else {
+                continue;
+            };
+            if !(1..=65535).contains(&port) {
+                continue;
+            }
+            let port = port as u16;
+            if is_loopback_ip_literal(server) {
+                spec.jump_ports.insert(port);
+            } else {
+                spec.direct_ports.insert(port);
+                if strip_brackets(server).parse::<IpAddr>().is_err() {
+                    spec.needs_dns = true;
+                }
+            }
+        }
+    }
+    spec
+}
+
+/// Build a macOS Seatbelt (`sandbox-exec`) SBPL profile confining `sing-box` to ONLY:
+/// - `network-bind` / `network-inbound` on configured `localhost:<listen_port>`s
+/// - `network-outbound` to configured direct server ports (plus DNS only when a direct server is a domain)
+/// - `network-outbound` to configured loopback jump TCP ports (and NO other `localhost:*` proxy ports!)
+/// In standby / all-detour configs, public internet outbound and DNS are 100% kernel-denied.
+///
+/// Note on macOS Seatbelt SBPL semantics (empirically verified on macOS 26):
+/// 1. An unfiltered `(deny network-outbound)` subsumes later filtered `localhost:*` denies.
+/// 2. Combining `(remote ip "*:<port>")` (or a single-clause `require-not`) with `(deny ... "localhost:*")`
+///    mishandles certain port numbers in `libsandbox`'s filter compiler.
+/// Splitting into explicit `(remote tcp "*:<p>")` + `(remote udp "*:<p>")` inside `(require-any ...)`,
+/// followed by separate `(deny network-outbound (remote tcp "localhost:*"))` and
+/// `(deny network-outbound (remote udp "localhost:*"))`, then re-allowing only `localhost:53` (when DNS
+/// is needed) and exact loopback jump TCP ports is 100% deterministic across all IPv4/IPv6/UDP/TCP ports.
+pub fn build_singbox_sandbox_profile(cfg: &Value) -> String {
+    let spec = extract_singbox_sandbox_spec(cfg);
+    let mut out = String::from(
+        "; Claude Proxy Hub L4 sing-box kernel network sandbox (generated, do not edit)\n\
+         (version 1)\n\
+         (allow default)\n\
+         (deny network-bind)\n",
+    );
+    for p in &spec.listen_ports {
+        out.push_str(&format!("(allow network-bind (local ip \"localhost:{p}\"))\n"));
+    }
+    out.push_str("(deny network-inbound)\n");
+    for p in &spec.listen_ports {
+        out.push_str(&format!("(allow network-inbound (local ip \"localhost:{p}\"))\n"));
+    }
+
+    let mut ext_clauses: Vec<String> = Vec::new();
+    if spec.needs_dns {
+        ext_clauses.push("(remote unix-socket (literal \"/private/var/run/mDNSResponder\"))".into());
+        ext_clauses.push("(remote tcp \"*:53\")".into());
+        ext_clauses.push("(remote udp \"*:53\")".into());
+    }
+    for p in &spec.direct_ports {
+        if !(spec.needs_dns && *p == 53) {
+            ext_clauses.push(format!("(remote tcp \"*:{p}\")"));
+            ext_clauses.push(format!("(remote udp \"*:{p}\")"));
+        }
+    }
+
+    if ext_clauses.is_empty() {
+        // Standby / all-detour mode: blanket deny all public & unix outbound, then allow only jump TCP ports.
+        out.push_str("(deny network-outbound)\n");
+        for p in &spec.jump_ports {
+            out.push_str(&format!("(allow network-outbound (remote tcp \"localhost:{p}\"))\n"));
+        }
+    } else {
+        // Direct mode: always >= 2 clauses (tcp + udp per port), so always wrapped in (require-any ...).
+        out.push_str(&format!(
+            "(deny network-outbound (require-not (require-any {})))\n",
+            ext_clauses.join(" ")
+        ));
+        out.push_str(
+            "(deny network-outbound (remote tcp \"localhost:*\"))\n\
+             (deny network-outbound (remote udp \"localhost:*\"))\n",
+        );
+        if spec.needs_dns {
+            out.push_str(
+                "(allow network-outbound (remote tcp \"localhost:53\"))\n\
+                 (allow network-outbound (remote udp \"localhost:53\"))\n",
+            );
+        }
+        for p in &spec.jump_ports {
+            out.push_str(&format!("(allow network-outbound (remote tcp \"localhost:{p}\"))\n"));
+        }
+    }
+    out
+}
+
+/// Verify that `sandbox-exec` accepts `sb_path` without syntax errors.
+pub fn validate_sandbox_profile_file(sb_path: &Path) -> Result<(), String> {
+    if !Path::new(SANDBOX_EXEC_BIN).is_file() {
+        return Err(format!("系统缺少 {SANDBOX_EXEC_BIN}，无法启用 sing-box 内核网络沙箱"));
+    }
+    let out = Command::new(SANDBOX_EXEC_BIN)
+        .args(["-f"])
+        .arg(sb_path)
+        .arg("/usr/bin/true")
+        .output()
+        .map_err(|e| format!("校验 sing-box 沙箱规则失败: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    // If the caller itself is already running inside a nested sandbox (e.g. restricted CI),
+    // sandbox_apply returns EPERM even for a trivial allow-default profile; syntax errors exit 65.
+    if out.status.code() != Some(65) {
+        if let Ok(probe) = Command::new(SANDBOX_EXEC_BIN)
+            .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+            .output()
+        {
+            if !probe.status.success() {
+                return Ok(());
+            }
+        }
+    }
+    Err(format!("sing-box 内核沙箱规则校验未通过: {stderr}"))
+}
+
+fn xml_escape_plist(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Build the macOS LaunchAgent plist running `sing-box` inside `/usr/bin/sandbox-exec -f <sb_path>`.
+pub fn build_launch_agent_plist_xml(bin: &Path, cfg_path: &Path, sb_path: &Path) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{LAUNCH_AGENT_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{}</string>
+    <string>-f</string>
+    <string>{}</string>
+    <string>{}</string>
+    <string>run</string>
+    <string>-c</string>
+    <string>{}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>3</integer>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>local.claude-proxy-hub.manager</string>
+  </array>
+</dict>
+</plist>
+"#,
+        xml_escape_plist(SANDBOX_EXEC_BIN),
+        xml_escape_plist(&sb_path.to_string_lossy()),
+        xml_escape_plist(&bin.to_string_lossy()),
+        xml_escape_plist(&cfg_path.to_string_lossy())
+    )
+}
+
+/// Whether the installed LaunchAgent plist already runs `sing-box` through `sandbox-exec` with
+/// the expected profile and config paths.
+pub fn is_launch_agent_plist_sandboxed(bin: &Path, cfg_path: &Path, sb_path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(launch_agent_plist_path()) else {
+        return false;
+    };
+    raw.contains(&format!("<string>{}</string>", xml_escape_plist(SANDBOX_EXEC_BIN)))
+        && raw.contains(&format!(
+            "<string>{}</string>",
+            xml_escape_plist(&sb_path.to_string_lossy())
+        ))
+        && raw.contains(&format!(
+            "<string>{}</string>",
+            xml_escape_plist(&bin.to_string_lossy())
+        ))
+        && raw.contains(&format!(
+            "<string>{}</string>",
+            xml_escape_plist(&cfg_path.to_string_lossy())
+        ))
+}
+
+/// Inspect L4 `sing-box` kernel sandbox status for Preflight & Diagnostics.
+/// Returns `(active, can_reload_now, detail)`.
+pub fn inspect_singbox_sandbox_status(state: &AppState) -> (bool, bool, String) {
+    let sb_path = singbox_sandbox_profile_path();
+    let cfg_path = singbox_config_path();
+    let log_path = singbox_log_path();
+    let pid = find_running_hub_singbox_pid();
+    let launch_agent_loaded = is_launch_agent_loaded();
+    let has_plist = launch_agent_plist_path().is_file();
+    let has_usable_binding = build_multi_account_config_parts(state, Some(&log_path))
+        .ok()
+        .and_then(|(cfg, _)| cfg)
+        .is_some();
+    let can_reload_now = pid.is_some() || launch_agent_loaded || has_plist || has_usable_binding;
+
+    let Ok((expected_cfg, is_standby)) = build_multi_account_or_standby_config(state, Some(&log_path)) else {
+        return (
+            false,
+            false,
+            "尚未生成 sing-box 沙箱规则（绑定节点并启动代理引擎后将自动启用 L4 内核网络沙箱）。".into(),
+        );
+    };
+    let spec = extract_singbox_sandbox_spec(&expected_cfg);
+    let expected_sb = build_singbox_sandbox_profile(&expected_cfg);
+    let disk_sb_ok = fs::read_to_string(&sb_path)
+        .map(|s| s == expected_sb)
+        .unwrap_or(false);
+    let plist_ok = !launch_agent_loaded
+        || find_singbox_binary()
+            .map(|bin| is_launch_agent_plist_sandboxed(&bin, &cfg_path, &sb_path))
+            .unwrap_or(false);
+    let pid_fresh = pid
+        .map(|p| !is_pid_older_than_config(p, &sb_path) && !is_pid_older_than_config(p, &cfg_path))
+        .unwrap_or(false);
+
+    if pid.is_some() && disk_sb_ok && plist_ok && pid_fresh {
+        let egress_desc = if is_standby || (spec.direct_ports.is_empty() && spec.jump_ports.is_empty()) {
+            "待命模式：内核级 0 外联、0 监听（完全断网）".to_string()
+        } else if spec.direct_ports.is_empty() {
+            let jumps: Vec<String> = spec.jump_ports.iter().map(|p| p.to_string()).collect();
+            format!(
+                "全跳板模式：仅允许 {} 个本地监听端口与回环跳板端口 [{}]，内核级禁绝一切公网直连与本机 DNS",
+                spec.listen_ports.len(),
+                jumps.join("/")
+            )
+        } else {
+            let directs: Vec<String> = spec.direct_ports.iter().map(|p| p.to_string()).collect();
+            let dns_note = if spec.needs_dns { " + 节点域名 DNS" } else { "（无需本机 DNS）" };
+            let jump_note = if spec.jump_ports.is_empty() {
+                "；已封死所有未授权回环端口".to_string()
+            } else {
+                let jumps: Vec<String> = spec.jump_ports.iter().map(|p| p.to_string()).collect();
+                format!("；仅放行跳板回环 [{}]，其余回环端口已封死", jumps.join("/"))
+            };
+            format!(
+                "已锁定 {} 个本地监听端口、仅放行节点端口 [{}]{dns_note}{jump_note}",
+                spec.listen_ports.len(),
+                directs.join("/")
+            )
+        };
+        return (
+            true,
+            true,
+            format!("L4 sing-box 内核网络沙箱 (sandbox-exec) 运行中：{egress_desc}。"),
+        );
+    }
+
+    if pid.is_none() {
+        return (
+            false,
+            can_reload_now,
+            "sing-box 当前未运行；启动或重载引擎时将自动通过 macOS 内核沙箱 (sandbox-exec) 启动。".into(),
+        );
+    }
+    if !plist_ok {
+        return (
+            false,
+            true,
+            "检测到旧版 LaunchAgent 未启用 sandbox-exec 包装，点击「重载并启用沙箱」即可无感升级为内核沙箱。".into(),
+        );
+    }
+    (
+        false,
+        true,
+        "sing-box 沙箱规则与当前节点配置尚未同步，点击「重载并启用沙箱」即可立即应用。".into(),
+    )
+}
+
+/// Stage `cfg` + generated Seatbelt `sandbox.sb` under unique names, validate both with
+/// `sing-box check` and `sandbox-exec`, then atomically replace both live files (never touches
+/// the running process).
+pub fn write_checked_live_config_and_sandbox(bin: &Path, cfg: &Value) -> Result<PathBuf, String> {
+    let staged_cfg = hub_root()
+        .join("sing-box")
+        .join(format!("config.staged.{}.json", Uuid::new_v4()));
+    let staged_sb = hub_root()
+        .join("sing-box")
+        .join(format!("sandbox.staged.{}.sb", Uuid::new_v4()));
+    let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| e.to_string())?;
+    atomic_write(&staged_cfg, &bytes, 0o600)?;
+    if let Err(err) = check_config_with_singbox(bin, &staged_cfg) {
+        let _ = fs::remove_file(&staged_cfg);
+        return Err(err);
+    }
+    let sb_text = build_singbox_sandbox_profile(cfg);
+    if let Err(err) = atomic_write(&staged_sb, sb_text.as_bytes(), 0o600) {
+        let _ = fs::remove_file(&staged_cfg);
+        return Err(err);
+    }
+    if let Err(err) = validate_sandbox_profile_file(&staged_sb) {
+        let _ = fs::remove_file(&staged_cfg);
+        let _ = fs::remove_file(&staged_sb);
+        return Err(err);
+    }
+    let cfg_res = atomic_write(&singbox_config_path(), &bytes, 0o600);
+    let sb_path = singbox_sandbox_profile_path();
+    let sb_res = if cfg_res.is_ok() {
+        atomic_write(&sb_path, sb_text.as_bytes(), 0o600)
+    } else {
+        Ok(())
+    };
+    let _ = fs::remove_file(&staged_cfg);
+    let _ = fs::remove_file(&staged_sb);
+    cfg_res?;
+    sb_res?;
+    Ok(sb_path)
+}
+
+fn write_checked_live_config(bin: &Path, cfg: &Value) -> Result<(), String> {
+    write_checked_live_config_and_sandbox(bin, cfg).map(|_| ())
+}
+
+fn rule_action(r: &Value) -> Option<&str> {
+    r.get("action").and_then(|a| a.as_str())
+}
+
+fn has_required_telemetry_reject(rules: &[Value]) -> bool {
+    rules.iter().any(|r| {
+        rule_action(r) == Some("reject")
+            && r.get("domain_suffix")
+                .and_then(|d| d.as_array())
+                .map(|arr| {
+                    arr.iter().any(|x| x.as_str() == Some("sentry.io"))
+                        && arr
+                            .iter()
+                            .any(|x| x.as_str() == Some("browser-intake-us5-datadoghq.com"))
+                })
+                .unwrap_or(false)
+    })
+}
+
+fn is_exact_catchall_reject(r: &Value) -> bool {
+    *r == json!({ "network": ["tcp", "udp"], "action": "reject" })
+}
+
+/// Top-level: only `log` / `inbounds` / `outbounds` / `route` (no dns, experimental, endpoints,
+/// clash_api ...), and `route` may contain nothing but `rules` (no `final`, `auto_detect_interface`,
+/// rule sets ...).
+fn verify_top_level_shape(config: &Value) -> Option<&Vec<Value>> {
+    let root = config.as_object()?;
+    if !root
+        .keys()
+        .all(|k| ["log", "inbounds", "outbounds", "route"].contains(&k.as_str()))
+    {
+        return None;
+    }
+    let route = root.get("route")?.as_object()?;
+    if route.len() != 1 {
+        return None;
+    }
+    let rules = route.get("rules")?.as_array()?;
+    if rules.is_empty() {
+        return None;
+    }
+    Some(rules)
+}
+
 pub fn verify_standby_fail_closed(config: &Value) -> bool {
+    let Some(rules) = verify_top_level_shape(config) else {
+        return false;
+    };
     let inbounds_empty = config
         .get("inbounds")
         .and_then(|v| v.as_array())
@@ -726,28 +1474,20 @@ pub fn verify_standby_fail_closed(config: &Value) -> bool {
     if !inbounds_empty || !outbounds_empty {
         return false;
     }
-    let Some(rules) = config.pointer("/route/rules").and_then(|v| v.as_array()) else {
-        return false;
-    };
-    let has_telemetry_reject = rules.iter().any(|r| {
-        r.get("action").and_then(|a| a.as_str()) == Some("reject")
-            && r.get("domain_suffix")
-                .and_then(|d| d.as_array())
-                .map(|arr| {
-                    arr.iter().any(|x| x.as_str() == Some("sentry.io"))
-                        && arr
-                            .iter()
-                            .any(|x| x.as_str() == Some("browser-intake-us5-datadoghq.com"))
-                })
-                .unwrap_or(false)
+    // Standby may only reject: every rule is a plain reject with whitelisted keys.
+    let rules_ok = rules.iter().all(|r| {
+        r.as_object()
+            .map(|o| {
+                o.keys()
+                    .all(|k| ["domain_suffix", "network", "action"].contains(&k.as_str()))
+            })
+            .unwrap_or(false)
+            && rule_action(r) == Some("reject")
     });
-    let has_catchall_reject = rules
-        .last()
-        .and_then(|r| r.get("action").and_then(|a| a.as_str()))
-        == Some("reject");
-    has_telemetry_reject && has_catchall_reject
+    rules_ok
+        && has_required_telemetry_reject(rules)
+        && rules.last().map(is_exact_catchall_reject).unwrap_or(false)
 }
-
 pub fn build_single_node_probe_config(node: &ProxyNode, port: u16) -> Result<Value, String> {
     let outbounds = build_node_outbounds(node, "upstream")?;
     Ok(json!({
@@ -791,85 +1531,186 @@ pub fn build_single_node_probe_config(node: &ProxyNode, port: u16) -> Result<Val
     }))
 }
 
+/// Strict whitelist verification of a live / probe sing-box config. Any deviation => `false`.
 pub fn verify_fail_closed(config: &Value) -> bool {
+    let Some(rules) = verify_top_level_shape(config) else {
+        return false;
+    };
+
+    // ---- inbounds: loopback-only `mixed`, unique tags, never on a well-known local proxy port
+    let Some(inbounds) = config.get("inbounds").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    if inbounds.is_empty() {
+        return false;
+    }
+    let mut inbound_tags: HashSet<&str> = HashSet::new();
+    for ib in inbounds {
+        let Some(obj) = ib.as_object() else {
+            return false;
+        };
+        if !obj
+            .keys()
+            .all(|k| ["type", "tag", "listen", "listen_port"].contains(&k.as_str()))
+        {
+            return false;
+        }
+        if obj.get("type").and_then(|v| v.as_str()) != Some("mixed")
+            || obj.get("listen").and_then(|v| v.as_str()) != Some("127.0.0.1")
+        {
+            return false;
+        }
+        let Some(port) = obj.get("listen_port").and_then(|v| v.as_u64()) else {
+            return false;
+        };
+        if !(1..=65535).contains(&port) || KNOWN_LOCAL_PROXY_PORTS.contains(&(port as u16)) {
+            return false;
+        }
+        let tag = obj.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+        if tag.is_empty() || !inbound_tags.insert(tag) {
+            return false;
+        }
+    }
+
+    // ---- outbounds: only vless/vmess/http/socks; `-jump` = loopback HTTP relay, nothing else
     let Some(outbounds) = config.get("outbounds").and_then(|v| v.as_array()) else {
         return false;
     };
     if outbounds.is_empty() {
         return false;
     }
-
-    let mut jump_tags: HashSet<&str> = HashSet::new();
+    let mut by_tag: HashMap<&str, &Value> = HashMap::new();
     for o in outbounds {
         let typ = o.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if typ == "direct" {
-            return false;
-        }
-        if !["vless", "vmess", "http", "socks", "urltest"].contains(&typ) {
+        if !["vless", "vmess", "http", "socks"].contains(&typ) {
             return false;
         }
         let tag = o.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+        if tag.is_empty() || by_tag.insert(tag, o).is_some() {
+            return false;
+        }
+    }
+    let is_jump_tag = |t: &str| t.ends_with("-jump");
+    // sing-box's implicit default outbound is the first one: never a local jump.
+    if outbounds[0]
+        .get("tag")
+        .and_then(|v| v.as_str())
+        .map(is_jump_tag)
+        .unwrap_or(true)
+    {
+        return false;
+    }
+    for o in outbounds {
+        let typ = o.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let tag = o.get("tag").and_then(|v| v.as_str()).unwrap_or("");
         let server = o.get("server").and_then(|v| v.as_str()).unwrap_or("");
-        let is_jump = tag.ends_with("-jump") || (!server.is_empty() && is_private_or_local_host(server));
-        if is_jump {
-            // Local jump relays may ONLY be HTTP loopback relays and must NEVER be routed directly
-            if typ != "http" || tag.is_empty() {
+        if server.is_empty() || !outbound_port_valid(o) {
+            return false;
+        }
+        if is_jump_tag(tag) {
+            if typ != "http" || !is_loopback_ip_literal(server) || o.get("detour").is_some() {
                 return false;
             }
-            jump_tags.insert(tag);
+            continue;
+        }
+        // Outbounds pointing at private/loopback servers must be jumps.
+        if is_private_or_local_host(server) {
+            return false;
+        }
+        let detour = o.get("detour");
+        if let Some(d) = detour {
+            let Some(dt) = d.as_str() else {
+                return false;
+            };
+            let Some(target) = by_tag.get(dt) else {
+                return false;
+            };
+            if !is_jump_tag(dt)
+                || target.get("type").and_then(|v| v.as_str()) != Some("http")
+                || !target
+                    .get("server")
+                    .and_then(|v| v.as_str())
+                    .map(is_loopback_ip_literal)
+                    .unwrap_or(false)
+            {
+                return false;
+            }
+        }
+        if exit_outbound_security_error(typ, o, detour.is_some(), tag).is_some() {
+            return false;
         }
     }
 
-    let Some(rules) = config.pointer("/route/rules").and_then(|v| v.as_array()) else {
+    // ---- route rules
+    if rules.len() < 3 || rule_action(&rules[0]) != Some("sniff") {
         return false;
-    };
-
-    let has_sniff = rules
-        .first()
-        .and_then(|r| r.get("action").and_then(|a| a.as_str()))
-        == Some("sniff");
-
-    let has_telemetry_reject = rules.iter().any(|r| {
-        r.get("action").and_then(|a| a.as_str()) == Some("reject")
-            && r.get("domain_suffix")
-                .and_then(|d| d.as_array())
-                .map(|arr| {
-                    arr.iter().any(|x| x.as_str() == Some("sentry.io"))
-                        && arr
-                            .iter()
-                            .any(|x| x.as_str() == Some("browser-intake-us5-datadoghq.com"))
-                })
-                .unwrap_or(false)
-    });
-
-    let has_catchall_reject = rules
-        .last()
-        .and_then(|r| r.get("action").and_then(|a| a.as_str()))
-        == Some("reject");
-
-    // Ensure no route rule targets an HTTP detour-jump outbound directly
-    let routes_to_jump = rules.iter().any(|r| {
-        r.get("outbound")
-            .and_then(|o| o.as_str())
-            .map(|tag| jump_tags.contains(tag))
-            .unwrap_or(false)
-    });
-
-    // Every route rule must strictly allow TCP only so UDP / QUIC / WebRTC STUN
-    // falls through to the final catch-all reject rule (zero UDP/QUIC leaks!)
-    let all_routes_tcp_only = rules
-        .iter()
-        .filter(|r| r.get("action").and_then(|a| a.as_str()) == Some("route"))
-        .all(|r| {
-            r.get("network")
-                .and_then(|n| n.as_array())
-                .map(|arr| arr.len() == 1 && arr[0].as_str() == Some("tcp"))
-                .unwrap_or(false)
-        });
-
-    has_sniff && has_telemetry_reject && has_catchall_reject && !routes_to_jump && all_routes_tcp_only
+    }
+    if !rules.last().map(is_exact_catchall_reject).unwrap_or(false) {
+        return false;
+    }
+    if !has_required_telemetry_reject(rules) {
+        return false;
+    }
+    const RULE_KEYS: &[&str] = &[
+        "inbound",
+        "network",
+        "action",
+        "outbound",
+        "domain_suffix",
+        "ip_cidr",
+    ];
+    for r in rules {
+        let Some(obj) = r.as_object() else {
+            return false;
+        };
+        // No logical / inverted / rule-set rules: plain whitelisted matchers only.
+        if !obj.keys().all(|k| RULE_KEYS.contains(&k.as_str())) {
+            return false;
+        }
+        if let Some(inb) = obj.get("inbound") {
+            let Some(arr) = inb.as_array() else {
+                return false;
+            };
+            if arr.is_empty()
+                || !arr
+                    .iter()
+                    .all(|t| t.as_str().map(|s| inbound_tags.contains(s)).unwrap_or(false))
+            {
+                return false;
+            }
+        }
+        // Any rule naming an outbound must be a route rule targeting an existing non-jump outbound.
+        if let Some(out) = obj.get("outbound") {
+            let Some(tag) = out.as_str() else {
+                return false;
+            };
+            if !by_tag.contains_key(tag) || is_jump_tag(tag) || rule_action(r) != Some("route") {
+                return false;
+            }
+        }
+        match rule_action(r) {
+            Some("sniff") | Some("reject") => {}
+            Some("route") => {
+                // Strict 1:1, TCP only (UDP / QUIC / STUN fall through to the final reject).
+                let tcp_only = obj
+                    .get("network")
+                    .and_then(|n| n.as_array())
+                    .map(|arr| arr.len() == 1 && arr[0].as_str() == Some("tcp"))
+                    .unwrap_or(false);
+                let single_inbound = obj
+                    .get("inbound")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len() == 1)
+                    .unwrap_or(false);
+                if !tcp_only || !single_inbound || obj.get("outbound").is_none() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }
-
 pub fn check_config_with_singbox(bin: &Path, cfg_path: &Path) -> Result<(), String> {
     let out = Command::new(bin)
         .args(["check", "-c"])
@@ -926,19 +1767,202 @@ fn is_managed_singbox_pid(pid: u32) -> bool {
     }
 }
 
-fn find_running_hub_singbox_pid() -> Option<u32> {
+/// Every running managed hub sing-box (LaunchAgent job, detached fallback, in-app child).
+fn find_all_hub_singbox_pids() -> Vec<u32> {
     let cfg_str = singbox_config_path().to_string_lossy().to_string();
-    let out = Command::new("pgrep")
-        .args(["-f", &cfg_str])
+    let Ok(out) = Command::new("pgrep").args(["-f", &cfg_str]).output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .filter(|pid| is_managed_singbox_pid(*pid))
+        .collect()
+}
+
+fn find_running_hub_singbox_pid() -> Option<u32> {
+    find_all_hub_singbox_pids().into_iter().next()
+}
+
+/// PID of the LaunchAgent's own running job (`pid = N` in `launchctl print`), if any.
+fn launch_agent_job_pid() -> Option<u32> {
+    let service = format!("gui/{}/{LAUNCH_AGENT_LABEL}", current_uid());
+    let out = Command::new("launchctl")
+        .args(["print", &service])
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.trim().parse::<u32>().ok())
-        .find(|pid| is_managed_singbox_pid(*pid))
+    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| {
+        l.trim()
+            .strip_prefix("pid = ")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+    })
+}
+
+/// One `lsof` snapshot of every listening TCP socket: port -> owning pids (any local address).
+/// `None` when lsof cannot be executed.
+fn listening_port_owners() -> Option<HashMap<u16, HashSet<u32>>> {
+    // Bounded: a hung lsof must not stall the watchdog forever (None => callers fail closed).
+    let mut child = Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-b", "-w", "-iTCP", "-sTCP:LISTEN", "-Fpn"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stdout, &mut buf);
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(30)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let out_bytes = reader.join().ok()?;
+    let out = std::process::Output {
+        status: child.wait().ok()?,
+        stdout: out_bytes,
+        stderr: Vec::new(),
+    };
+    let mut map: HashMap<u16, HashSet<u32>> = HashMap::new();
+    let mut cur: Option<u32> = None;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(p) = line.strip_prefix('p') {
+            cur = p.trim().parse::<u32>().ok();
+        } else if let Some(name) = line.strip_prefix('n') {
+            let port = name
+                .rsplit(':')
+                .next()
+                .and_then(|s| s.trim().parse::<u16>().ok());
+            if let (Some(pid), Some(port)) = (cur, port) {
+                map.entry(port).or_default().insert(pid);
+            }
+        }
+    }
+    Some(map)
+}
+
+/// Subset of `ports` that are listening but NOT exclusively held by the managed hub sing-box:
+/// any foreign pid on the port (127.0.0.1, ::1 or wildcard), or a listener whose owner is not
+/// visible to us (other user / root), or lsof unavailable while the port is listening.
+fn foreign_held_ports(ports: &[u16]) -> Vec<u16> {
+    if ports.is_empty() {
+        return Vec::new();
+    }
+    let owners = listening_port_owners();
+    let mut managed_cache: HashMap<u32, bool> = HashMap::new();
+    let mut foreign = Vec::new();
+    for &port in ports {
+        let pids = owners.as_ref().and_then(|m| m.get(&port));
+        let is_foreign = match pids {
+            Some(set) if !set.is_empty() => set.iter().any(|pid| {
+                !*managed_cache
+                    .entry(*pid)
+                    .or_insert_with(|| is_managed_singbox_pid(*pid))
+            }),
+            _ => is_port_listening(port),
+        };
+        if is_foreign {
+            foreign.push(port);
+        }
+    }
+    foreign
+}
+
+/// `true` only if 127.0.0.1:`port` is listening AND every process listening on that port (any
+/// local address) is the hub's own managed sing-box (no foreign or invisible listener).
+pub fn hub_owns_port(port: u16) -> bool {
+    is_port_listening(port) && foreign_held_ports(&[port]).is_empty()
+}
+
+/// `true` only if 127.0.0.1:`port` is listening AND `pid` is the only process listening on it
+/// (any local address). For the temporary inspector sing-box, which `hub_owns_port` rejects.
+pub fn port_held_only_by_pid(port: u16, pid: u32) -> bool {
+    is_port_listening(port)
+        && listening_port_owners()
+            .and_then(|m| m.get(&port).cloned())
+            .is_some_and(|set| !set.is_empty() && set.iter().all(|p| *p == pid))
+}
+
+/// End the sessions configured to use any of `ports` (official accounts' Claude + isolated Chrome,
+/// Magpie bindings' Claude, the Magpie sign-in browser) so none of them keeps connecting to a port
+/// that a foreign listener can receive.
+/// Watchdog (user-approved): if any account / Magpie binding / sign-in slot port is now held by a
+/// process other than the hub's own sing-box, kill the sessions pinned to it so their traffic can
+/// never flow through that program. A port that is simply not listening is left alone (refused =
+/// already fail-closed; also avoids killing sessions during a normal reload gap). One lsof call.
+pub fn kill_sessions_on_foreign_ports(state: &AppState) -> Vec<u16> {
+    let mut ports: Vec<u16> = state
+        .accounts
+        .iter()
+        .filter(|a| a.kind == AccountKind::Official)
+        .filter_map(|a| a.local_port)
+        .chain(state.magpie_bindings.iter().filter_map(|b| b.local_port))
+        .chain(state.magpie_signin_slot.as_ref().map(|s| s.local_port))
+        .chain(state.service_accounts.iter().filter_map(|a| a.local_port))
+        .filter(|p| *p != 0)
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    let mut foreign = foreign_held_ports(&ports);
+    if !foreign.is_empty() {
+        // Confirm with a second snapshot: a sing-box restart between lsof and ps (or a one-off
+        // lsof/ps failure) looks foreign exactly once and must not kill every legitimate session.
+        std::thread::sleep(Duration::from_millis(1500));
+        let again = foreign_held_ports(&foreign);
+        foreign.retain(|p| again.contains(p));
+    }
+    if !foreign.is_empty() {
+        terminate_sessions_on_ports(state, &foreign);
+    }
+    foreign
+}
+
+/// Watchdog helper for a single port: listening AND not held exclusively by its expected owner
+/// (the hub sing-box, or `inspector_pid` for a temporary inspector). Not listening => false.
+pub fn port_taken_by_foreign(port: u16, inspector_pid: Option<u32>) -> bool {
+    match inspector_pid {
+        None => !foreign_held_ports(&[port]).is_empty(),
+        Some(pid) => is_port_listening(port) && !port_held_only_by_pid(port, pid),
+    }
+}
+
+fn terminate_sessions_on_ports(state: &AppState, ports: &[u16]) {
+    for acc in &state.accounts {
+        if acc.kind == AccountKind::Official && acc.local_port.is_some_and(|p| ports.contains(&p)) {
+            let _ = crate::accounts::terminate_account_processes(acc);
+        }
+    }
+    for b in &state.magpie_bindings {
+        if b.local_port.is_some_and(|p| ports.contains(&p)) {
+            let _ = crate::magpie_bridge::terminate_magpie_binding_processes(&b.id);
+        }
+    }
+    if let Some(ref slot) = state.magpie_signin_slot {
+        if ports.contains(&slot.local_port) {
+            crate::magpie_bridge::kill_signin_slot_browser(slot);
+        }
+    }
+    for acc in &state.service_accounts {
+        if acc.local_port.is_some_and(|p| ports.contains(&p)) {
+            let _ = crate::antigravity::terminate_service_account_chrome(acc);
+        }
+    }
 }
 
 fn terminate_pid_gracefully(pid: u32) {
@@ -1036,8 +2060,23 @@ fn is_live_config_in_sync_with_pid(state: &AppState, running_pid: Option<u32>) -
     if disk_val != expected_val {
         return false;
     }
+    let sb_path = singbox_sandbox_profile_path();
+    let expected_sb = build_singbox_sandbox_profile(&expected_val);
+    let Ok(disk_sb) = fs::read_to_string(&sb_path) else {
+        return false;
+    };
+    if disk_sb != expected_sb {
+        return false;
+    }
+    if is_launch_agent_loaded() {
+        if let Some(bin) = find_singbox_binary() {
+            if !is_launch_agent_plist_sandboxed(&bin, &cfg_path, &sb_path) {
+                return false;
+            }
+        }
+    }
     if let Some(pid) = running_pid {
-        if is_pid_older_than_config(pid, &cfg_path) {
+        if is_pid_older_than_config(pid, &cfg_path) || is_pid_older_than_config(pid, &sb_path) {
             return false;
         }
     }
@@ -1108,7 +2147,10 @@ impl SingboxManager {
             return Err(err);
         }
 
-        let mut child = Command::new(&bin)
+        let sb_profile = build_singbox_sandbox_profile(&cfg);
+        let mut child = Command::new(SANDBOX_EXEC_BIN)
+            .args(["-p", &sb_profile])
+            .arg(&bin)
             .args(["run", "-c"])
             .arg(&tmp_cfg)
             .stdout(Stdio::null())
@@ -1116,7 +2158,7 @@ impl SingboxManager {
             .spawn()
             .map_err(|e| {
                 let _ = fs::remove_file(&tmp_cfg);
-                format!("启动临时检测 sing-box 失败: {e}")
+                format!("启动临时检测 sing-box (sandbox-exec) 失败: {e}")
             })?;
         let pid = child.id();
 
@@ -1200,6 +2242,10 @@ impl SingboxManager {
 
     pub fn stop(&self) -> Result<(), String> {
         let _lock = self.lifecycle_lock.lock().map_err(|e| e.to_string())?;
+        self.stop_all_unlocked()
+    }
+
+    fn stop_all_unlocked(&self) -> Result<(), String> {
         self.cleanup_inspector_proxies();
         self.stop_in_app_unlocked()?;
         if is_launch_agent_loaded() {
@@ -1214,15 +2260,23 @@ impl SingboxManager {
         Ok(())
     }
 
-    fn spawn_detached_unlocked(&self, bin: &Path, live_cfg_path: &Path) -> Result<(), String> {
+    fn spawn_detached_unlocked(
+        &self,
+        bin: &Path,
+        live_cfg_path: &Path,
+        sb_path: &Path,
+    ) -> Result<(), String> {
         self.stop_in_app_unlocked()?;
         if let Some(pid) = find_running_hub_singbox_pid() {
             terminate_pid_gracefully(pid);
         }
 
-        // Spawn detached in its own process group (process_group(0)) so closing or quitting
-        // Claude Proxy Hub GUI NEVER kills sing-box or disconnects active Claude sessions!
-        let child = Command::new(bin)
+        // Spawn detached in its own process group (process_group(0)) inside Seatbelt sandbox-exec
+        // so closing or quitting Claude Proxy Hub GUI NEVER kills sing-box or drops kernel confinement.
+        let child = Command::new(SANDBOX_EXEC_BIN)
+            .arg("-f")
+            .arg(sb_path)
+            .arg(bin)
             .args(["run", "-c"])
             .arg(live_cfg_path)
             .stdin(Stdio::null())
@@ -1230,7 +2284,7 @@ impl SingboxManager {
             .stderr(Stdio::null())
             .process_group(0)
             .spawn()
-            .map_err(|e| format!("启动 sing-box 进程失败: {e}"))?;
+            .map_err(|e| format!("启动 sing-box (sandbox-exec) 进程失败: {e}"))?;
 
         let pid = child.id();
         let _ = atomic_write(&singbox_pid_path(), pid.to_string().as_bytes(), 0o600);
@@ -1249,65 +2303,113 @@ impl SingboxManager {
         ensure_secure_log_file(&log_path);
 
         let plist_path = launch_agent_plist_path();
-        let allow_standby = is_launch_agent_loaded() || plist_path.is_file();
-        let (cfg, is_standby) = if allow_standby {
-            build_multi_account_or_standby_config(state, Some(&log_path))?
-        } else {
-            (build_multi_account_config(state, Some(&log_path))?, false)
+        // Bindings whose node is refused are left out (their ports stay closed) and reported.
+        let (built, refused) = build_live_config(state, &log_path)?;
+        let Some((cfg, is_standby)) = built else {
+            let mut msg = no_inbound_error(&refused);
+            if !refused.is_empty() {
+                // Every binding was refused and no standby config is allowed: nothing may keep
+                // serving the previous port -> node mapping.
+                let _ = self.stop_all_unlocked();
+                msg.push_str("。为防止继续使用旧的端口映射，已停止引擎");
+                *self.last_error.lock().unwrap() = Some(msg.clone());
+            }
+            return Err(msg);
         };
-        let verified = if is_standby {
-            verify_standby_fail_closed(&cfg)
-        } else {
-            verify_fail_closed(&cfg)
+        verify_live_config(&cfg, is_standby)?;
+
+        // Stage with unique filename & validate both config.json and sandbox.sb before touching running instance
+        let sb_path = match write_checked_live_config_and_sandbox(&bin, &cfg) {
+            Ok(p) => p,
+            Err(err) => {
+                *self.last_error.lock().unwrap() = Some(err.clone());
+                return Err(err);
+            }
         };
-        if !verified {
-            return Err("安全拦截：生成的配置未通过 fail-closed 校验！".to_string());
-        }
-
-        // Stage with unique filename & validate before touching running instance
-        let staged_path = hub_root()
-            .join("sing-box")
-            .join(format!("config.staged.{}.json", Uuid::new_v4()));
-        let bytes = serde_json::to_vec_pretty(&cfg).map_err(|e| e.to_string())?;
-        atomic_write(&staged_path, &bytes, 0o600)?;
-
-        if let Err(err) = check_config_with_singbox(&bin, &staged_path) {
-            let _ = fs::remove_file(&staged_path);
-            *self.last_error.lock().unwrap() = Some(err.clone());
-            return Err(err);
-        }
-
         let live_cfg_path = singbox_config_path();
-        atomic_write(&live_cfg_path, &bytes, 0o600)?;
-        let _ = fs::remove_file(&staged_path);
 
         // If LaunchAgent is loaded (or plist exists and isn't disabled by macOS BTM), coordinate via launchctl.
-        // If macOS Login Items temporarily blocks bootstrap, fall back cleanly to detached spawn so Claude never drops!
+        // Automatically upgrades legacy pre-sandbox plists to `/usr/bin/sandbox-exec -f sandbox.sb`.
+        // If macOS Login Items temporarily blocks bootstrap, fall back cleanly to sandboxed detached spawn!
 
-        let prev_pid = find_running_hub_singbox_pid();
+        let mut prev_pid: Option<u32> = None;
         let mut awaited_new_pid = false;
 
         if is_launch_agent_loaded() {
             self.stop_in_app_unlocked()?;
-            let service = format!("gui/{}/{LAUNCH_AGENT_LABEL}", current_uid());
-            let out = Command::new("launchctl")
-                .args(["kickstart", "-k", &service])
-                .output()
-                .map_err(|e| format!("重启 LaunchAgent sing-box 失败: {e}"))?;
-            if !out.status.success() {
-                let err = format!(
-                    "launchctl kickstart 失败: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-                *self.last_error.lock().unwrap() = Some(err.clone());
-                return Err(err);
+            // A leftover detached / pid-file sing-box that is not launchd's own job would survive
+            // `kickstart -k` and keep serving the old mapping: terminate it first.
+            let job_pid = launch_agent_job_pid();
+            for pid in find_all_hub_singbox_pids() {
+                if Some(pid) != job_pid {
+                    terminate_pid_gracefully(pid);
+                }
             }
-            *self.last_error.lock().unwrap() = None;
-            awaited_new_pid = prev_pid.is_some();
+            prev_pid = job_pid;
+            let domain = format!("gui/{}", current_uid());
+            let service = format!("{domain}/{LAUNCH_AGENT_LABEL}");
+            if !is_launch_agent_plist_sandboxed(&bin, &live_cfg_path, &sb_path) {
+                let _ = Command::new("launchctl")
+                    .args(["bootout", &service])
+                    .output();
+                if let Some(pid) = job_pid {
+                    terminate_pid_gracefully(pid);
+                }
+                let unload_deadline = Instant::now() + Duration::from_millis(1500);
+                while Instant::now() < unload_deadline && is_launch_agent_loaded() {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                let plist_xml = build_launch_agent_plist_xml(&bin, &live_cfg_path, &sb_path);
+                atomic_write(&plist_path, plist_xml.as_bytes(), 0o644)?;
+                let _ = Command::new("launchctl")
+                    .args(["enable", &service])
+                    .output();
+                let out = Command::new("launchctl")
+                    .args(["bootstrap", &domain])
+                    .arg(&plist_path)
+                    .output()
+                    .map_err(|e| format!("升级 LaunchAgent 沙箱失败: {e}"))?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let btm_blocked = is_launch_agent_disabled_by_system()
+                        || stderr.contains("125")
+                        || stderr.contains("126")
+                        || stderr.to_ascii_lowercase().contains("not permitted");
+                    if btm_blocked {
+                        self.spawn_detached_unlocked(&bin, &live_cfg_path, &sb_path)?;
+                    } else {
+                        let err = format!("升级 LaunchAgent 沙箱失败: {stderr}");
+                        *self.last_error.lock().unwrap() = Some(err.clone());
+                        return Err(err);
+                    }
+                } else {
+                    *self.last_error.lock().unwrap() = None;
+                }
+            } else {
+                let out = Command::new("launchctl")
+                    .args(["kickstart", "-k", &service])
+                    .output()
+                    .map_err(|e| format!("重启 LaunchAgent sing-box 失败: {e}"))?;
+                if !out.status.success() {
+                    let err = format!(
+                        "launchctl kickstart 失败: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                    *self.last_error.lock().unwrap() = Some(err.clone());
+                    return Err(err);
+                }
+                *self.last_error.lock().unwrap() = None;
+            }
+            // After `kickstart -k` or plist re-bootstrap, launchd must run a NEW job process.
+            awaited_new_pid = true;
         } else if plist_path.is_file() && !is_launch_agent_disabled_by_system() {
             self.stop_in_app_unlocked()?;
             if let Some(pid) = find_running_hub_singbox_pid() {
                 terminate_pid_gracefully(pid);
+            }
+            if !is_launch_agent_plist_sandboxed(&bin, &live_cfg_path, &sb_path) {
+                let plist_xml = build_launch_agent_plist_xml(&bin, &live_cfg_path, &sb_path);
+                atomic_write(&plist_path, plist_xml.as_bytes(), 0o644)?;
             }
             let domain = format!("gui/{}", current_uid());
             let service = format!("{domain}/{LAUNCH_AGENT_LABEL}");
@@ -1326,8 +2428,8 @@ impl SingboxManager {
                     || stderr.contains("126")
                     || stderr.to_ascii_lowercase().contains("not permitted");
                 if btm_blocked {
-                    // Fall back to detached background daemon so live Claude never disconnects while waiting for macOS BTM approval
-                    self.spawn_detached_unlocked(&bin, &live_cfg_path)?;
+                    // Fall back to sandboxed detached background daemon so live Claude never disconnects while waiting for macOS BTM approval
+                    self.spawn_detached_unlocked(&bin, &live_cfg_path, &sb_path)?;
                 } else {
                     let err = format!("launchctl bootstrap 失败: {stderr}");
                     *self.last_error.lock().unwrap() = Some(err.clone());
@@ -1337,63 +2439,40 @@ impl SingboxManager {
                 *self.last_error.lock().unwrap() = None;
             }
         } else {
-            self.spawn_detached_unlocked(&bin, &live_cfg_path)?;
+            self.spawn_detached_unlocked(&bin, &live_cfg_path, &sb_path)?;
         }
 
-        // Wait up to 3.5 seconds for ALL expected ports (standalone + Magpie bindings + active signin slot) to come online
-        let node_ids: HashSet<&str> = state.nodes.iter().map(|n| n.id.as_str()).collect();
-        let mut expected_ports: Vec<u16> = state
-            .accounts
-            .iter()
-            .filter(|a| {
-                a.kind == AccountKind::Official
-                    && a.node_id
-                        .as_deref()
-                        .map(|nid| node_ids.contains(nid))
-                        .unwrap_or(false)
+        // Wait up to 4 seconds for every inbound port of the config just written to come online
+        // (refused bindings have no inbound, so their ports are not expected).
+        let mut expected_ports: Vec<u16> = cfg
+            .get("inbounds")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|ib| ib.get("listen_port").and_then(|p| p.as_u64()))
+                    .map(|p| p as u16)
+                    .collect()
             })
-            .filter_map(|a| a.local_port)
-            .collect();
-        expected_ports.extend(
-            state
-                .magpie_bindings
-                .iter()
-                .filter(|b| {
-                    b.node_id
-                        .as_deref()
-                        .map(|nid| node_ids.contains(nid))
-                        .unwrap_or(false)
-                })
-                .filter_map(|b| b.local_port),
-        );
-        if let Some(ref slot) = state.magpie_signin_slot {
-            if slot.expires_at_unix > Utc::now().timestamp()
-                && node_ids.contains(slot.node_id.as_str())
-            {
-                expected_ports.push(slot.local_port);
-            }
-        }
-        expected_ports.extend(
-            state
-                .nodes
-                .iter()
-                .filter(|n| n.local_socks_enabled)
-                .filter_map(|n| n.local_socks_port),
-        );
+            .unwrap_or_default();
         expected_ports.sort_unstable();
         expected_ports.dedup();
 
         let deadline = Instant::now() + Duration::from_millis(4000);
+        let mut pid_ready = !awaited_new_pid;
         while Instant::now() < deadline {
-            let pid_ready = if awaited_new_pid {
-                find_running_hub_singbox_pid().is_some_and(|p| Some(p) != prev_pid)
-            } else {
-                true
-            };
+            pid_ready = !awaited_new_pid
+                || find_running_hub_singbox_pid().is_some_and(|p| Some(p) != prev_pid);
             if pid_ready && expected_ports.iter().all(|p| is_port_listening(*p)) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(120));
+        }
+        if !pid_ready {
+            // The old process may still be serving the previous mapping: fail closed.
+            let _ = self.stop_all_unlocked();
+            let msg = "安全拦截：LaunchAgent 重启 sing-box 后没有出现新的进程（旧配置可能仍在运行），已停止引擎。请点击「启动/重载引擎」重试".to_string();
+            *self.last_error.lock().unwrap() = Some(msg.clone());
+            return Err(msg);
         }
 
         // Verify in-app child process didn't immediately crash
@@ -1429,7 +2508,53 @@ impl SingboxManager {
             return Err(msg);
         }
 
+        // Every expected inbound must be held by OUR managed sing-box. A foreign listener (Docker,
+        // another proxy, a squatter) on an account port would receive Claude traffic and egress it
+        // with an unknown IP: end the sessions using those ports FIRST (once our engine stops, a
+        // co-bound wildcard listener receives their connections), then stop the engine.
+        let foreign = foreign_held_ports(&expected_ports);
+        if !foreign.is_empty() {
+            terminate_sessions_on_ports(state, &foreign);
+            let _ = self.stop_all_unlocked();
+            let msg = format!(
+                "安全拦截：本地端口 [{}] 正被本机其他程序监听（不是本软件管理的 sing-box），为防止流量经外部程序以未知 IP 发出，已结束使用这些端口的会话并停止引擎。请关闭占用程序，或点击「启动/重载引擎」自动重新分配端口后重试",
+                foreign
+                    .iter()
+                    .map(|p| p.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            *self.last_error.lock().unwrap() = Some(msg.clone());
+            return Err(msg);
+        }
+
+        if !refused.is_empty() {
+            *self.last_error.lock().unwrap() = Some(refused_bindings_warning(&refused));
+        }
         Ok(self.status(state))
+    }
+
+    /// Build + fail-closed-verify + `sing-box check` the live config (the standby config when the
+    /// LaunchAgent is loaded or its plist exists, same choice as `start_or_reload`) and atomically
+    /// write it to config.json WITHOUT starting / stopping / kickstarting anything, so a later
+    /// RunAtLoad never starts a stale port -> node mapping.
+    pub fn persist_config_only(&self, state: &AppState) -> Result<(), String> {
+        let _lock = self.lifecycle_lock.lock().map_err(|e| e.to_string())?;
+        ensure_hub_dirs()?;
+        let bin = find_singbox_binary()
+            .ok_or_else(|| "尚未安装内置 sing-box，请先在「环境引导」点击一键下载。".to_string())?;
+        let log_path = singbox_log_path();
+        ensure_secure_log_file(&log_path);
+        let (built, refused) = build_live_config(state, &log_path)?;
+        let Some((cfg, is_standby)) = built else {
+            return Err(no_inbound_error(&refused));
+        };
+        verify_live_config(&cfg, is_standby)?;
+        write_checked_live_config(&bin, &cfg)?;
+        if !refused.is_empty() {
+            *self.last_error.lock().unwrap() = Some(refused_bindings_warning(&refused));
+        }
+        Ok(())
     }
 
     pub fn status(&self, state: &AppState) -> EngineStatus {
@@ -1526,6 +2651,45 @@ impl SingboxManager {
                 }
             }
         }
+        if let (Some(gw_port), Some(active_id)) = (
+            state.antigravity.gateway_port,
+            state.antigravity.active_account_id.as_deref(),
+        ) {
+            if let Some(active_ag) = state
+                .service_accounts
+                .iter()
+                .find(|a| a.id == active_id && a.provider == ServiceProvider::Antigravity)
+            {
+                if let Some(node) = active_ag
+                    .node_id
+                    .as_deref()
+                    .and_then(|nid| node_map.get(nid))
+                {
+                    active_ports.push(PortBinding {
+                        account_id: "ag-gateway".to_string(),
+                        account_name: format!("Antigravity 网关 · {}", active_ag.name),
+                        node_id: node.id.clone(),
+                        node_name: node.name.clone(),
+                        port: gw_port,
+                        listening: is_port_listening(gw_port),
+                    });
+                }
+            }
+        }
+        for acc in &state.service_accounts {
+            if let (Some(node_id), Some(port)) = (&acc.node_id, acc.local_port) {
+                if let Some(node) = node_map.get(node_id.as_str()) {
+                    active_ports.push(PortBinding {
+                        account_id: format!("svc-{}", acc.id),
+                        account_name: format!("{} · {}", acc.provider.label(), acc.name),
+                        node_id: node.id.clone(),
+                        node_name: node.name.clone(),
+                        port,
+                        listening: is_port_listening(port),
+                    });
+                }
+            }
+        }
         for node in &state.nodes {
             if node.local_socks_enabled {
                 if let Some(port) = node.local_socks_port {
@@ -1542,14 +2706,37 @@ impl SingboxManager {
         }
 
         let cfg_path = singbox_config_path();
-        let fail_closed_verified = fs::read_to_string(&cfg_path)
+        let mut fail_closed_verified = fs::read_to_string(&cfg_path)
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .map(|v| verify_fail_closed(&v) || verify_standby_fail_closed(&v))
             .unwrap_or(false);
         let config_in_sync = is_live_config_in_sync_with_pid(state, pid);
 
-        let last_error = self.last_error.lock().ok().and_then(|g| g.clone());
+        let mut last_error = self.last_error.lock().ok().and_then(|g| g.clone());
+
+        // Expected inbound ports held by a foreign process are NOT ours: never report them as
+        // listening, and flag the engine as not fail-closed.
+        let mut expected: Vec<u16> = active_ports.iter().map(|b| b.port).collect();
+        expected.sort_unstable();
+        expected.dedup();
+        let foreign = foreign_held_ports(&expected);
+        if !foreign.is_empty() {
+            for b in &mut active_ports {
+                if foreign.contains(&b.port) {
+                    b.listening = false;
+                }
+            }
+            fail_closed_verified = false;
+            last_error = Some(format!(
+                "安全警告：本地端口 [{}] 正被本机其他程序监听（不是本软件管理的 sing-box），连接这些端口的流量不受保护。请关闭占用程序，或点击「启动/重载引擎」自动重新分配端口",
+                foreign
+                    .iter()
+                    .map(|p| p.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
         let autostart_installed = launch_agent_plist_path().is_file();
         let autostart_loaded = is_launch_agent_loaded();
         let autostart_disabled_by_system = is_launch_agent_disabled_by_system();
@@ -2422,6 +3609,7 @@ pub fn switch_residential_protocol(node: &ProxyNode, target: Protocol) -> Option
     }
     let mut cloned = node.clone();
     cloned.protocol = target.clone();
+    cloned.updated_at = Some(Utc::now().to_rfc3339());
     if let Some(m) = cloned.outbound_json.as_object_mut() {
         match target {
             Protocol::Socks => {
@@ -2510,13 +3698,16 @@ pub async fn probe_node_ephemeral(node: &ProxyNode) -> Result<NodeProbeResult, S
 
     check_config_with_singbox(&bin, &tmp_cfg)?;
 
-    let child = Command::new(&bin)
+    let sb_profile = build_singbox_sandbox_profile(&cfg);
+    let child = Command::new(SANDBOX_EXEC_BIN)
+        .args(["-p", &sb_profile])
+        .arg(&bin)
         .args(["run", "-c"])
         .arg(&tmp_cfg)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("启动临时探测 sing-box 失败: {e}"))?;
+        .map_err(|e| format!("启动临时探测 sing-box (sandbox-exec) 失败: {e}"))?;
     guard.child = Some(child);
 
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -2589,6 +3780,19 @@ mod tests {
     use crate::parser::parse_link;
 
     #[test]
+    fn test_port_held_only_by_pid() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let me = std::process::id();
+        if listening_port_owners().is_some_and(|m| m.contains_key(&port)) {
+            assert!(port_held_only_by_pid(port, me));
+            assert!(!port_held_only_by_pid(port, me + 1));
+        }
+        drop(listener);
+        assert!(!port_held_only_by_pid(port, me));
+    }
+
+    #[test]
     fn test_multi_account_config_is_strictly_isolated_and_fail_closed() {
         let n1 = parse_link("vless://00000000-0000-4000-8000-000000000001@198.51.100.10:443?type=tcp&encryption=none&security=reality&pbk=EXAMPLE_PUBLIC_KEY_PLACEHOLDER_000000000001&fp=chrome&sni=www.example.com&sid=a1b2c3d4&flow=xtls-rprx-vision#NodeA").unwrap();
         let n2 = parse_link("vless://00000000-0000-4000-8000-000000000002@198.51.100.11:443?type=tcp&encryption=none&security=reality&pbk=EXAMPLE_PUBLIC_KEY_PLACEHOLDER_000000000002&fp=chrome&sni=www.example.com&sid=e5f60708&flow=xtls-rprx-vision#NodeB").unwrap();
@@ -2652,6 +3856,9 @@ mod tests {
             magpie_bindings: Vec::new(),
             magpie_auto_guard: false,
             magpie_signin_slot: None,
+            service_accounts: Vec::new(),
+            antigravity: crate::models::AntigravityRoutingConfig::default(),
+            hardware_slots: Vec::new(),
         };
 
         let cfg = build_multi_account_config(&state, None).expect("config builds");
@@ -2692,7 +3899,11 @@ mod tests {
                 timezone: "America/New_York".into(),
                 chrome_profile_dir: "/tmp/signin-chrome".into(),
                 expires_at_unix: Utc::now().timestamp() + 300,
+                preexisting_login_hashes: Vec::new(),
             }),
+            service_accounts: Vec::new(),
+            antigravity: crate::models::AntigravityRoutingConfig::default(),
+            hardware_slots: Vec::new(),
         };
         let mcfg = build_multi_account_config(&magpie_state, None).expect("magpie config builds");
         assert!(verify_fail_closed(&mcfg));
@@ -2726,6 +3937,9 @@ mod tests {
             magpie_bindings: Vec::new(),
             magpie_auto_guard: false,
             magpie_signin_slot: None,
+            service_accounts: Vec::new(),
+            antigravity: crate::models::AntigravityRoutingConfig::default(),
+            hardware_slots: Vec::new(),
         };
 
         let (cfg, is_standby) =
@@ -2737,20 +3951,20 @@ mod tests {
         assert_eq!(cfg["inbounds"][0]["listen"], "127.0.0.1");
         assert_eq!(cfg["inbounds"][0]["listen_port"], 10801);
 
-        // Strict Homeport chain: jump (127.0.0.1:7897) + residential exit with detour -> jump (NO urltest, NO direct)
+        // Strict Homeport chain: residential exit (FIRST, detour -> jump) + jump (127.0.0.1:7897). NO urltest, NO direct.
         let obs = cfg["outbounds"].as_array().unwrap();
         assert_eq!(obs.len(), 2);
-        assert_eq!(obs[0]["type"], "http");
-        assert_eq!(obs[0]["server"], "127.0.0.1");
-        assert_eq!(obs[0]["server_port"], 7897);
-        assert!(obs[0]["tag"].as_str().unwrap().ends_with("-jump"));
         assert_eq!(obs[1]["type"], "http");
-        assert_eq!(obs[1]["server"], "198.51.100.88");
-        assert_eq!(obs[1]["detour"], obs[0]["tag"]);
+        assert_eq!(obs[1]["server"], "127.0.0.1");
+        assert_eq!(obs[1]["server_port"], 7897);
+        assert!(obs[1]["tag"].as_str().unwrap().ends_with("-jump"));
+        assert_eq!(obs[0]["type"], "http");
+        assert_eq!(obs[0]["server"], "198.51.100.88");
+        assert_eq!(obs[0]["detour"], obs[1]["tag"]);
 
         // Tampering a route rule to target the local Clash jump directly MUST fail verify_fail_closed!
         let mut tampered = cfg.clone();
-        tampered["route"]["rules"][3]["outbound"] = obs[0]["tag"].clone();
+        tampered["route"]["rules"][3]["outbound"] = obs[1]["tag"].clone();
         assert!(!verify_fail_closed(&tampered));
     }
 
@@ -2861,6 +4075,19 @@ mod tests {
         tampered["outbounds"] = json!([{ "type": "direct", "tag": "direct" }]);
         assert!(!verify_standby_fail_closed(&tampered));
         assert!(!verify_fail_closed(&tampered));
+
+        let mut extra_top = standby.clone();
+        extra_top["dns"] = json!({ "servers": [] });
+        assert!(!verify_standby_fail_closed(&extra_top));
+        let mut route_final = standby.clone();
+        route_final["route"]["final"] = json!("direct");
+        assert!(!verify_standby_fail_closed(&route_final));
+        let mut loose_last = standby.clone();
+        loose_last["route"]["rules"][1]["inbound"] = json!(["x"]);
+        assert!(!verify_standby_fail_closed(&loose_last));
+        let mut tcp_only_last = standby.clone();
+        tcp_only_last["route"]["rules"][1]["network"] = json!(["tcp"]);
+        assert!(!verify_standby_fail_closed(&tcp_only_last));
     }
 
     #[test]
@@ -2899,5 +4126,460 @@ mod tests {
             Some(2 * 86400 + 3 * 3600 + 4 * 60 + 5)
         );
         assert_eq!(parse_ps_etime_secs("  "), None);
+    }
+
+
+    fn hardened_test_state(nodes: Vec<ProxyNode>, bindings: &[(&str, &str, u16)]) -> AppState {
+        let mut st = crate::storage::default_state();
+        st.nodes = nodes;
+        let template = st.accounts[0].clone();
+        for (name, node_id, port) in bindings {
+            let mut acc = template.clone();
+            acc.id = format!("id-{name}");
+            acc.name = name.to_string();
+            acc.alias = name.to_string();
+            acc.kind = AccountKind::Official;
+            acc.node_id = Some(node_id.to_string());
+            acc.local_port = Some(*port);
+            st.accounts.push(acc);
+        }
+        st
+    }
+
+    const TEST_REALITY_PBK: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    fn test_vless_reality(ip: &str) -> ProxyNode {
+        parse_link(&format!("vless://00000000-0000-4000-8000-000000000001@{ip}:443?type=tcp&encryption=none&security=reality&pbk={TEST_REALITY_PBK}&fp=chrome&sni=www.example.com&sid=a1b2c3d4&flow=xtls-rprx-vision#R-{ip}")).unwrap()
+    }
+
+    fn test_vmess(ip: &str, scy: &str, tls: bool) -> ProxyNode {
+        use base64::Engine;
+        let obj = json!({
+            "v": "2", "ps": format!("VM-{ip}"), "add": ip, "port": "443",
+            "id": "00000000-0000-4000-8000-000000000002", "aid": "0", "scy": scy,
+            "net": "ws", "type": "none", "host": "example.com", "path": "/ws",
+            "tls": if tls { "tls" } else { "" }, "sni": "example.com"
+        });
+        let b64 = base64::engine::general_purpose::STANDARD.encode(obj.to_string());
+        parse_link(&format!("vmess://{b64}")).unwrap()
+    }
+
+    fn with_detour(mut n: ProxyNode, host: &str, port: u16) -> ProxyNode {
+        n.detour_enabled = true;
+        n.detour_host = host.into();
+        n.detour_port = port;
+        n
+    }
+
+    #[test]
+    fn test_detour_chain_has_no_urltest_or_direct_fallback() {
+        for node in [
+            with_detour(test_vless_reality("203.0.113.10"), "127.0.0.1", 7897),
+            with_detour(test_vmess("203.0.113.11", "auto", true), "::1", 7890),
+        ] {
+            let obs = build_node_outbounds(&node, "node-x").expect("detour chain builds");
+            assert_eq!(obs.len(), 2, "exactly exit + jump: {obs:?}");
+            assert_eq!(obs[0]["tag"], "node-x");
+            assert_eq!(obs[0]["detour"], "node-x-jump");
+            assert_eq!(obs[1]["tag"], "node-x-jump");
+            assert_eq!(obs[1]["type"], "http");
+            for o in &obs {
+                let t = o["type"].as_str().unwrap();
+                assert!(t != "urltest" && t != "direct" && t != "selector");
+                assert!(!o["tag"].as_str().unwrap().ends_with("-direct"));
+            }
+            let cfg = build_single_node_probe_config(&node, 18089).unwrap();
+            assert!(verify_fail_closed(&cfg), "probe cfg must verify: {cfg}");
+        }
+    }
+
+    #[test]
+    fn test_build_node_outbounds_rejects_cleartext_and_bad_jumps() {
+        let http_plain = parse_link("http://u:p@203.0.113.20:8080").unwrap();
+        let err = build_node_outbounds(&http_plain, "t").unwrap_err();
+        assert!(err.contains("Clash 跳板"), "{err}");
+        let socks_plain = parse_link("socks5://u:p@203.0.113.21:1080").unwrap();
+        assert!(build_node_outbounds(&socks_plain, "t").is_err());
+        let https_proxy = parse_link("https://u:p@203.0.113.22:8443").unwrap();
+        assert!(build_node_outbounds(&https_proxy, "t").is_ok());
+        assert!(build_node_outbounds(&with_detour(http_plain.clone(), "127.0.0.1", 7897), "t").is_ok());
+
+        let mut vless_none = test_vless_reality("203.0.113.23");
+        vless_none.outbound_json.as_object_mut().unwrap().remove("tls");
+        assert!(build_node_outbounds(&vless_none, "t").unwrap_err().contains("VLESS"));
+
+        assert!(build_node_outbounds(&test_vmess("203.0.113.24", "auto", false), "t").is_ok());
+        assert!(build_node_outbounds(&test_vmess("203.0.113.24", "aes-128-gcm", false), "t").is_ok());
+        assert!(build_node_outbounds(&test_vmess("203.0.113.24", "none", true), "t").is_ok());
+        let mut vm_none = test_vmess("203.0.113.24", "auto", false);
+        vm_none.outbound_json["security"] = json!("none");
+        assert!(build_node_outbounds(&vm_none, "t").is_err());
+        vm_none.outbound_json["security"] = json!("zero");
+        assert!(build_node_outbounds(&vm_none, "t").is_err());
+
+        let base = test_vless_reality("203.0.113.25");
+        for bad_host in ["192.168.1.2", "localhost", "203.0.113.9", "127.1", ""] {
+            assert!(
+                build_node_outbounds(&with_detour(base.clone(), bad_host, 7897), "t").is_err(),
+                "detour host {bad_host:?} must be rejected"
+            );
+        }
+        assert!(build_node_outbounds(&with_detour(base.clone(), "127.0.0.1", 0), "t").is_err());
+
+        // Tampered state.json: outbound_json.server diverging to a private address
+        let mut tampered = base.clone();
+        tampered.outbound_json["server"] = json!("10.0.0.8");
+        assert!(build_node_outbounds(&tampered, "t").is_err());
+    }
+
+    #[test]
+    fn test_build_node_outbounds_rejects_anthropic_servers() {
+        for host in ["api.anthropic.com", "claude.ai", "160.79.104.10", "2607:6bc0::10"] {
+            let mut n = test_vless_reality("203.0.113.50");
+            n.server = host.into();
+            let err = build_node_outbounds(&n, "t").unwrap_err();
+            assert!(err.contains("Anthropic"), "node.server {host}: {err}");
+            let mut n = test_vless_reality("203.0.113.50");
+            n.outbound_json["server"] = json!(host);
+            assert!(build_node_outbounds(&n, "t").is_err(), "outbound server {host}");
+        }
+        assert!(build_node_outbounds(&test_vless_reality("203.0.113.50"), "t").is_ok());
+    }
+
+    #[test]
+    fn test_refused_node_only_closes_its_own_binding() {
+        let good = test_vless_reality("203.0.113.60");
+        // Cleartext HTTP exit without TLS or jump: refused by build_node_outbounds.
+        let bad = parse_link("http://u:p@203.0.113.61:8080").unwrap();
+        let st = hardened_test_state(
+            vec![good.clone(), bad.clone()],
+            &[("good", &good.id, 2091), ("bad", &bad.id, 2092), ("bad2", &bad.id, 2093)],
+        );
+        let (cfg, refused) = build_multi_account_config_parts(&st, None).unwrap();
+        let cfg = cfg.expect("the good binding is still served");
+        assert!(verify_fail_closed(&cfg), "{cfg}");
+        let ports: Vec<u64> = cfg["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["listen_port"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ports, vec![2091]);
+        assert!(!cfg.to_string().contains("203.0.113.61"));
+        assert_eq!(refused.len(), 2, "{refused:?}");
+        assert!(refused[0].contains("bad") && refused[0].contains("2092"), "{refused:?}");
+
+        // Every binding refused: no inbound at all -> error / 0-port standby, never the old mapping.
+        let st = hardened_test_state(vec![bad.clone()], &[("bad", &bad.id, 2092)]);
+        assert!(build_multi_account_config(&st, None).unwrap_err().contains("安全拦截"));
+        let (sb, is_standby) = build_multi_account_or_standby_config(&st, None).unwrap();
+        assert!(is_standby && verify_standby_fail_closed(&sb));
+    }
+
+    #[test]
+    fn test_listen_port_collisions_and_reserved_ports_are_hard_errors() {
+        let a = test_vless_reality("203.0.113.30");
+        let b = test_vless_reality("203.0.113.31");
+        let st = hardened_test_state(
+            vec![a.clone(), b.clone()],
+            &[("alpha", &a.id, 2081), ("beta", &b.id, 2081)],
+        );
+        let err = build_multi_account_config(&st, None).unwrap_err();
+        assert!(err.contains("alpha") && err.contains("beta") && err.contains("2081"), "{err}");
+
+        let st = hardened_test_state(vec![a.clone()], &[("clashy", &a.id, 10808)]);
+        assert!(build_multi_account_config(&st, None).unwrap_err().contains("10808"));
+
+        let jumped = with_detour(b.clone(), "127.0.0.1", 2085);
+        let st = hardened_test_state(vec![a.clone(), jumped], &[("onjump", &a.id, 2085)]);
+        assert!(build_multi_account_config(&st, None).is_err());
+
+        let mut socks_node = a.clone();
+        socks_node.local_socks_enabled = true;
+        socks_node.local_socks_port = Some(2082);
+        let st = hardened_test_state(vec![socks_node.clone()], &[("acc", &socks_node.id, 2082)]);
+        let err = build_multi_account_config(&st, None).unwrap_err();
+        assert!(err.contains("SOCKS5") && err.contains("acc"), "{err}");
+    }
+
+    fn verified_full_cfg() -> Value {
+        let a = test_vless_reality("203.0.113.40");
+        let b = with_detour(parse_link("socks5://u:p@203.0.113.41:1080").unwrap(), "127.0.0.1", 7897);
+        let st = hardened_test_state(vec![a.clone(), b.clone()], &[("a", &a.id, 2081), ("b", &b.id, 2082)]);
+        let cfg = build_multi_account_config(&st, None).unwrap();
+        assert!(verify_fail_closed(&cfg), "{cfg}");
+        cfg
+    }
+
+    #[test]
+    fn test_verify_fail_closed_whitelist_rejects_tampering() {
+        let cfg = verified_full_cfg();
+        let jump_idx = cfg["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|o| o["tag"].as_str().unwrap().ends_with("-jump"))
+            .unwrap();
+        let exit_idx = cfg["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|o| o.get("detour").is_some())
+            .unwrap();
+        let mutations: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
+            ("dns top-level", Box::new(|c| c["dns"] = json!({"servers": []}))),
+            ("experimental", Box::new(|c| c["experimental"] = json!({}))),
+            ("route.final", Box::new(|c| c["route"]["final"] = json!("node-x"))),
+            ("route.auto_detect", Box::new(|c| c["route"]["auto_detect_interface"] = json!(true))),
+            ("urltest outbound", Box::new(|c| c["outbounds"].as_array_mut().unwrap().push(json!({"type":"urltest","tag":"u","outbounds":["x"]})))),
+            ("direct outbound", Box::new(|c| c["outbounds"].as_array_mut().unwrap().push(json!({"type":"direct","tag":"d"})))),
+            ("selector outbound", Box::new(|c| c["outbounds"].as_array_mut().unwrap().push(json!({"type":"selector","tag":"s","outbounds":["x"]})))),
+            ("block outbound", Box::new(|c| c["outbounds"].as_array_mut().unwrap().push(json!({"type":"block","tag":"b"})))),
+            ("listen 0.0.0.0", Box::new(|c| c["inbounds"][0]["listen"] = json!("0.0.0.0"))),
+            ("listen ::1", Box::new(|c| c["inbounds"][0]["listen"] = json!("::1"))),
+            ("http inbound", Box::new(|c| c["inbounds"][0]["type"] = json!("http"))),
+            ("tun inbound", Box::new(|c| c["inbounds"].as_array_mut().unwrap().push(json!({"type":"tun","tag":"tun"})))),
+            ("inbound on 7890", Box::new(|c| c["inbounds"][0]["listen_port"] = json!(7890))),
+            ("inbound set_system_proxy", Box::new(|c| c["inbounds"][0]["set_system_proxy"] = json!(true))),
+            ("last rule extra key", Box::new(|c| { let n = c["route"]["rules"].as_array().unwrap().len(); c["route"]["rules"][n-1]["inbound"] = json!(["in-acc-a"]); })),
+            ("last rule tcp only", Box::new(|c| { let n = c["route"]["rules"].as_array().unwrap().len(); c["route"]["rules"][n-1]["network"] = json!(["tcp"]); })),
+            ("no sniff first", Box::new(|c| { c["route"]["rules"].as_array_mut().unwrap().remove(0); })),
+            ("route to missing outbound", Box::new(|c| c["route"]["rules"][3]["outbound"] = json!("ghost"))),
+            ("route invert", Box::new(|c| c["route"]["rules"][3]["invert"] = json!(true))),
+            ("route udp", Box::new(|c| c["route"]["rules"][3]["network"] = json!(["tcp", "udp"]))),
+            ("logical rule", Box::new(|c| { let n = c["route"]["rules"].as_array().unwrap().len(); c["route"]["rules"].as_array_mut().unwrap().insert(n-1, json!({"type":"logical","mode":"or","rules":[],"action":"route","outbound":"x"})); })),
+            ("detour to non-jump", Box::new(move |c| { let first = c["outbounds"][0]["tag"].clone(); c["outbounds"][exit_idx]["detour"] = first; })),
+            ("detour to missing", Box::new(move |c| c["outbounds"][exit_idx]["detour"] = json!("nope-jump"))),
+            ("jump non-loopback", Box::new(move |c| c["outbounds"][jump_idx]["server"] = json!("203.0.113.99"))),
+            ("jump localhost name", Box::new(move |c| c["outbounds"][jump_idx]["server"] = json!("localhost"))),
+            ("jump socks type", Box::new(move |c| c["outbounds"][jump_idx]["type"] = json!("socks"))),
+            ("jump chained", Box::new(move |c| c["outbounds"][jump_idx]["detour"] = json!("x"))),
+            ("route to jump", Box::new(move |c| { let t = c["outbounds"][jump_idx]["tag"].clone(); c["route"]["rules"][3]["outbound"] = t; })),
+            ("socks exit without detour", Box::new(move |c| { c["outbounds"][exit_idx].as_object_mut().unwrap().remove("detour"); })),
+            ("private exit non-jump", Box::new(|c| c["outbounds"][0]["server"] = json!("192.168.1.10"))),
+            ("vless without tls", Box::new(|c| { c["outbounds"][0].as_object_mut().unwrap().remove("tls"); })),
+            ("jump first", Box::new(move |c| { let j = c["outbounds"].as_array_mut().unwrap().remove(jump_idx); c["outbounds"].as_array_mut().unwrap().insert(0, j); })),
+        ];
+        for (name, mutate) in mutations {
+            let mut t = cfg.clone();
+            mutate(&mut t);
+            assert!(!verify_fail_closed(&t), "tampering `{name}` must fail verify_fail_closed");
+        }
+    }
+
+    #[test]
+    fn test_telemetry_domains_include_claude_code_endpoints() {
+        for d in [
+            "bun.report",
+            "featureassets.org",
+            "statsigcdn.com",
+            "a-api.anthropic.com",
+            "a-cdn.anthropic.com",
+            "sentry.io",
+            "browser-intake-us5-datadoghq.com",
+        ] {
+            assert!(TELEMETRY_DOMAINS.contains(&d), "{d}");
+        }
+        assert_eq!(TELEMETRY_DOMAINS.len(), 43);
+    }
+
+    /// Runs the bundled sing-box (if installed) against a config produced by the new builder.
+    #[test]
+    fn test_generated_config_passes_singbox_check() {
+        let bin = crate::storage::home_dir()
+            .join("Library/Application Support/ClaudeProxyHub/bin/sing-box");
+        if !bin.is_file() {
+            eprintln!("sing-box binary not found at {}, skipping", bin.display());
+            return;
+        }
+        let a = test_vless_reality("203.0.113.50");
+        let b = with_detour(test_vmess("203.0.113.51", "auto", true), "127.0.0.1", 7897);
+        let c = with_detour(parse_link("http://u:p@203.0.113.52:8080").unwrap(), "127.0.0.1", 7897);
+        let mut d = with_detour(parse_link("socks5://u:p@203.0.113.53:1080").unwrap(), "127.0.0.1", 7891);
+        d.local_socks_enabled = true;
+        d.local_socks_port = Some(13801);
+        let e = parse_link("https://u:p@203.0.113.54:8443").unwrap();
+        let st = hardened_test_state(
+            vec![a.clone(), b.clone(), c.clone(), d.clone(), e.clone()],
+            &[("a", &a.id, 12081), ("b", &b.id, 12082), ("c", &c.id, 12083), ("e", &e.id, 12084)],
+        );
+        let cfg = build_multi_account_config(&st, None).unwrap();
+        assert!(verify_fail_closed(&cfg), "{cfg}");
+        let probe = build_single_node_probe_config(&b, 18090).unwrap();
+        assert!(verify_fail_closed(&probe));
+        for (label, v) in [("multi", cfg), ("probe", probe), ("standby", build_standby_config(None))] {
+            let tmp = std::env::temp_dir().join(format!("hub-check-{label}-{}.json", Uuid::new_v4()));
+            fs::write(&tmp, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+            let res = check_config_with_singbox(&bin, &tmp);
+            let _ = fs::remove_file(&tmp);
+            assert!(res.is_ok(), "sing-box check rejected {label} config: {res:?}");
+        }
+    }
+
+    #[test]
+    fn test_singbox_sandbox_profile_modes_and_precedence() {
+        // 1. Standby: zero outbound, zero bind, zero DNS
+        let standby = build_standby_config(None);
+        let sb_standby = build_singbox_sandbox_profile(&standby);
+        assert!(sb_standby.contains("(deny network-bind)"));
+        assert!(sb_standby.contains("(deny network-inbound)"));
+        assert!(sb_standby.contains("(deny network-outbound)"));
+        assert!(!sb_standby.contains("mDNSResponder"));
+        assert!(!sb_standby.contains("*:53"));
+        assert!(!sb_standby.contains("(allow network-outbound"));
+
+        // 2. All-detour with domain server: zero public outbound, zero DNS, only jump TCP port
+        let detoured_domain = with_detour(
+            parse_link("http://u:p@res.example.com:8080").unwrap(),
+            "127.0.0.1",
+            7897,
+        );
+        let st_detour = hardened_test_state(vec![detoured_domain.clone()], &[("a", &detoured_domain.id, 12081)]);
+        let cfg_detour = build_multi_account_config(&st_detour, None).unwrap();
+        let sb_detour = build_singbox_sandbox_profile(&cfg_detour);
+        assert!(sb_detour.contains("(allow network-bind (local ip \"localhost:12081\"))"));
+        assert!(sb_detour.contains("(allow network-inbound (local ip \"localhost:12081\"))"));
+        assert!(sb_detour.contains("(allow network-outbound (remote tcp \"localhost:7897\"))"));
+        assert!(!sb_detour.contains("*:8080"), "detoured server port must NOT be opened directly");
+        assert!(!sb_detour.contains("mDNSResponder"), "detoured domain node must NOT open local DNS");
+
+        // 3. Direct IP literal + detour: uses filtered require-not with split tcp/udp clauses,
+        // denies localhost:* (tcp & udp) after it, then allows only jump TCP port.
+        let direct_ip = test_vless_reality("203.0.113.50");
+        let st_mix = hardened_test_state(
+            vec![direct_ip.clone(), detoured_domain.clone()],
+            &[("a", &direct_ip.id, 12081), ("b", &detoured_domain.id, 12082)],
+        );
+        let cfg_mix = build_multi_account_config(&st_mix, None).unwrap();
+        let sb_mix = build_singbox_sandbox_profile(&cfg_mix);
+        assert!(
+            !sb_mix.contains("(deny network-outbound)\n"),
+            "direct mode must NOT emit unfiltered (deny network-outbound) which subsumes localhost:* deny:\n{sb_mix}"
+        );
+        let p_req_not = sb_mix
+            .find("(deny network-outbound (require-not (require-any (remote tcp \"*:443\") (remote udp \"*:443\"))))")
+            .unwrap();
+        let p_deny_lo = sb_mix.find("(deny network-outbound (remote tcp \"localhost:*\"))").unwrap();
+        let p_jump = sb_mix.find("(allow network-outbound (remote tcp \"localhost:7897\"))").unwrap();
+        assert!(p_req_not < p_deny_lo && p_deny_lo < p_jump, "SBPL precedence wrong:\n{sb_mix}");
+        assert!(!sb_mix.contains("mDNSResponder"), "IP-literal direct node needs no DNS");
+
+        // 4. Direct domain node: enables DNS + localhost:53 AFTER localhost:* deny
+        let direct_dom = parse_link("https://u:p@proxy.example.com:8443").unwrap();
+        let st_dom = hardened_test_state(vec![direct_dom.clone()], &[("a", &direct_dom.id, 12085)]);
+        let cfg_dom = build_multi_account_config(&st_dom, None).unwrap();
+        let sb_dom = build_singbox_sandbox_profile(&cfg_dom);
+        assert!(sb_dom.contains("mDNSResponder"));
+        assert!(sb_dom.contains("(remote tcp \"*:53\")"));
+        assert!(sb_dom.contains("(remote udp \"*:53\")"));
+        assert!(sb_dom.contains("(remote tcp \"*:8443\")"));
+        assert!(sb_dom.contains("(remote udp \"*:8443\")"));
+        let p_deny_lo2 = sb_dom.find("(deny network-outbound (remote udp \"localhost:*\"))").unwrap();
+        let p_lo_dns = sb_dom.find("(allow network-outbound (remote tcp \"localhost:53\"))").unwrap();
+        assert!(p_deny_lo2 < p_lo_dns);
+
+        // Validate every generated profile with real macOS sandbox-exec
+        for (name, text) in [
+            ("standby", sb_standby),
+            ("detour", sb_detour),
+            ("mix", sb_mix),
+            ("dom", sb_dom),
+        ] {
+            let p = std::env::temp_dir().join(format!("hub-sb-test-{name}-{}.sb", Uuid::new_v4()));
+            fs::write(&p, &text).unwrap();
+            let res = validate_sandbox_profile_file(&p);
+            let _ = fs::remove_file(&p);
+            assert!(res.is_ok(), "sandbox-exec rejected {name}: {res:?}");
+        }
+    }
+
+    /// Live kernel-enforcement test: runs real processes under `build_singbox_sandbox_profile`
+    /// and proves that even when a direct node port P is opened externally (`*:P`), connecting to
+    /// `127.0.0.1:P` is kernel-denied (`EPERM`), while the explicit jump port succeeds and any
+    /// unauthorized port / unix socket / bind is kernel-denied.
+    #[test]
+    fn test_singbox_sandbox_enforces_kernel_rules_live() {
+        if !Path::new(SANDBOX_EXEC_BIN).is_file() || !Path::new("/usr/bin/python3").is_file() {
+            return;
+        }
+        // Skip only if test runner itself is already inside a sandbox (nested sandbox_apply fails).
+        let can_nest = Command::new(SANDBOX_EXEC_BIN)
+            .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !can_nest {
+            return;
+        }
+        let srv_direct_clash = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let direct_port = srv_direct_clash.local_addr().unwrap().port();
+        let srv_jump = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let jump_port = srv_jump.local_addr().unwrap().port();
+        let srv_other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let other_port = srv_other.local_addr().unwrap().port();
+        let listen_port = allocate_ephemeral_port().unwrap();
+
+        let cfg = json!({
+            "inbounds": [{ "type": "mixed", "tag": "in-1", "listen": "127.0.0.1", "listen_port": listen_port }],
+            "outbounds": [
+                { "type": "http", "tag": "node-direct", "server": "203.0.113.50", "server_port": direct_port },
+                { "type": "http", "tag": "node-detour", "server": "proxy.example.com", "server_port": other_port, "detour": "node-jump" },
+                { "type": "http", "tag": "node-jump", "server": "127.0.0.1", "server_port": jump_port }
+            ],
+            "route": { "rules": [] }
+        });
+        let prof = build_singbox_sandbox_profile(&cfg);
+
+        let run_py = |code: &str| -> String {
+            let out = Command::new(SANDBOX_EXEC_BIN)
+                .args(["-p", &prof, "/usr/bin/python3", "-c", code])
+                .output()
+                .expect("sandbox-exec python3");
+            assert!(
+                out.status.success(),
+                "python exited {:?}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        // 1. Direct port on localhost MUST be kernel-denied (EPERM) even though *:direct_port is open!
+        assert_eq!(
+            run_py(&format!(
+                "import socket\ntry:\n  socket.create_connection(('127.0.0.1', {direct_port}), timeout=0.5).close(); print('ALLOW')\nexcept PermissionError:\n  print('EPERM')"
+            )),
+            "EPERM",
+            "direct port on 127.0.0.1 MUST be blocked by kernel sandbox!\n{prof}"
+        );
+        // 2. Explicit jump port on localhost MUST succeed
+        assert_eq!(
+            run_py(&format!(
+                "import socket\ns=socket.create_connection(('127.0.0.1', {jump_port}), timeout=0.5); s.close(); print('ALLOW')"
+            )),
+            "ALLOW"
+        );
+        // 3. Unauthorized port (even the detoured node's server_port) MUST be EPERM
+        assert_eq!(
+            run_py(&format!(
+                "import socket\ntry:\n  socket.create_connection(('127.0.0.1', {other_port}), timeout=0.5).close(); print('ALLOW')\nexcept PermissionError:\n  print('EPERM')"
+            )),
+            "EPERM"
+        );
+        // 4. Unauthorized bind MUST be EPERM, while configured listen_port bind MUST succeed
+        let bad_bind_port = allocate_ephemeral_port().unwrap();
+        assert_eq!(
+            run_py(&format!(
+                "import socket\ns=socket.socket()\ntry:\n  s.bind(('127.0.0.1', {bad_bind_port})); print('ALLOW')\nexcept PermissionError:\n  print('EPERM')\nfinally:\n  s.close()"
+            )),
+            "EPERM"
+        );
+        assert_eq!(
+            run_py(&format!(
+                "import socket\ns=socket.socket()\ns.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('127.0.0.1', {listen_port})); s.close(); print('ALLOW')"
+            )),
+            "ALLOW"
+        );
+        drop((srv_direct_clash, srv_jump, srv_other));
     }
 }

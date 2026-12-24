@@ -13,7 +13,7 @@ use crate::accounts::{
 };
 use crate::models::{
     AccountKind, ActionFeedback, AppState, BrowserMode, MagpieAccountBinding, MagpieBridgeStatus,
-    MagpieDiscoveredAccount, MagpieSigninSlot, MagpieSigninSlotStatus, ProxyNode,
+    MagpieDiscoveredAccount, MagpieSigninSlot, MagpieSigninSlotStatus, ProxyNode, ServiceProvider,
 };
 use crate::storage::{
     allocate_port, atomic_write, ensure_hub_dirs, home_dir, hub_root, is_port_listening,
@@ -426,6 +426,62 @@ pub fn inspect_magpie_bridge_status(state: &AppState) -> MagpieBridgeStatus {
             }
         }
     }
+    for s in &state.hardware_slots {
+        if s.enabled {
+            if let Some(nid) = &s.node_id {
+                // Skip flagging conflict on the exact local Magpie binding this slot was upgraded from
+                let key = s
+                    .source_magpie_dir_hash
+                    .as_ref()
+                    .and_then(|h| {
+                        state
+                            .magpie_bindings
+                            .iter()
+                            .find(|mb| &mb.dir_hash == h)
+                            .map(|mb| mb.id.clone())
+                    })
+                    .unwrap_or_else(|| s.id.clone());
+                let sname = format!("硬件槽 {}", s.name);
+                node_users
+                    .entry(nid.clone())
+                    .or_default()
+                    .push((key.clone(), sname.clone()));
+                if let Some(ip) = node_map
+                    .get(nid.as_str())
+                    .and_then(|n| n.last_probe.as_ref())
+                    .and_then(|p| p.exit_ip.as_ref())
+                {
+                    ip_users.entry(ip.clone()).or_default().push((key, sname));
+                }
+            }
+        }
+    }
+
+    // Cross-platform shared IP tracking (Antigravity / future OpenAI sharing the same node or exit IP is ALLOWED!)
+    let mut other_provider_by_node: HashMap<String, Vec<String>> = HashMap::new();
+    let mut other_provider_by_ip: HashMap<String, Vec<String>> = HashMap::new();
+    for sa in &state.service_accounts {
+        if sa.provider == ServiceProvider::Claude {
+            continue;
+        }
+        if let Some(nid) = &sa.node_id {
+            let tag = format!("{} · {}", sa.provider.label(), sa.name);
+            other_provider_by_node
+                .entry(nid.clone())
+                .or_default()
+                .push(tag.clone());
+            if let Some(ip) = node_map
+                .get(nid.as_str())
+                .and_then(|n| n.last_probe.as_ref())
+                .and_then(|p| p.exit_ip.as_ref())
+            {
+                other_provider_by_ip
+                    .entry(ip.clone())
+                    .or_default()
+                    .push(tag);
+            }
+        }
+    }
 
     let mut discovered: Vec<MagpieDiscoveredAccount> = Vec::new();
     let mut drift_items: Vec<String> = Vec::new();
@@ -490,13 +546,21 @@ pub fn inspect_magpie_bridge_status(state: &AppState) -> MagpieBridgeStatus {
             _ => false,
         };
 
-        // Compute IP conflicts
+        // Compute IP conflicts (same-provider Claude only) & cross-platform sharing info
         let mut ip_conflict_with = Vec::new();
+        let mut shared_with_other_providers = Vec::new();
         if let (Some(b), Some(nid)) = (binding, &node_id) {
             if let Some(list) = node_users.get(nid) {
                 for (uid, uname) in list {
                     if uid != &b.id && !ip_conflict_with.contains(uname) {
                         ip_conflict_with.push(uname.clone());
+                    }
+                }
+            }
+            if let Some(list) = other_provider_by_node.get(nid) {
+                for tag in list {
+                    if !shared_with_other_providers.contains(tag) {
+                        shared_with_other_providers.push(tag.clone());
                     }
                 }
             }
@@ -508,6 +572,13 @@ pub fn inspect_magpie_bridge_status(state: &AppState) -> MagpieBridgeStatus {
                     for (uid, uname) in list {
                         if uid != &b.id && !ip_conflict_with.contains(uname) {
                             ip_conflict_with.push(format!("{uname} (同出口 IP {ip})"));
+                        }
+                    }
+                }
+                if let Some(list) = other_provider_by_ip.get(ip) {
+                    for tag in list {
+                        if !shared_with_other_providers.contains(tag) {
+                            shared_with_other_providers.push(tag.clone());
                         }
                     }
                 }
@@ -567,6 +638,7 @@ pub fn inspect_magpie_bridge_status(state: &AppState) -> MagpieBridgeStatus {
             magpie_current_proxy: magpie_effective_proxy.as_deref().map(redact_proxy_url),
             active_claude_pids,
             ip_conflict_with,
+            shared_with_other_providers,
         });
     }
 
@@ -686,7 +758,6 @@ pub fn sync_magpie_providers_proxies_at(
         state.nodes.iter().map(|n| n.id.as_str()).collect();
 
     let mut account_proxies = Map::new();
-    let mut first_valid_proxy: Option<String> = None;
 
     for b in &state.magpie_bindings {
         let Some(nid) = b.node_id.as_deref() else {
@@ -699,9 +770,6 @@ pub fn sync_magpie_providers_proxies_at(
             continue;
         };
         let proxy_url = format!("http://127.0.0.1:{port}");
-        if first_valid_proxy.is_none() {
-            first_valid_proxy = Some(proxy_url.clone());
-        }
         if b.email != HELD_DEFAULT_EMAIL && !b.email.trim().is_empty() {
             account_proxies.insert(b.email.trim().to_ascii_lowercase(), json!(proxy_url));
         }
@@ -726,10 +794,10 @@ pub fn sync_magpie_providers_proxies_at(
         if enforce_isolated {
             map.insert("isolated".to_string(), json!(true));
         }
-        // Set subscription default proxy to first bound sing-box port (or dead fail-closed port 9 if none bound!)
-        // so Magpie's egress.go /cdn-cgi/trace NEVER falls back to Clash (7897) or direct!
-        let default_proxy = first_valid_proxy.unwrap_or_else(|| "http://127.0.0.1:9".to_string());
-        map.insert("proxy".to_string(), json!(default_proxy));
+        // Default proxy is ALWAYS the dead port 9: any login without its own `accountProxies` entry
+        // (unbound / node deleted / held without known email) fails closed instead of borrowing
+        // another account's IP, Clash (7897) or a direct connection.
+        map.insert("proxy".to_string(), json!("http://127.0.0.1:9"));
         if account_proxies.is_empty() {
             map.remove("accountProxies");
         } else {
@@ -841,21 +909,115 @@ pub fn reconcile_magpie_drift_if_enabled(state: &AppState) -> Vec<String> {
     repaired
 }
 
+/// Always-on (toggle-independent) Magpie repairs that never touch accounts or providers.json:
+/// no private claude download, no cached private claude, sign-in link only. No-op when Magpie is
+/// not installed. Returns warnings for repairs that failed.
+pub fn enforce_magpie_safe_settings() -> Vec<String> {
+    if magpie_binary_path().is_none() {
+        return Vec::new();
+    }
+    let flags = read_magpie_settings_flags();
+    let mut warnings = Vec::new();
+    if !flags.claude_code_no_download {
+        if let Err(e) = run_magpie_cli(&["claude-code", "auto", "off"]) {
+            warnings.push(format!("无法关闭 Magpie 自动下载私有 claude：{e}"));
+        }
+    }
+    if has_magpie_cached_claude_binary() {
+        if let Err(e) = run_magpie_cli(&["claude-code", "remove"]) {
+            warnings.push(format!("无法清理 Magpie 缓存的私有 claude：{e}"));
+        }
+    }
+    if !flags.sign_in_link_only {
+        if let Err(e) = run_magpie_cli(&["settings", "set", "signInLinkOnly", "on"]) {
+            warnings.push(format!("无法锁定 Magpie signInLinkOnly=on：{e}"));
+        }
+    }
+    warnings
+}
+
+/// Kill the isolated sign-in Chrome of this slot (exact `--user-data-dir=<slot dir>` match only).
+/// Pid files the shim's sign-in branch writes for the sign-in `claude` CLI (one slot at a time).
+fn signin_pids_dir() -> PathBuf {
+    hub_root().join("runtime").join("pids").join("signin")
+}
+
+/// Kill the sign-in `claude` CLI processes recorded by the shim (only pids still running a claude).
+fn kill_signin_cli_processes() {
+    let dir = signin_pids_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let Some(pid) = fs::read_to_string(e.path())
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let is_claude = Command::new("ps")
+            .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("claude"));
+        if is_claude && pid != std::process::id() {
+            let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).output();
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+pub fn kill_signin_slot_browser(slot: &MagpieSigninSlot) {
+    kill_signin_cli_processes();
+    let dir = slot.chrome_profile_dir.trim();
+    if dir.is_empty() {
+        return;
+    }
+    let needle = format!("--user-data-dir={dir}");
+    let find_pids = || -> Vec<u32> {
+        let Ok(o) = Command::new("ps").args(["-axww", "-o", "pid=,command="]).output() else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter_map(|line| {
+                let (pid, cmd) = line.trim_start().split_once(' ')?;
+                cmd.contains(&needle).then(|| pid.parse::<u32>().ok()).flatten()
+            })
+            .filter(|pid| *pid != std::process::id())
+            .collect()
+    };
+    let pids = find_pids();
+    if pids.is_empty() {
+        return;
+    }
+    for pid in &pids {
+        let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).output();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    for pid in find_pids() {
+        let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).output();
+    }
+}
+
 /// If a safe sign-in slot is active and a brand-new unbound isolated account appeared in Magpie's
 /// `logins.json`, automatically bind it to the slot's IP node & port and clear the temporary slot!
 pub fn try_auto_bind_completed_signin(state: &mut AppState) -> Option<String> {
     let slot = state.magpie_signin_slot.clone()?;
     let now = Utc::now().timestamp();
     if slot.expires_at_unix <= now {
+        kill_signin_slot_browser(&slot);
         state.magpie_signin_slot = None;
         return None;
     }
 
     let logins = read_magpie_claude_logins();
 
-    // Find a newly signed-in isolated account (not held, not lapsed) that has no node binding yet
+    // Find a newly signed-in isolated account (not held, not lapsed) that has no node binding yet.
+    // Logins that already existed when the slot was created are never auto-bound to this slot.
     let newly_ready = logins.into_iter().find(|l| {
-        if l.held || l.lapsed {
+        if l.held || l.lapsed || slot.preexisting_login_hashes.contains(&l.dir_hash) {
             return false;
         }
         match state.magpie_bindings.iter().find(|b| b.dir_hash == l.dir_hash) {
@@ -928,7 +1090,9 @@ pub fn prepare_and_launch_magpie_signin(
     // Deliberately keep `isolated` as-is so an already-logged-in `~/.claude` (held) account stays active!
     // Magpie automatically stores every additional account in `~/.config/magpie/claude-accounts/<16hex>`.
     let _ = run_magpie_cli(&["claude-code", "auto", "off"]);
-    let _ = run_magpie_cli(&["settings", "set", "signInLinkOnly", "on"]);
+    // Must succeed: otherwise Magpie may auto-open the daily browser for the OAuth link.
+    run_magpie_cli(&["settings", "set", "signInLinkOnly", "on"])
+        .map_err(|e| format!("无法锁定 Magpie signInLinkOnly=on，已拒绝发起登录: {e}"))?;
 
     let port = allocate_port(state)?;
     let tz = timezone
@@ -953,11 +1117,92 @@ pub fn prepare_and_launch_magpie_signin(
         timezone: tz,
         chrome_profile_dir: chrome_dir.to_string_lossy().to_string(),
         expires_at_unix: Utc::now().timestamp() + 600,
+        preexisting_login_hashes: read_magpie_claude_logins()
+            .into_iter()
+            .map(|l| l.dir_hash)
+            .collect(),
     };
 
+    // Fresh slot: forget pid files of any earlier sign-in (avoids killing a reused pid later).
+    let _ = fs::remove_dir_all(signin_pids_dir());
     state.magpie_signin_slot = Some(slot.clone());
 
     Ok(slot)
+}
+
+fn sbpl_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Same rule as the shim: DNS is only allowed when Magpie's gateway URL uses the `localhost` name.
+fn magpie_gateway_uses_localhost_name() -> bool {
+    fs::read_to_string(home_dir().join(".claude").join("settings.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| {
+            v.pointer("/env/ANTHROPIC_BASE_URL")
+                .and_then(|x| x.as_str())
+                .map(|s| s.contains("://localhost"))
+        })
+        .unwrap_or(false)
+}
+
+/// L1 profile for the Magpie sign-in Terminal. Same rules as the shim's `build_sandbox_profile`
+/// (accounts.rs) plus the shared extra denies; ports in KNOWN_LOCAL_PROXY_PORTS are never allowed.
+fn build_signin_sandbox_profile(
+    port: u16,
+    gateway: Option<u16>,
+    gateway_dns: bool,
+    hub: &Path,
+    home: &Path,
+) -> Result<String, String> {
+    let known = crate::guard_spec::KNOWN_LOCAL_PROXY_PORTS;
+    if port == 0 || known.contains(&port) {
+        return Err(format!(
+            "安全拦截：登录通道端口 {port} 属于本机常见代理端口或非法端口，已拒绝发起登录。"
+        ));
+    }
+    let gateway = gateway.filter(|gw| *gw != 0 && *gw != port && !known.contains(gw));
+    let mut p = String::from("(version 1)(allow default)");
+    p.push_str("(deny process-exec (literal \"/usr/bin/open\") (literal \"/usr/bin/osascript\") (literal \"/bin/launchctl\") (literal \"/usr/bin/automator\") (literal \"/usr/bin/shortcuts\"))");
+    p.push_str("(deny appleevent-send)");
+    p.push_str("(deny network-outbound)");
+    p.push_str("(allow network-outbound (remote unix-socket))");
+    if !(gateway.is_some() && gateway_dns) {
+        p.push_str("(deny network-outbound (literal \"/private/var/run/mDNSResponder\"))");
+    }
+    p.push_str(&format!("(allow network-outbound (remote ip \"localhost:{port}\"))"));
+    if let Some(gw) = gateway {
+        p.push_str(&format!("(allow network-outbound (remote ip \"localhost:{gw}\"))"));
+    }
+    // Shared extra L1 rules (must stay after the allows they narrow; last matching rule wins).
+    let home_raw = home.to_string_lossy().trim_end_matches('/').to_string();
+    if home_raw.contains('"') {
+        return Err("安全拦截：HOME 路径含双引号，无法生成登录沙箱规则。".into());
+    }
+    let home_re: String = home_raw
+        .chars()
+        .flat_map(|c| {
+            let special = "[]\\.*^$+?(){}|".contains(c);
+            special.then_some('\\').into_iter().chain(std::iter::once(c))
+        })
+        .collect();
+    let hub = sbpl_escape(hub.to_string_lossy().trim_end_matches('/'));
+    let home = sbpl_escape(&home_raw);
+    p.push_str(&format!(
+        "(deny file-write* (subpath \"{hub}/bin\") (subpath \"{hub}/runtime/profiles\") (subpath \"{hub}/runtime/enforced\") (subpath \"{hub}/runtime/magpie-bindings\") (literal \"{hub}/runtime/magpie-signin.env\") (subpath \"{hub}/sing-box\") (literal \"{hub}/state.json\") (subpath \"{hub}/guard-staging\") (subpath \"{home}/Library/LaunchAgents\") (literal \"{home}/.local/bin/claude\") (subpath \"{hub}/backups\") (literal \"{hub}/runtime/default-account\") (subpath \"{hub}/runtime/open-shim\") (subpath \"{hub}/runtime/magpie-open-shim\") (subpath \"{hub}/runtime/magpie-signin-open-shim\"))"
+    ));
+    p.push_str(&format!(
+        "(deny file-write* (regex #\"^{home_re}/\\.[^/]+/extensions(/anthropic\\.claude-code[^/]*(/.*)?)?$\"))"
+    ));
+    p.push_str(&format!(
+        "(deny file-write* (literal \"{hub}\") (literal \"{hub}/runtime\") (literal \"{home}\") (literal \"{home}/Library\") (literal \"{home}/Library/Application Support\") (literal \"{home}/.local\") (literal \"{home}/.local/bin\"))"
+    ));
+    p.push_str("(deny lsopen)");
+    p.push_str("(deny network-outbound (remote unix-socket (path-regex #\"/SingletonSocket$\")))");
+    p.push_str("(deny network-outbound (remote unix-socket (path-regex #\"/[^/]*(docker|podman)[^/]*\\.sock$\")))");
+    p.push_str("(deny network-outbound (remote unix-socket (path-regex #\"/\\.(lima|colima|orbstack)/\")))");
+    Ok(p)
 }
 
 /// Spawn Terminal running sandboxed `magpie accounts add claude` (after sing-box & shim scripts are synced!).
@@ -969,22 +1214,37 @@ pub fn spawn_magpie_signin_terminal(slot: &MagpieSigninSlot, node_name: &str) ->
         magpie_bin.to_string_lossy().replace('\'', "'\\''")
     );
     let node_q = format!("'{}'", node_name.replace('\'', "'\\''"));
+    let port = slot.local_port;
+    // L1 sandbox for the whole `magpie accounts add` process tree: only this slot's sing-box port and
+    // Magpie's own loopback gateway are reachable; osascript/open/launchctl browser escapes denied.
+    let profile = build_signin_sandbox_profile(
+        port,
+        crate::accounts::magpie_gateway_port(),
+        magpie_gateway_uses_localhost_name(),
+        &hub_root(),
+        &home_dir(),
+    )?;
+    let profile_q = format!("'{}'", profile.replace('\'', "'\\''"));
 
     let script = format!(
         r#"#!/usr/bin/env bash
 set -euo pipefail
 export PATH="$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+proxy="http://127.0.0.1:{port}"
+export HTTP_PROXY="$proxy" HTTPS_PROXY="$proxy" ALL_PROXY="$proxy"
+export http_proxy="$proxy" https_proxy="$proxy" all_proxy="$proxy"
+export NO_PROXY="localhost,127.0.0.1,::1" no_proxy="localhost,127.0.0.1,::1"
+export CC_SANDBOX_PORT="{port}"
 printf '============================================================\n'
 printf '  Claude Proxy Hub · Magpie 安全登录通道（10 分钟有效）\n'
 printf '  绑定节点：%s  |  专属端口：127.0.0.1:%s\n' {node_q} {port}
-printf '  安全防护：sandbox-exec 禁用日常浏览器 · 隔离 Chrome 强制走专属 IP\n'
+printf '  安全防护：内核沙箱仅放行专属端口 · 隔离 Chrome 强制走专属 IP\n'
 printf '============================================================\n\n'
 printf '正在启动 magpie accounts add claude...\n'
 printf '提示：若下方提示 "Sign in anyway? [y/N]"，输入 y 并回车；随后隔离浏览器将自动经专属 IP 弹出。\n\n'
-/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny process-exec (literal "/usr/bin/open"))' \
+/usr/bin/sandbox-exec -p {profile_q} \
   {magpie_q} accounts add claude
 "#,
-        port = slot.local_port,
     );
 
     let script_path = hub_root().join("runtime").join("magpie-safe-signin.sh");
@@ -1036,6 +1296,7 @@ mod tests {
             local_socks_port: None,
             last_probe: None,
             created_at: Utc::now().to_rfc3339(),
+            updated_at: None,
         });
         st.magpie_bindings.push(MagpieAccountBinding {
             id: "mb-1".into(),
@@ -1045,6 +1306,17 @@ mod tests {
             node_id: Some("node-1".into()),
             local_port: Some(2081),
             timezone: Some("America/Los_Angeles".into()),
+            created_at: Utc::now().to_rfc3339(),
+        });
+        // Binding whose node was deleted: must NOT get a proxy entry (stays on the dead default).
+        st.magpie_bindings.push(MagpieAccountBinding {
+            id: "mb-2".into(),
+            email: "bob@example.com".into(),
+            dir_hash: magpie_claude_dir_hash("bob@example.com"),
+            label: "bo***b@example.com".into(),
+            node_id: Some("node-deleted".into()),
+            local_port: Some(2082),
+            timezone: None,
             created_at: Utc::now().to_rfc3339(),
         });
 
@@ -1058,13 +1330,60 @@ mod tests {
         assert_eq!(provs[0]["key"], "sk-keep-me");
         assert_eq!(provs[1]["id"], "claude");
         assert_eq!(provs[1]["isolated"], true);
-        assert_eq!(provs[1]["proxy"], "http://127.0.0.1:2081");
+        // Default proxy is always the dead port: unbound logins fail closed, never borrow alice's IP.
+        assert_eq!(provs[1]["proxy"], "http://127.0.0.1:9");
         assert_eq!(
             provs[1]["accountProxies"]["alice@example.com"],
             "http://127.0.0.1:2081"
         );
+        assert!(provs[1]["accountProxies"].get("bob@example.com").is_none());
 
         let _ = fs::remove_file(&tmp);
         let _ = fs::remove_file(tmp.with_extension("json.cph-bak"));
+    }
+
+    #[test]
+    fn test_signin_sandbox_profile_rules_and_compiles() {
+        let hub = PathBuf::from("/tmp/cph test \"hub\"");
+        let home = PathBuf::from("/Users/some one");
+        // Known local proxy ports are never allowed: as slot port -> refused, as gateway -> dropped.
+        assert!(build_signin_sandbox_profile(7897, None, false, &hub, &home).is_err());
+        let prof = build_signin_sandbox_profile(2081, Some(7890), true, &hub, &home).unwrap();
+        assert!(prof.contains("localhost:2081"));
+        assert!(!prof.contains("localhost:7890"));
+        assert!(prof.contains("mDNSResponder"));
+        assert!(prof.contains("/usr/bin/automator") && prof.contains("/usr/bin/shortcuts"));
+        assert!(prof.contains("(deny lsopen)"));
+        assert!(prof.contains("SingletonSocket"));
+        assert!(prof.contains("(subpath \"/tmp/cph test \\\"hub\\\"/runtime/enforced\")"));
+        assert!(prof.contains("(literal \"/Users/some one/.local/bin/claude\")"));
+        assert!(prof.contains("(subpath \"/tmp/cph test \\\"hub\\\"/backups\")"));
+        assert!(prof.contains(
+            "(regex #\"^/Users/some one/\\.[^/]+/extensions(/anthropic\\.claude-code[^/]*(/.*)?)?$\")"
+        ));
+        assert!(prof.contains("(lima|colima|orbstack)") && prof.contains("(docker|podman)"));
+        let dotted = build_signin_sandbox_profile(2081, None, false, &hub, Path::new("/Users/a.b/")).unwrap();
+        assert!(dotted.contains("#\"^/Users/a\\.b/\\.[^/]+/extensions"));
+        assert!(build_signin_sandbox_profile(2081, None, false, &hub, Path::new("/Users/a\"b")).is_err());
+        // Extra denies come after the allows they narrow.
+        assert!(prof.find("(deny file-write*").unwrap() > prof.find("localhost:2081").unwrap());
+        // localhost-named gateway keeps DNS (same as the shim).
+        let prof_gw = build_signin_sandbox_profile(2081, Some(3425), true, &hub, &home).unwrap();
+        assert!(prof_gw.contains("localhost:3425") && !prof_gw.contains("mDNSResponder"));
+
+        // sandbox-exec compiles the profile before applying it: exit 65 = syntax error. Inside an
+        // existing sandbox apply fails with 71 + "sandbox_apply" (syntax OK); outside it runs (0).
+        for p in [&prof, &prof_gw] {
+            let out = Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", p, "/usr/bin/true"])
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            let code = out.status.code();
+            assert!(
+                code == Some(0) || (code == Some(71) && err.contains("sandbox_apply")),
+                "profile rejected: {code:?} {err}"
+            );
+        }
     }
 }

@@ -6,6 +6,8 @@ use std::io::{Cursor, Write};
 use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 use tar::Archive;
 use url::Url;
 use uuid::Uuid;
@@ -14,14 +16,16 @@ use crate::accounts::{
     inspect_security_guards, resolve_real_claude_bin, run_terminal_script_safely,
     sync_runtime_scripts,
 };
+use crate::guard_spec;
 use crate::models::{
-    AccountKind, ActionFeedback, AppState, CheckStatus, DiagnosticCheck, FirewallLiveStatus,
-    FullDiagnosticReport, PreflightItem, PreflightReport,
+    AccountKind, ActionFeedback, AppState, CheckStatus, ClashGuardStatus, DiagnosticCheck,
+    FirewallLiveStatus, FullDiagnosticReport, PfGuardStatus, PreflightItem, PreflightReport,
 };
 use crate::singbox::{
-    build_multi_account_or_standby_config, find_singbox_binary, get_singbox_version,
-    is_launch_agent_disabled_by_system, is_launch_agent_loaded, probe_http_proxy,
-    verify_fail_closed, verify_standby_fail_closed, SingboxManager,
+    build_launch_agent_plist_xml, build_multi_account_or_standby_config, find_singbox_binary,
+    get_singbox_version, inspect_singbox_sandbox_status, is_launch_agent_disabled_by_system,
+    is_launch_agent_loaded, probe_http_proxy, verify_fail_closed, verify_standby_fail_closed,
+    write_checked_live_config_and_sandbox, SingboxManager,
 };
 use crate::storage::{
     atomic_write, count_unimported_legacy_nodes, ensure_hub_dirs, find_legacy_config_path,
@@ -297,19 +301,40 @@ JSON.stringify(res);
     status
 }
 
-/// Fail-closed firewall gate before launching any Official Claude session or isolated browser.
-pub fn verify_firewall_ready_for_launch() -> Result<(), String> {
-    let fw = inspect_firewall_live_status();
-    if !fw.extension_active {
-        return Err("安全拦截：尚未检测到激活的 LuLu 防火墙网络扩展！请先在「环境引导」安装并激活 LuLu 后再启动官方账号。".to_string());
+fn check_launch_guards(
+    pf: &PfGuardStatus,
+    clash: &ClashGuardStatus,
+    clash_bad_mode: Option<&str>,
+) -> Result<(), String> {
+    if !pf.active {
+        return Err(format!(
+            "安全拦截：系统级断网护栏 (pf) 未生效——{} 为防止任何故障下直连暴露真实 IP，已拒绝启动。请到「环境引导」点击「一键安装 / 修复 pf 断网护栏」（只需输入一次管理员密码），通过自检后再启动。",
+            pf.detail
+        ));
     }
-    if fw.lulu_disabled == Some(true) {
-        return Err("安全拦截：LuLu 防火墙当前处于「已暂停 / Disabled」状态！请先在顶部菜单栏点击 LuLu 图标重新启用，再启动官方账号。".to_string());
-    }
-    if fw.lulu_passive_mode == Some(true) && fw.lulu_rules_readable && !fw.claude_public_blocked {
-        return Err("安全拦截：检测到 LuLu 开启了被动模式，但尚未导入 `claude` 阻断规则（存在静默直连风险）！请先在「环境引导」生成并导入 LuLu 规则。".to_string());
+    if clash.verge_detected {
+        if let Some(mode) = clash_bad_mode {
+            return Err(format!(
+                "安全拦截：检测到 Clash Verge 当前处于「{mode}」模式（非规则模式），L3 Claude 拦截规则不会执行！为防止任何脱离沙箱的进程经 Clash 暴露错误 IP，已拒绝启动。请在 Clash Verge 切回「规则 (Rule)」模式后重试。"
+            ));
+        }
+        if !clash.effective {
+            return Err(format!(
+                "安全拦截：Clash Verge 的 L3 Claude 拦截规则尚未生效——{} 请到「环境引导」点击「一键写入拦截规则」并在 Clash Verge 重新激活订阅/重启 Verge 后重试。",
+                clash.detail
+            ));
+        }
     }
     Ok(())
+}
+
+/// Fail-closed launch gate before any Official Claude session / isolated browser / Magpie sign-in.
+/// Enforces built-in kernel protection: L1 sandbox (shim) + L2 pf guard + L3 Clash guard (rule mode)
+/// + L4 sing-box sandbox. Zero dependency on third-party LuLu.
+pub fn verify_firewall_ready_for_launch() -> Result<(), String> {
+    let pf = pf_guard_status();
+    let (clash, bad_mode) = clash_guard_status_and_mode();
+    check_launch_guards(&pf, &clash, bad_mode.as_deref())
 }
 
 fn detect_browsers_detailed() -> (Vec<String>, bool, bool) {
@@ -712,7 +737,7 @@ pub fn open_external_url(url: &str, label: &str) -> Result<ActionFeedback, Strin
     })
 }
 
-fn validate_github_asset_url(raw: &str) -> Result<Url, String> {
+pub(crate) fn validate_github_asset_url(raw: &str) -> Result<Url, String> {
     let parsed = Url::parse(raw).map_err(|e| format!("Release 下载链接无效: {e}"))?;
     if parsed.scheme() != "https" {
         return Err("拒绝非 HTTPS 下载链接".to_string());
@@ -742,7 +767,7 @@ fn validate_proxy_url(raw: &str) -> Result<String, String> {
     Ok(parsed.to_string().trim_end_matches('/').to_string())
 }
 
-fn build_http_client(
+pub(crate) fn build_http_client(
     download_proxy: Option<&str>,
     timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
@@ -831,99 +856,34 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
         });
     }
 
-    // 2. Firewall App (LuLu or Little Snitch)
-    let lulu_installed = fw.lulu_app_installed;
-    if let Some(lulu) = lulu_app_path() {
-        items.push(PreflightItem {
-            id: "lulu_app".into(),
-            title: "2. LuLu 系统级防火墙".into(),
-            status: CheckStatus::Ok,
-            detail: format!("已安装（{}）", lulu.display()),
-            action_id: None,
-            action_label: None,
-            secondary_action_id: None,
-            secondary_action_label: None,
-        });
-    } else if fw.little_snitch_installed {
-        items.push(PreflightItem {
-            id: "lulu_app".into(),
-            title: "2. 系统级防火墙 (Little Snitch / LuLu)".into(),
-            status: CheckStatus::Ok,
-            detail: "检测到本机已安装 Little Snitch 防火墙。也可按需安装免费开源的 LuLu 以支持本软件一键生成并导入规则。".into(),
-            action_id: None,
-            action_label: None,
-            secondary_action_id: Some("install_lulu".into()),
-            secondary_action_label: Some("改用 LuLu".into()),
-        });
-    } else {
-        items.push(PreflightItem {
-            id: "lulu_app".into(),
-            title: "2. LuLu 系统级防火墙".into(),
-            status: CheckStatus::Missing,
-            detail: "未检测到 LuLu 或 Little Snitch。点击按钮将从 Objective-See 官方源下载 .dmg、校验 Apple Team ID (VBG97UB4TA) 签名并安装到 /Applications。".into(),
-            action_id: Some("install_lulu".into()),
-            action_label: Some("自动下载并安装 LuLu".into()),
-            secondary_action_id: None,
-            secondary_action_label: None,
-        });
-    }
+    // L2 / L3 / L4 / broker built-in kernel guards (zero third-party firewall dependency)
+    let pf_guard = pf_guard_status();
+    items.push(build_pf_guard_item(&pf_guard));
+    let clash_guard = clash_guard_status();
+    items.push(build_clash_guard_item(&clash_guard));
+    let (singbox_sandbox_active, singbox_sandbox_can_reload, singbox_sandbox_detail) =
+        inspect_singbox_sandbox_status(state);
+    items.push(build_singbox_sandbox_item(
+        singbox_sandbox_active,
+        &singbox_sandbox_detail,
+        singbox_ready && singbox_sandbox_can_reload,
+    ));
+    let browser_broker_loaded = crate::accounts::browser_broker_loaded();
+    items.push(build_browser_broker_item(browser_broker_loaded));
 
-    // 3. Firewall Network Extension + LuLu Disabled Check
+    // Legacy compatibility fields (LuLu is no longer required or displayed in preflight items)
+    let lulu_installed = fw.lulu_app_installed;
     let lulu_extension_active = fw.extension_active && fw.lulu_disabled != Some(true);
-    if fw.extension_active && fw.lulu_disabled == Some(true) {
-        items.push(PreflightItem {
-            id: "lulu_ext".into(),
-            title: "3. 防火墙网络扩展与运行开关".into(),
-            status: CheckStatus::Missing,
-            detail: "⚠️ LuLu 网络扩展已安装，但检测到 LuLu 当前处于「已暂停 / Disabled」状态！此时所有拦截规则失效，请立即点击顶部菜单栏 LuLu 图标重新启用。".into(),
-            action_id: Some("open_lulu_activation".into()),
-            action_label: Some("打开 LuLu".into()),
-            secondary_action_id: None,
-            secondary_action_label: None,
-        });
-    } else if fw.extension_active {
-        let ext_desc = if fw.extension_kind.as_deref() == Some("little_snitch") {
-            "Little Snitch 系统网络扩展已激活生效（at.obdev.littlesnitch）。".to_string()
-        } else {
-            let passive_note = match fw.lulu_passive_mode {
-                Some(true) if fw.lulu_rules_readable && !fw.claude_public_blocked => {
-                    " ⚠️ 警告：当前处于被动模式且未检测到 claude 阻断规则，请立即导入规则！"
-                }
-                Some(true) => "（当前为被动模式，已导入的 claude 阻断规则仍强制生效）",
-                Some(false) => "（当前为标准拦截模式）",
-                None => "",
-            };
-            format!("LuLu 系统网络扩展已激活且运行中（com.objective-see.lulu.extension）{passive_note}")
-        };
-        items.push(PreflightItem {
-            id: "lulu_ext".into(),
-            title: "3. 防火墙网络扩展与运行开关".into(),
-            status: if fw.lulu_passive_mode == Some(true)
-                && fw.lulu_rules_readable
-                && !fw.claude_public_blocked
-            {
-                CheckStatus::Warning
-            } else {
-                CheckStatus::Ok
-            },
-            detail: ext_desc,
-            action_id: None,
-            action_label: None,
-            secondary_action_id: None,
-            secondary_action_label: None,
-        });
+    let lulu_rules_generated = fw.rules_template_generated;
+    let lulu_rules_active = if fw.extension_kind.as_deref() == Some("little_snitch") {
+        true
     } else {
-        items.push(PreflightItem {
-            id: "lulu_ext".into(),
-            title: "3. 防火墙网络扩展与运行开关".into(),
-            status: CheckStatus::Missing,
-            detail: "尚未激活 LuLu 网络扩展！为防止泄露真实 IP，未激活前禁止启动官方账号。点击打开系统设置：macOS 15/26 在「通用 → 登录项与扩展 → 端点安全扩展」开启，旧系统在「隐私与安全性」允许。".into(),
-            action_id: Some("open_lulu_activation".into()),
-            action_label: Some("前往激活扩展".into()),
-            secondary_action_id: None,
-            secondary_action_label: None,
-        });
-    }
+        fw.claude_public_blocked
+    };
+    let lulu_rules_hardened = fw.claude_public_blocked
+        && fw.claude_loopback_allowed
+        && !fw.claude_clash_ports_blocked.is_empty()
+        && (!fw.claude_desktop_installed || fw.claude_desktop_blocked);
 
     // 4. Claude Code CLI (native binary + version + shadowed brew/npm warnings)
     let real_claude_bin = resolve_real_claude_bin();
@@ -934,18 +894,14 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
     if let Some(ref bin) = real_claude_bin {
         let ver = claude_cli_version.as_deref().unwrap_or("已安装");
         let desktop_note = if fw.claude_desktop_installed {
-            if fw.claude_desktop_blocked {
-                "；另检测到桌面版 Claude.app（已在 LuLu 中阻断 ✓）"
-            } else {
-                "；⚠️ 另检测到桌面版 Claude.app 尚未在 LuLu 中阻断，建议重新生成并导入规则！"
-            }
+            "；⚠️ 检测到桌面版 Claude.app（不受 L1 垫片沙箱约束，请勿用于登录或建议卸载，L2 pf / L3 Clash 会阻断其直连 Anthropic）"
         } else {
             ""
         };
         if !shadowed_claude_paths.is_empty() {
             items.push(PreflightItem {
                 id: "claude_cli".into(),
-                title: "4. Claude Code 原生 CLI".into(),
+                title: "Claude Code 原生 CLI".into(),
                 status: CheckStatus::Warning,
                 detail: format!(
                     "已检测到原生版本 v{ver}（{}），但同时发现其他路径旧版 claude（{}），可能抢占 PATH 绕过垫片！请卸载 Homebrew/npm 版 Claude Code{desktop_note}。",
@@ -960,8 +916,8 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
         } else {
             items.push(PreflightItem {
                 id: "claude_cli".into(),
-                title: "4. Claude Code 原生 CLI".into(),
-                status: if fw.claude_desktop_installed && !fw.claude_desktop_blocked {
+                title: "Claude Code 原生 CLI".into(),
+                status: if fw.claude_desktop_installed {
                     CheckStatus::Warning
                 } else {
                     CheckStatus::Ok
@@ -976,7 +932,7 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
     } else {
         let shadow_hint = if !shadowed_claude_paths.is_empty() {
             format!(
-                "检测到非原生版 claude（{}），请改用官方原生安装以配合代码签名防火墙。",
+                "检测到非原生版 claude（{}），请改用官方原生安装以配合 L1 内核沙箱垫片。",
                 shadowed_claude_paths.join("、")
             )
         } else {
@@ -989,122 +945,11 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
         };
         items.push(PreflightItem {
             id: "claude_cli".into(),
-            title: "4. Claude Code 原生 CLI".into(),
+            title: "Claude Code 原生 CLI".into(),
             status: CheckStatus::Missing,
             detail,
             action_id: Some("install_claude_cli".into()),
             action_label: Some("经隔离代理安全安装".into()),
-            secondary_action_id: None,
-            secondary_action_label: None,
-        });
-    }
-
-    // 5. LuLu Active Live Rules (reads real /Library/Objective-See/LuLu/rules.plist!)
-    let lulu_rules_generated = fw.rules_template_generated;
-    let lulu_rules_active = if fw.extension_kind.as_deref() == Some("little_snitch") {
-        // Little Snitch manages its own rules DB; don't false-red as missing LuLu import
-        true
-    } else {
-        fw.claude_public_blocked
-    };
-    let lulu_rules_hardened = fw.claude_public_blocked
-        && fw.claude_loopback_allowed
-        && !fw.claude_clash_ports_blocked.is_empty()
-        && (!fw.claude_desktop_installed || fw.claude_desktop_blocked);
-
-    if fw.extension_kind.as_deref() == Some("little_snitch") && !fw.lulu_app_installed {
-        items.push(PreflightItem {
-            id: "lulu_rules".into(),
-            title: "5. 防火墙防漏规则（实时校验）".into(),
-            status: CheckStatus::Warning,
-            detail: "检测到你正在使用 Little Snitch（非 LuLu）。请在 Little Snitch 中手动配置规则：允许 claude 访问 127.0.0.1 并禁止访问一切公网 IP/域名。".into(),
-            action_id: None,
-            action_label: None,
-            secondary_action_id: None,
-            secondary_action_label: None,
-        });
-    } else if lulu_rules_hardened {
-        items.push(PreflightItem {
-            id: "lulu_rules".into(),
-            title: "5. LuLu 防漏规则（实时校验 rules.plist）".into(),
-            status: CheckStatus::Ok,
-            detail: format!(
-                "已实测确认 LuLu 规则库生效：claude 公网 *:* 阻断 ✓、127.0.0.1 放行 ✓、已阻断本机 Clash/代理端口（{}）{}。",
-                fw.claude_clash_ports_blocked.join("/"),
-                if fw.claude_desktop_installed { "、桌面版 Claude.app 已阻断 ✓" } else { "" }
-            ),
-            action_id: Some("generate_and_reveal_lulu_rules".into()),
-            action_label: Some("重新生成规则".into()),
-            secondary_action_id: Some("copy_lulu_rules_path".into()),
-            secondary_action_label: Some("复制路径".into()),
-        });
-    } else if fw.claude_public_blocked {
-        let mut extras = Vec::new();
-        if fw.claude_clash_ports_blocked.is_empty() {
-            extras.push("补充阻断本机 Clash 等本地代理端口");
-        }
-        if fw.claude_desktop_installed && !fw.claude_desktop_blocked {
-            extras.push("阻断桌面版 Claude.app/ShipIt");
-        }
-        if !fw.singbox_rules_present {
-            extras.push("按白名单限制内置 sing-box 节点");
-        }
-        let extra_text = if extras.is_empty() {
-            String::new()
-        } else {
-            format!("；可选升级新版规则以{}", extras.join("、"))
-        };
-        items.push(PreflightItem {
-            id: "lulu_rules".into(),
-            title: "5. LuLu 防漏规则（实时校验 rules.plist）".into(),
-            status: if fw.claude_desktop_installed && !fw.claude_desktop_blocked {
-                CheckStatus::Warning
-            } else {
-                CheckStatus::Ok
-            },
-            detail: format!(
-                "已从 LuLu 实时规则库检测到生效的 claude 全网阻断规则（*:* Block ✓{}），核心防直连已生效{extra_text}。",
-                if fw.claude_loopback_allowed { " · 127.0.0.1 Allow ✓" } else { "" }
-            ),
-            action_id: Some("generate_and_reveal_lulu_rules".into()),
-            action_label: Some("可选升级新版规则".into()),
-            secondary_action_id: Some("copy_lulu_rules_path".into()),
-            secondary_action_label: Some("复制路径".into()),
-        });
-    } else if fw.rules_template_generated {
-        let passive_danger = if fw.lulu_passive_mode == Some(true) {
-            "⚠️ 高危：LuLu 当前开启了被动模式，未导入规则前会静默放行直连！"
-        } else {
-            ""
-        };
-        items.push(PreflightItem {
-            id: "lulu_rules".into(),
-            title: "5. LuLu 防漏规则（实时校验 rules.plist）".into(),
-            status: CheckStatus::Missing,
-            detail: format!(
-                "{passive_danger}规则模板已生成（{}），但实时扫描 LuLu 规则库尚未检测到 claude 阻断规则！请点顶部 LuLu 图标 → Rules → 菜单 Rules → Import 导入，导入后本项将自动变绿。",
-                lulu_rules_path().display()
-            ),
-            action_id: Some("copy_lulu_rules_path".into()),
-            action_label: Some("复制规则路径".into()),
-            secondary_action_id: Some("generate_and_reveal_lulu_rules".into()),
-            secondary_action_label: Some("重新生成并显示".into()),
-        });
-    } else {
-        let passive_danger = if fw.lulu_passive_mode == Some(true) {
-            "⚠️ 高危：LuLu 当前开启了被动模式但尚未导入规则！"
-        } else {
-            ""
-        };
-        items.push(PreflightItem {
-            id: "lulu_rules".into(),
-            title: "5. LuLu 防漏规则（实时校验 rules.plist）".into(),
-            status: CheckStatus::Missing,
-            detail: format!(
-                "{passive_danger}实时扫描 LuLu 规则库未发现 claude 阻断规则。点击一键生成规则文件，再在 LuLu 菜单 Rules → Import 导入即可锁死永不直连公网。"
-            ),
-            action_id: Some("generate_and_reveal_lulu_rules".into()),
-            action_label: Some("一键生成规则文件".into()),
             secondary_action_id: None,
             secondary_action_label: None,
         });
@@ -1377,11 +1222,23 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
         });
     }
 
-    let critical_ids = ["singbox", "lulu_app", "lulu_ext", "claude_cli", "lulu_rules", "shell_path"];
+    // Extra risk detectors (warnings, never block all_critical_ready)
+    items.extend(build_extra_risk_items(magpie_base_url.as_deref()));
+
+    let critical_ids = [
+        "singbox",
+        "pf_guard",
+        "clash_guard",
+        "browser_broker",
+        "claude_cli",
+        "shell_path",
+    ];
     let all_critical_ready = items
         .iter()
         .filter(|i| critical_ids.contains(&i.id.as_str()))
-        .all(|i| matches!(i.status, CheckStatus::Ok));
+        .all(|i| matches!(i.status, CheckStatus::Ok))
+        && pf_guard.active
+        && browser_broker_loaded;
 
     let detected_local_proxy = detect_github_download_proxy(state);
 
@@ -1418,7 +1275,289 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
         unguarded_shell_count: guards.unguarded_shell_count,
         legacy_nodes_remaining,
         firewall: fw,
+        pf_guard,
+        clash_guard,
+        browser_broker_loaded,
+        singbox_sandbox_active,
+        singbox_sandbox_detail,
     }
+}
+
+fn preflight_item(
+    id: &str,
+    title: &str,
+    status: CheckStatus,
+    detail: String,
+    action: Option<(&str, &str)>,
+    secondary: Option<(&str, &str)>,
+) -> PreflightItem {
+    PreflightItem {
+        id: id.into(),
+        title: title.into(),
+        status,
+        detail,
+        action_id: action.map(|a| a.0.to_string()),
+        action_label: action.map(|a| a.1.to_string()),
+        secondary_action_id: secondary.map(|a| a.0.to_string()),
+        secondary_action_label: secondary.map(|a| a.1.to_string()),
+    }
+}
+
+fn build_pf_guard_item(st: &PfGuardStatus) -> PreflightItem {
+    const TITLE: &str = "系统级断网护栏 (pf)";
+    if st.active {
+        preflight_item(
+            "pf_guard",
+            TITLE,
+            CheckStatus::Ok,
+            st.detail.clone(),
+            Some(("repair_pf_guard", "重新部署")),
+            Some(("uninstall_pf_guard", "卸载护栏")),
+        )
+    } else if !st.daemon_installed && !st.status_file_present {
+        preflight_item(
+            "pf_guard",
+            TITLE,
+            CheckStatus::Missing,
+            format!(
+                "{} 安装后由 root 守护进程在内核 pf 中拦截本机任何进程直连 Anthropic 官方 IP 段（仅限这些 IP 段；Sentry / Datadog 等第三方遥测地址不在其内），并每 {} 秒自动复核；未生效前将拒绝启动任何 Claude 会话。",
+                st.detail,
+                guard_spec::PF_GUARD_INTERVAL_SECS
+            ),
+            Some(("install_pf_guard", "一键安装护栏（需管理员密码）")),
+            None,
+        )
+    } else {
+        preflight_item(
+            "pf_guard",
+            TITLE,
+            CheckStatus::Missing,
+            format!("{} 护栏失效期间将拒绝启动任何 Claude 会话。", st.detail),
+            Some(("repair_pf_guard", "一键修复护栏")),
+            Some(("uninstall_pf_guard", "卸载")),
+        )
+    }
+}
+
+fn build_clash_guard_item(st: &ClashGuardStatus) -> PreflightItem {
+    const TITLE: &str = "Clash Claude 拦截规则";
+    if !st.verge_detected {
+        let status = if st.other_clash_client.is_some() {
+            CheckStatus::Warning
+        } else {
+            CheckStatus::Ok
+        };
+        return preflight_item("clash_guard", TITLE, status, st.detail.clone(), None, None);
+    }
+    if st.effective {
+        preflight_item(
+            "clash_guard",
+            TITLE,
+            CheckStatus::Ok,
+            st.detail.clone(),
+            Some(("apply_clash_guard", "重新写入")),
+            None,
+        )
+    } else if st.injected {
+        preflight_item(
+            "clash_guard",
+            TITLE,
+            CheckStatus::Missing,
+            st.detail.clone(),
+            Some(("apply_and_restart_clash_guard", "一键重启 Clash 生效")),
+            Some(("apply_clash_guard", "仅重新写入")),
+        )
+    } else {
+        preflight_item(
+            "clash_guard",
+            TITLE,
+            CheckStatus::Missing,
+            format!(
+                "{} 一键写入会在 Clash Verge 全局及各订阅的增强脚本末尾追加标记区块（保留你的原有逻辑并自动备份），仅置顶 Claude 域名与 Anthropic IP 段的 REJECT，不改动任何节点或策略组。",
+                st.detail
+            ),
+            Some(("apply_and_restart_clash_guard", "一键写入并重启 Clash")),
+            Some(("apply_clash_guard", "仅写入不重启")),
+        )
+    }
+}
+
+fn build_singbox_sandbox_item(active: bool, detail: &str, singbox_ready: bool) -> PreflightItem {
+    const TITLE: &str = "sing-box 内核网络沙箱 (L4 sandbox-exec)";
+    if active {
+        preflight_item(
+            "singbox_sandbox",
+            TITLE,
+            CheckStatus::Ok,
+            detail.to_string(),
+            None,
+            None,
+        )
+    } else if singbox_ready {
+        preflight_item(
+            "singbox_sandbox",
+            TITLE,
+            CheckStatus::Warning,
+            detail.to_string(),
+            Some(("reload_singbox_sandbox", "重载并启用沙箱")),
+            None,
+        )
+    } else {
+        preflight_item(
+            "singbox_sandbox",
+            TITLE,
+            CheckStatus::Warning,
+            detail.to_string(),
+            None,
+            None,
+        )
+    }
+}
+
+fn build_browser_broker_item(loaded: bool) -> PreflightItem {
+    const TITLE: &str = "沙箱外浏览器中转 (LaunchAgent)";
+    if loaded {
+        preflight_item(
+            "browser_broker",
+            TITLE,
+            CheckStatus::Ok,
+            format!(
+                "{} 已加载：沙箱内的 Claude 只把登录链接放入队列，由该中转在沙箱外用对应账号的隔离浏览器打开。",
+                guard_spec::BROWSER_BROKER_LABEL
+            ),
+            None,
+            None,
+        )
+    } else {
+        preflight_item(
+            "browser_broker",
+            TITLE,
+            CheckStatus::Missing,
+            "浏览器中转 LaunchAgent 未加载：Chrome 无法在 L1 沙箱内启动，/login 链接将无法自动打开。点击一键注册（无需管理员权限）。".into(),
+            Some(("ensure_browser_broker", "一键注册中转")),
+            None,
+        )
+    }
+}
+
+fn build_extra_risk_items(magpie_base_url: Option<&str>) -> Vec<PreflightItem> {
+    let mut out = Vec::new();
+
+    let ide_bins = detect_ide_bundled_claude_binaries();
+    out.push(if ide_bins.is_empty() {
+        preflight_item(
+            "ide_claude_binaries",
+            "IDE 内置 Claude 二进制",
+            CheckStatus::Ok,
+            "未发现绕过垫片的 IDE 内置 claude（VS Code / Cursor / Windsurf 扩展自带的 claude 会被自动重定向到本软件垫片）。".into(),
+            None,
+            None,
+        )
+    } else {
+        preflight_item(
+            "ide_claude_binaries",
+            "IDE 内置 Claude 二进制",
+            CheckStatus::Missing,
+            format!(
+                "发现 IDE 扩展自带的 claude（{}）。它们不经过 ~/.local/bin/claude 垫片：没有 L1 沙箱、没有账号专属端口，也没有垫片注入的禁遥测设置。L2 pf 与 L3 Clash 只拦截 Anthropic 官方 API / claude.ai 的 IP 段和域名；它的遥测（Sentry / Datadog / Statsig）不在其内，除非 ~/.claude/settings.json 的 env 把代理指向本软件的 sing-box 端口，否则仍会以本机真实 IP 发出。安装垫片后本软件会自动把它们重定向到垫片；仍显示此项说明垫片未安装或重定向失败（见顶部提示），请先安装垫片或卸载该扩展。",
+                ide_bins.join("；")
+            ),
+            None,
+            None,
+        )
+    });
+
+    match detect_chrome_remote_debugging() {
+        Some(owners) => out.push(preflight_item(
+            "chrome_remote_debugging",
+            "Chrome 远程调试端口 9222",
+            CheckStatus::Warning,
+            format!(
+                "检测到 9222 远程调试端口正在监听（进程：{}）。任何本机程序都可借此控制浏览器、读取 Cookie 或以日常浏览器（真实 IP）打开 claude.ai。请在 chrome://inspect/#remote-debugging 关闭远程调试，并移除 --remote-debugging-port=9222 启动参数。",
+                if owners.is_empty() { "未知".to_string() } else { owners.join("、") }
+            ),
+            Some(("open_chrome_inspect", "打开 Chrome 调试设置")),
+            None,
+        )),
+        None => out.push(preflight_item(
+            "chrome_remote_debugging",
+            "Chrome 远程调试端口 9222",
+            CheckStatus::Ok,
+            "未检测到 9222 远程调试端口监听。".into(),
+            None,
+            None,
+        )),
+    }
+
+    let env_risks = detect_claude_settings_env_risks();
+    out.push(if env_risks.is_empty() {
+        preflight_item(
+            "claude_settings_env",
+            "~/.claude/settings.json 环境变量",
+            CheckStatus::Ok,
+            "settings.json 的 env 中未设置 HTTP(S)_PROXY / ANTHROPIC_BASE_URL。".into(),
+            None,
+            None,
+        )
+    } else {
+        let list: Vec<String> = env_risks
+            .iter()
+            .map(|(k, v)| {
+                let is_magpie = k.eq_ignore_ascii_case("ANTHROPIC_BASE_URL")
+                    && magpie_base_url.map(|m| m == v.trim()).unwrap_or(false);
+                let is_hub_proxy =
+                    !k.eq_ignore_ascii_case("ANTHROPIC_BASE_URL") && hub_owned_proxy_port(v).is_some();
+                if is_magpie {
+                    format!("{k}={v}（Magpie 本地地址）")
+                } else if is_hub_proxy {
+                    format!("{k}={v}（本软件 sing-box 专属端口，请保留）")
+                } else {
+                    format!("{k}={v}")
+                }
+            })
+            .collect();
+        preflight_item(
+            "claude_settings_env",
+            "~/.claude/settings.json 环境变量",
+            CheckStatus::Warning,
+            format!(
+                "检测到 {}。Claude Code 会把这些 env 注入所有使用默认 ~/.claude 的会话（含 IDE 扩展）：HTTP(S)_PROXY 会把流量导向该代理（若是 Clash 端口则绕开账号专属出口），ANTHROPIC_BASE_URL 会把 API 请求发往该地址。本软件的官方账号使用独立 CLAUDE_CONFIG_DIR 不受影响。若为 Magpie 本地地址或本软件 sing-box 专属端口属正常，请勿删除（删掉后 IDE 扩展等默认会话的遥测可能以真实 IP 直连）；其余建议删除。",
+                list.join("、")
+            ),
+            None,
+            None,
+        )
+    });
+
+    let legacy_agents = legacy_launch_agent_paths();
+    out.push(if legacy_agents.is_empty() {
+        preflight_item(
+            "legacy_launch_agents",
+            "旧版代理自启项 (LaunchAgents)",
+            CheckStatus::Ok,
+            "未发现旧版 local.claude-proxy / local.claude-vless 自启配置。".into(),
+            None,
+            None,
+        )
+    } else {
+        preflight_item(
+            "legacy_launch_agents",
+            "旧版代理自启项 (LaunchAgents)",
+            CheckStatus::Warning,
+            format!(
+                "发现旧版自启配置（{}），开机会拉起旧 Docker 代理，与本软件的 fail-closed 内核并存易造成误用。一键停用会先备份到 backups/ 再移除（不影响其他 Docker 容器）。",
+                legacy_agents
+                    .iter()
+                    .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ),
+            Some(("stop_legacy_docker", "一键停用旧自启")),
+            None,
+        )
+    });
+
+    out
 }
 
 /// Download and install official SagerNet/sing-box binary for macOS arm64/amd64.
@@ -1881,30 +2020,33 @@ pub fn stop_legacy_docker_proxy() -> Result<ActionFeedback, String> {
         .output();
 
     // Unload & archive legacy Docker autostart plist
-    let old_plist = home_dir()
-        .join("Library")
-        .join("LaunchAgents")
-        .join("local.claude-proxy.docker.plist");
-    if old_plist.is_file() {
-        let uid = Command::new("id")
-            .arg("-u")
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "501".to_string());
+    let uid = Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "501".to_string());
+    for label in ["local.claude-proxy.docker", "local.claude-vless.docker"] {
+        let old_plist = home_dir()
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{label}.plist"));
+        if !old_plist.is_file() {
+            continue;
+        }
         let _ = Command::new("launchctl")
-            .args(["bootout", &format!("gui/{uid}/local.claude-proxy.docker")])
+            .args(["bootout", &format!("gui/{uid}/{label}")])
             .output();
         if let Ok(bytes) = fs::read(&old_plist) {
             let _ = atomic_write(
-                &hub_root().join("backups").join("local.claude-proxy.docker.plist.bak"),
+                &hub_root().join("backups").join(format!("{label}.plist.bak")),
                 &bytes,
                 0o600,
             );
         }
         let _ = fs::remove_file(&old_plist);
-        notes.push("已移除旧版 Docker 开机自启配置（已备份到 backups/）".to_string());
+        notes.push(format!("已移除旧版开机自启配置 {label}.plist（已备份到 backups/）"));
     }
 
     Ok(ActionFeedback {
@@ -2007,9 +2149,9 @@ fn make_lulu_rule(
     obj
 }
 
-/// Generate hardened LuLu rules:
+/// Generate hardened LuLu rules (optional extra layer; protection comes from L1/L2/L3):
 /// 1. `claude` CLI (code-signed): BLOCK common local Clash/airport ports (7897/7890/6152/1080/1087),
-///    ALLOW `127.0.0.1:*` (for managed sing-box / Magpie / local MCP), BLOCK `*:*`.
+///    ALLOW only the exact managed loopback ports (accounts / Magpie bindings / sign-in slot), BLOCK `*:*`.
 /// 2. `/Applications/Claude.app`, all `Claude Helper*.app`, and `ShipIt` (if present): BLOCK `*:*` (zero Desktop leak!).
 /// 3. Managed `sing-box` binary (if present & nodes configured): ALLOW ONLY configured node `(server, port)`
 ///    + detour `127.0.0.1:<detour_port>`, then BLOCK `*:*` (zero blanket `*:*` allow!).
@@ -2052,6 +2194,27 @@ pub fn generate_lulu_rules(state: &AppState, reveal_in_finder: bool) -> Result<A
         }
     }
 
+    // Exact managed loopback ports only (never `127.0.0.1:*`): account ports, Magpie binding ports,
+    // Magpie sign-in slot port and Magpie's own local gateway port.
+    let mut allowed_ports: Vec<u16> = state.accounts.iter().filter_map(|a| a.local_port).collect();
+    allowed_ports.extend(state.magpie_bindings.iter().filter_map(|b| b.local_port));
+    if let Some(slot) = state.magpie_signin_slot.as_ref() {
+        allowed_ports.push(slot.local_port);
+    }
+    if let Some(mp) = detect_magpie()
+        .1
+        .and_then(|u| Url::parse(&u).ok().and_then(|p| p.port_or_known_default()))
+    {
+        allowed_ports.push(mp);
+    }
+    allowed_ports.retain(|p| {
+        *p > 0
+            && !guard_spec::KNOWN_LOCAL_PROXY_PORTS.contains(p)
+            && !blocked_ports.contains(&p.to_string())
+    });
+    allowed_ports.sort_unstable();
+    allowed_ports.dedup();
+
     let mut claude_rules = Vec::new();
     for bad_port in &blocked_ports {
         claude_rules.push(make_lulu_rule(
@@ -2066,17 +2229,19 @@ pub fn generate_lulu_rules(state: &AppState, reveal_in_finder: bool) -> Result<A
             &now,
         ));
     }
-    claude_rules.push(make_lulu_rule(
-        &key,
-        &claude_bin,
-        "claude",
-        &cs_info,
-        "127.0.0.1",
-        "*",
-        1,
-        1,
-        &now,
-    ));
+    for ok_port in &allowed_ports {
+        claude_rules.push(make_lulu_rule(
+            &key,
+            &claude_bin,
+            "claude",
+            &cs_info,
+            "127.0.0.1",
+            &ok_port.to_string(),
+            1,
+            1,
+            &now,
+        ));
+    }
     claude_rules.push(make_lulu_rule(
         &key,
         &claude_bin,
@@ -2264,15 +2429,35 @@ pub fn install_claude_cli_in_terminal(state: &AppState) -> Result<ActionFeedback
     })
 }
 
+/// Marker: the user enabled the global shim (removed only by restore_previous_shim). While it exists,
+/// automatic maintenance re-points ~/.local/bin/claude to the shim whenever something else re-points it.
+fn shim_enabled_marker() -> PathBuf {
+    hub_root().join("backups").join("shim-enabled")
+}
+
 /// Atomically swap ~/.local/bin/claude symlink to our unified claude-hub-shim, backing up old target first.
 pub fn install_global_shim(state: &AppState) -> Result<ActionFeedback, String> {
     sync_runtime_scripts(state)?;
+    point_cli_link_to_shim(true)?;
+    let _ = atomic_write(&shim_enabled_marker(), b"1\n", 0o600);
+
+    Ok(ActionFeedback {
+        ok: true,
+        message: "已原子启用多账号透明垫片 (~/.local/bin/claude)".into(),
+        detail: Some("原有链接已自动备份，可随时一键回退；Orca 与终端现在均由本软件统一调度。".into()),
+    })
+}
+
+/// Back up the current ~/.local/bin/claude (link target or file) and atomically point it at the shim.
+fn point_cli_link_to_shim(record_backup: bool) -> Result<(), String> {
     let local_bin = home_dir().join(".local").join("bin");
     fs::create_dir_all(&local_bin).map_err(|e| format!("创建 ~/.local/bin 失败: {e}"))?;
     let cli_link = local_bin.join("claude");
     let target = shim_bin_path();
 
-    if let Ok(old_target) = fs::read_link(&cli_link) {
+    if !record_backup {
+        // Automatic re-point: keep the user's original rollback backup untouched.
+    } else if let Ok(old_target) = fs::read_link(&cli_link) {
         if old_target != target {
             let backup_file = hub_root().join("backups").join("previous-claude-link.txt");
             let _ = atomic_write(
@@ -2294,12 +2479,7 @@ pub fn install_global_shim(state: &AppState) -> Result<ActionFeedback, String> {
         let _ = fs::remove_file(&tmp_link);
         format!("原子替换 ~/.local/bin/claude 失败: {e}")
     })?;
-
-    Ok(ActionFeedback {
-        ok: true,
-        message: "已原子启用多账号透明垫片 (~/.local/bin/claude)".into(),
-        detail: Some("原有链接已自动备份，可随时一键回退；Orca 与终端现在均由本软件统一调度。".into()),
-    })
+    Ok(())
 }
 
 pub fn restore_previous_shim() -> Result<ActionFeedback, String> {
@@ -2310,6 +2490,13 @@ pub fn restore_previous_shim() -> Result<ActionFeedback, String> {
     if !prev.exists() {
         return Err(format!("备份的旧垫片目标已不存在: {}", prev.display()));
     }
+    // Deliberate rollback: stop automatic re-pointing BEFORE swapping the link.
+    match fs::remove_file(shim_enabled_marker()) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("移除垫片启用标记失败（未做回退）: {e}")),
+    }
+    let ide_restore_errors = restore_ide_bundled_claude();
     let local_bin = home_dir().join(".local").join("bin");
     let cli_link = local_bin.join("claude");
     let tmp_link = local_bin.join(format!(".claude.restore.{}", Uuid::new_v4()));
@@ -2320,8 +2507,12 @@ pub fn restore_previous_shim() -> Result<ActionFeedback, String> {
     })?;
     Ok(ActionFeedback {
         ok: true,
-        message: "已回退 ~/.local/bin/claude 到原先指向".into(),
-        detail: Some(prev.to_string_lossy().to_string()),
+        message: "已回退 ~/.local/bin/claude 到原先指向（IDE 扩展内置 claude 也已还原）".into(),
+        detail: Some(if ide_restore_errors.is_empty() {
+            prev.to_string_lossy().to_string()
+        } else {
+            format!("{}；{}", prev.display(), ide_restore_errors.join("；"))
+        }),
     })
 }
 
@@ -2397,28 +2588,7 @@ pub fn set_autostart_launch_agent(
     if !verified {
         return Err("安全拦截：生成的配置未通过 fail-closed 校验，已中止注册自启。".to_string());
     }
-    let staged = hub_root()
-        .join("sing-box")
-        .join(format!("config.autostart.{}.json", uuid::Uuid::new_v4()));
-    let cfg_bytes = serde_json::to_vec_pretty(&cfg_val).map_err(|e| e.to_string())?;
-    atomic_write(&staged, &cfg_bytes, 0o600)?;
-    let check_out = Command::new(&bin)
-        .args(["check", "-c"])
-        .arg(&staged)
-        .output()
-        .map_err(|e| {
-            let _ = fs::remove_file(&staged);
-            format!("校验 sing-box 配置失败: {e}")
-        })?;
-    if !check_out.status.success() {
-        let _ = fs::remove_file(&staged);
-        return Err(format!(
-            "sing-box 配置校验未通过: {}",
-            String::from_utf8_lossy(&check_out.stderr).trim()
-        ));
-    }
-    atomic_write(&cfg_path, &cfg_bytes, 0o600)?;
-    let _ = fs::remove_file(&staged);
+    let sb_path = write_checked_live_config_and_sandbox(&bin, &cfg_val)?;
 
     let was_running = manager.status(state).running;
     // Hand off cleanly from any detached/in-app sing-box process to macOS launchd
@@ -2426,49 +2596,19 @@ pub fn set_autostart_launch_agent(
     let _ = Command::new("launchctl")
         .args(["bootout", &service])
         .output();
+    let unload_deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    while std::time::Instant::now() < unload_deadline && is_launch_agent_loaded() {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
 
     if let Some(parent) = plist_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("创建 LaunchAgents 目录失败: {e}"))?;
     }
 
-    // Standard macOS user LaunchAgent with AssociatedBundleIdentifiers (shows cleanly as
-    // "Claude Proxy Hub" in System Settings -> General -> Login Items & Extensions -> Allow in the Background),
-    // RunAtLoad (boots immediately on macOS login), KeepAlive + ThrottleInterval (auto-revives on crash).
-    let plist_xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>{LAUNCH_AGENT_LABEL}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>{}</string>
-    <string>run</string>
-    <string>-c</string>
-    <string>{}</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>ThrottleInterval</key>
-  <integer>3</integer>
-  <key>LimitLoadToSessionType</key>
-  <string>Aqua</string>
-  <key>ProcessType</key>
-  <string>Background</string>
-  <key>AssociatedBundleIdentifiers</key>
-  <array>
-    <string>local.claude-proxy-hub.manager</string>
-  </array>
-</dict>
-</plist>
-"#,
-        xml_escape(&bin.to_string_lossy()),
-        xml_escape(&cfg_path.to_string_lossy())
-    );
+    // Standard macOS user LaunchAgent running sing-box inside `/usr/bin/sandbox-exec -f sandbox.sb`
+    // with AssociatedBundleIdentifiers, RunAtLoad, KeepAlive + ThrottleInterval.
+    let plist_xml = build_launch_agent_plist_xml(&bin, &cfg_path, &sb_path);
 
     // 0644 matches macOS LaunchAgent standard permissions so launchd & BTM can inspect cleanly
     atomic_write(&plist_path, plist_xml.as_bytes(), 0o644)?;
@@ -2546,6 +2686,2035 @@ pub fn set_autostart_launch_agent(
     })
 }
 
+// ============================================================================
+// L2 system pf guard (root LaunchDaemon). Layer model: see guard_spec.rs.
+// ============================================================================
+
+/// POSIX-sh single-quote a string (safe for paths containing spaces / quotes).
+fn sh_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn pf_guard_stage_dir() -> PathBuf {
+    hub_root().join("guard-staging")
+}
+
+/// pf anchor rules loaded into `com.apple/claude-proxy-hub` (TEST-NET canary + Anthropic ranges).
+pub fn pf_guard_anchor_text() -> String {
+    let mut out = String::from("# Claude Proxy Hub L2 guard (generated, do not edit)\n");
+    out.push_str(&format!(
+        "block return out quick proto tcp from any to {} port {}\n",
+        guard_spec::PF_CANARY_IP,
+        guard_spec::PF_CANARY_PORT
+    ));
+    for cidr in guard_spec::ANTHROPIC_BLOCK_V4 {
+        out.push_str(&format!("block return out quick inet from any to {cidr}\n"));
+    }
+    for cidr in guard_spec::ANTHROPIC_BLOCK_V6 {
+        out.push_str(&format!("block return out quick inet6 from any to {cidr}\n"));
+    }
+    out
+}
+
+/// Root guard script run by the LaunchDaemon every PF_GUARD_INTERVAL_SECS.
+/// Never disables pf, never flushes foreign anchors; only (re)loads our own sub-anchor.
+pub fn pf_guard_script_text() -> String {
+    format!(
+        r#"#!/bin/sh
+# Claude Proxy Hub L2 pf guard (generated). Runs as root via LaunchDaemon {label}.
+set -u
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+ANCHOR={anchor}
+ANCHOR_FILE={anchor_file}
+STATUS_FILE={status_file}
+TOKEN_FILE={token_file}
+CANARY={canary}
+
+# Main ruleset must reference Apple's wildcard anchor, otherwise our sub-anchor is never evaluated.
+# Anchored at line start so the `scrub-anchor "com.apple/*"` line does not count.
+if ! /sbin/pfctl -sr 2>/dev/null | /usr/bin/grep -q '^anchor "com.apple/\*"'; then
+  /sbin/pfctl -q -f /etc/pf.conf >/dev/null 2>&1 || true
+fi
+/sbin/pfctl -q -a "$ANCHOR" -f "$ANCHOR_FILE" >/dev/null 2>&1 || true
+# Always hold our OWN pf enable reference, so another tool's `pfctl -X` cannot drop the count to 0.
+# Re-take it when it is gone (e.g. after `pfctl -d`) or pf is off; take the new one before releasing
+# the old one, so the count never piles up and never touches 0. If the token cannot be parsed, store
+# `none` and fall back to "enable only when off" (never pile up untracked references).
+tok=$(/bin/cat "$TOKEN_FILE" 2>/dev/null || true)
+need=1
+if /sbin/pfctl -s info 2>/dev/null | /usr/bin/grep -q 'Status: Enabled'; then
+  if [ "$tok" = none ]; then
+    need=0
+  elif [ -n "$tok" ] && /sbin/pfctl -s References 2>/dev/null | /usr/bin/grep -qw -- "$tok"; then
+    need=0
+  fi
+fi
+if [ "$need" = 1 ]; then
+  new=$(/sbin/pfctl -E 2>&1 | /usr/bin/sed -n 's/^.*Token *: *\([0-9][0-9]*\).*$/\1/p' | /usr/bin/head -n 1)
+  [ -n "$new" ] || new=none
+  if [ "$new" != none ] && [ -n "$tok" ] && [ "$tok" != none ] && [ "$tok" != "$new" ]; then
+    /sbin/pfctl -X "$tok" >/dev/null 2>&1 || true
+  fi
+  if (umask 077; printf '%s\n' "$new" > "$TOKEN_FILE.tmp.$$"); then
+    /bin/mv -f "$TOKEN_FILE.tmp.$$" "$TOKEN_FILE"
+  fi
+  /bin/rm -f "$TOKEN_FILE.tmp.$$" 2>/dev/null
+fi
+
+pf_enabled=0
+anchor_ok=0
+if /sbin/pfctl -s info 2>/dev/null | /usr/bin/grep -q 'Status: Enabled'; then pf_enabled=1; fi
+if /sbin/pfctl -a "$ANCHOR" -sr 2>/dev/null | /usr/bin/grep -q "$CANARY"; then anchor_ok=1; fi
+ok=0
+if [ "$pf_enabled" = 1 ] && [ "$anchor_ok" = 1 ]; then ok=1; fi
+
+tmp="$STATUS_FILE.tmp.$$"
+if printf 'ok=%s\nts=%s\npf_enabled=%s\nanchor=%s\n' "$ok" "$(/bin/date +%s)" "$pf_enabled" "$anchor_ok" > "$tmp"; then
+  /bin/chmod 644 "$tmp" && /bin/mv -f "$tmp" "$STATUS_FILE"
+fi
+/bin/rm -f "$tmp" 2>/dev/null
+exit 0
+"#,
+        label = guard_spec::PF_GUARD_DAEMON_LABEL,
+        anchor = sh_single_quote(guard_spec::PF_GUARD_ANCHOR),
+        anchor_file = sh_single_quote(guard_spec::PF_GUARD_ANCHOR_FILE),
+        status_file = sh_single_quote(guard_spec::PF_GUARD_STATUS_FILE),
+        token_file = sh_single_quote(guard_spec::PF_GUARD_TOKEN_FILE),
+        canary = sh_single_quote(guard_spec::PF_CANARY_IP),
+    )
+}
+
+pub fn pf_guard_plist_text() -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>{script}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartInterval</key>
+  <integer>{interval}</integer>
+  <key>ThrottleInterval</key>
+  <integer>{interval}</integer>
+  <key>KeepAlive</key>
+  <false/>
+  <key>StandardOutPath</key>
+  <string>/dev/null</string>
+  <key>StandardErrorPath</key>
+  <string>/dev/null</string>
+</dict>
+</plist>
+"#,
+        label = xml_escape(guard_spec::PF_GUARD_DAEMON_LABEL),
+        script = xml_escape(guard_spec::PF_GUARD_SCRIPT_FILE),
+        interval = guard_spec::PF_GUARD_INTERVAL_SECS,
+    )
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    format!("{:x}", sha2::Sha256::digest(bytes))
+}
+
+/// Root installer run once through the admin prompt (passed inline, never read from the user-writable
+/// staging dir). Staged files are copied into a root-only temp dir and checked against SHA-256 values
+/// computed here from the generators, so a swap in the staging dir aborts the install. Validates anchor
+/// syntax BEFORE touching anything.
+fn pf_guard_install_script(stage: &Path) -> String {
+    format!(
+        r#"#!/bin/sh
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+STAGE={stage}
+DIR={dir}
+SCRIPT={script}
+ANCHOR_FILE={anchor_file}
+STATUS={status}
+PLIST={plist}
+LABEL={label}
+
+SRC=$(/usr/bin/mktemp -d /private/tmp/claude-hub-pfguard.XXXXXX)
+trap '/bin/rm -rf "$SRC"' EXIT
+/bin/cp "$STAGE/guard.sh" "$STAGE/anchor.conf" "$STAGE/pfguard.plist" "$SRC/"
+check() {{
+  sum=$(/usr/bin/shasum -a 256 "$SRC/$1" | /usr/bin/awk '{{print $1}}')
+  if [ "$sum" != "$2" ]; then
+    echo "staged $1 does not match the app (sha256 mismatch), aborted" >&2
+    exit 4
+  fi
+}}
+check guard.sh {sha_script}
+check anchor.conf {sha_anchor}
+check pfguard.plist {sha_plist}
+if ! /sbin/pfctl -nf "$SRC/anchor.conf"; then
+  echo "pf anchor syntax check failed, aborted" >&2
+  exit 3
+fi
+/bin/mkdir -p "$DIR"
+/usr/sbin/chown root:wheel "$DIR"
+/bin/chmod 755 "$DIR"
+/usr/bin/install -o root -g wheel -m 755 "$SRC/guard.sh" "$SCRIPT"
+/usr/bin/install -o root -g wheel -m 644 "$SRC/anchor.conf" "$ANCHOR_FILE"
+/usr/bin/install -o root -g wheel -m 644 "$SRC/pfguard.plist" "$PLIST"
+/bin/launchctl bootout "system/$LABEL" >/dev/null 2>&1 || true
+/bin/sleep 1
+/bin/launchctl enable "system/$LABEL" >/dev/null 2>&1 || true
+/bin/launchctl bootstrap system "$PLIST" || /bin/launchctl load -w "$PLIST"
+/bin/sh "$SCRIPT" || true
+if [ -f "$STATUS" ]; then
+  /usr/sbin/chown root:wheel "$STATUS"
+  /bin/chmod 644 "$STATUS"
+fi
+echo installed
+"#,
+        stage = sh_single_quote(&stage.to_string_lossy()),
+        dir = sh_single_quote(guard_spec::PF_GUARD_DIR),
+        script = sh_single_quote(guard_spec::PF_GUARD_SCRIPT_FILE),
+        anchor_file = sh_single_quote(guard_spec::PF_GUARD_ANCHOR_FILE),
+        status = sh_single_quote(guard_spec::PF_GUARD_STATUS_FILE),
+        plist = sh_single_quote(guard_spec::PF_GUARD_DAEMON_PLIST),
+        label = sh_single_quote(guard_spec::PF_GUARD_DAEMON_LABEL),
+        sha_script = sha256_hex(pf_guard_script_text().as_bytes()),
+        sha_anchor = sha256_hex(pf_guard_anchor_text().as_bytes()),
+        sha_plist = sha256_hex(pf_guard_plist_text().as_bytes()),
+    )
+}
+
+fn pf_guard_uninstall_script() -> String {
+    format!(
+        r#"#!/bin/sh
+set -u
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+/bin/launchctl bootout "system/"{label} >/dev/null 2>&1 || true
+/sbin/pfctl -a {anchor} -F all >/dev/null 2>&1 || true
+/bin/rm -f {plist}
+/bin/rm -rf {dir}
+echo uninstalled
+"#,
+        label = sh_single_quote(guard_spec::PF_GUARD_DAEMON_LABEL),
+        anchor = sh_single_quote(guard_spec::PF_GUARD_ANCHOR),
+        plist = sh_single_quote(guard_spec::PF_GUARD_DAEMON_PLIST),
+        dir = sh_single_quote(guard_spec::PF_GUARD_DIR),
+    )
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct ParsedPfStatus {
+    ok: bool,
+    ts: Option<i64>,
+    pf_enabled: bool,
+    anchor: bool,
+}
+
+/// Parse `key=value` tokens (newline- or whitespace-separated) from the guard status file.
+fn parse_pf_status(text: &str) -> ParsedPfStatus {
+    let mut p = ParsedPfStatus::default();
+    for tok in text.split_whitespace() {
+        let Some((k, v)) = tok.split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "ok" => p.ok = v.trim() == "1",
+            "ts" => p.ts = v.trim().parse().ok(),
+            "pf_enabled" => p.pf_enabled = v.trim() == "1",
+            "anchor" => p.anchor = v.trim() == "1",
+            _ => {}
+        }
+    }
+    p
+}
+
+/// Unprivileged liveness probe: `nc -z` to the TEST-NET canary must be refused (pf `block return` RST).
+fn pf_canary_refused() -> bool {
+    let port = guard_spec::PF_CANARY_PORT.to_string();
+    let Ok(mut child) = Command::new("/usr/bin/nc")
+        .args(["-z", "-v", "-G", "2", "-w", "2", guard_spec::PF_CANARY_IP, &port])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(40)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+    let Ok(out) = child.wait_with_output() else {
+        return false;
+    };
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .to_ascii_lowercase();
+    text.contains("refused")
+}
+
+/// Pure evaluation (unit-testable). The canary closure only runs when the installed files are current
+/// and the status file is fresh and ok.
+fn evaluate_pf_guard_status(
+    daemon_installed: bool,
+    script_installed: bool,
+    files_current: bool,
+    status_text: Option<&str>,
+    now_unix: i64,
+    canary: &dyn Fn() -> bool,
+) -> PfGuardStatus {
+    let mut st = PfGuardStatus {
+        daemon_installed,
+        script_installed,
+        status_file_present: status_text.is_some(),
+        ..Default::default()
+    };
+    if let Some(text) = status_text {
+        let p = parse_pf_status(text);
+        st.status_ok = p.ok;
+        st.status_ts = p.ts;
+        st.pf_enabled = p.pf_enabled;
+        st.anchor_loaded = p.anchor;
+        if let Some(ts) = p.ts {
+            let age = now_unix - ts;
+            st.status_age_secs = Some(age);
+            // Allow small clock skew; a far-future timestamp is treated as not fresh.
+            st.fresh = age <= guard_spec::PF_GUARD_STATUS_MAX_AGE_SECS && age >= -60;
+        }
+    }
+    if files_current && st.fresh && st.status_ok {
+        st.canary_refused = canary();
+    }
+    st.active = files_current && st.fresh && st.status_ok && st.canary_refused;
+    st.detail = if st.active {
+        format!(
+            "pf 已启用 · 锚点 {} 在线 · 金丝雀探测被内核拒绝 ✓（{} 秒前自检）。任何进程直连 Anthropic 官方 IP 段都会被立即拒绝。",
+            guard_spec::PF_GUARD_ANCHOR,
+            st.status_age_secs.unwrap_or(0).max(0)
+        )
+    } else if !st.daemon_installed && !st.status_file_present {
+        "尚未安装系统级断网护栏（root LaunchDaemon + pf 锚点）。".to_string()
+    } else if !files_current {
+        "护栏版本过旧或被改动，请一键修复（已安装的守护脚本 / 锚点规则 / plist 与当前版本不一致）。".to_string()
+    } else if !st.status_file_present {
+        "护栏守护进程已安装，但尚未写出状态文件（守护进程可能未加载）。".to_string()
+    } else if !st.fresh {
+        match st.status_age_secs {
+            Some(age) => format!("护栏状态已过期（{age} 秒未刷新），守护进程可能已被停用或卸载。"),
+            None => "护栏状态文件无法解析。".to_string(),
+        }
+    } else if !st.status_ok {
+        format!(
+            "护栏最近一次自检失败（pf 启用={}，锚点已加载={}）。",
+            if st.pf_enabled { "是" } else { "否" },
+            if st.anchor_loaded { "是" } else { "否" }
+        )
+    } else {
+        "状态文件显示正常，但金丝雀探测未被 pf 拒绝（锚点可能已被其他软件清空或 pf 被关闭）。".to_string()
+    };
+    st
+}
+
+/// Installed guard.sh / anchor.conf / plist are byte-identical to what this app version generates
+/// (all world-readable). Catches old block ranges after an app update and tampered files.
+fn pf_guard_files_current() -> bool {
+    let same = |path: &str, want: String| fs::read(path).map(|b| b == want.as_bytes()).unwrap_or(false);
+    same(guard_spec::PF_GUARD_SCRIPT_FILE, pf_guard_script_text())
+        && same(guard_spec::PF_GUARD_ANCHOR_FILE, pf_guard_anchor_text())
+        && same(guard_spec::PF_GUARD_DAEMON_PLIST, pf_guard_plist_text())
+}
+
+/// L2 pf guard live status (unprivileged): installed files current, fresh status file with ok=1 AND
+/// canary connection refused.
+pub fn pf_guard_status() -> PfGuardStatus {
+    let status_text = fs::read_to_string(guard_spec::PF_GUARD_STATUS_FILE).ok();
+    evaluate_pf_guard_status(
+        Path::new(guard_spec::PF_GUARD_DAEMON_PLIST).is_file(),
+        Path::new(guard_spec::PF_GUARD_SCRIPT_FILE).is_file(),
+        pf_guard_files_current(),
+        status_text.as_deref(),
+        Utc::now().timestamp(),
+        &pf_canary_refused,
+    )
+}
+
+/// Cheap L2 check for periodic polling (no canary): status file fresh + ok AND installed guard files
+/// byte-equal to the current generator output.
+pub fn pf_guard_quick_status() -> (bool, String) {
+    let text = fs::read_to_string(guard_spec::PF_GUARD_STATUS_FILE).ok();
+    let st = evaluate_pf_guard_status(
+        Path::new(guard_spec::PF_GUARD_DAEMON_PLIST).is_file(),
+        Path::new(guard_spec::PF_GUARD_SCRIPT_FILE).is_file(),
+        pf_guard_files_current(),
+        text.as_deref(),
+        Utc::now().timestamp(),
+        &|| true,
+    );
+    if st.active {
+        // The canary was not run here, so do not reuse the detail that claims it was.
+        let age = st.status_age_secs.unwrap_or(0).max(0);
+        (true, format!("pf 断网护栏守护进程在线（{age} 秒前自检通过）。"))
+    } else {
+        (false, st.detail)
+    }
+}
+
+/// Cheap (no canary) staleness check used by background maintenance. "Plist missing but status file or
+/// guard dir still present" counts as stale (daemon removed), not as "never installed".
+fn pf_guard_installed_but_stale() -> Option<String> {
+    let leftovers = Path::new(guard_spec::PF_GUARD_DAEMON_PLIST).is_file()
+        || Path::new(guard_spec::PF_GUARD_STATUS_FILE).exists()
+        || Path::new(guard_spec::PF_GUARD_DIR).exists();
+    if !leftovers {
+        return None;
+    }
+    let (ok, detail) = pf_guard_quick_status();
+    if ok {
+        None
+    } else {
+        Some(format!("pf 断网护栏已安装但未在正常工作：{detail}"))
+    }
+}
+
+/// Run a root shell script through ONE macOS admin prompt. The script TEXT is passed inline via argv +
+/// `quoted form of` (never read from a user-writable file, never string-interpolated into AppleScript),
+/// so nothing can swap it while the password prompt is open.
+fn run_admin_shell_script(script_text: &str, prompt: &str) -> Result<String, String> {
+    let mut child = Command::new("/usr/bin/osascript")
+        .arg("-")
+        .arg(script_text)
+        .arg(prompt)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("拉起管理员授权弹窗失败: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let applescript = "on run argv\nset scriptText to quoted form of (item 1 of argv)\nset promptText to item 2 of argv\ndo shell script \"/bin/sh -c \" & scriptText with prompt promptText with administrator privileges\nend run\n";
+        let _ = stdin.write_all(applescript.as_bytes());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("等待管理员授权失败: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if stderr.contains("-128") || stderr.to_ascii_lowercase().contains("user canceled") {
+            return Err("已取消管理员授权，系统护栏未做任何变更。".to_string());
+        }
+        return Err(format!("管理员脚本执行失败: {stderr}"));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn write_pf_guard_staging() -> Result<PathBuf, String> {
+    ensure_hub_dirs()?;
+    let stage = pf_guard_stage_dir();
+    fs::create_dir_all(&stage).map_err(|e| format!("创建护栏暂存目录失败: {e}"))?;
+    fs::set_permissions(&stage, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("设置护栏暂存目录权限失败: {e}"))?;
+    atomic_write(&stage.join("guard.sh"), pf_guard_script_text().as_bytes(), 0o700)?;
+    atomic_write(&stage.join("anchor.conf"), pf_guard_anchor_text().as_bytes(), 0o600)?;
+    atomic_write(&stage.join("pfguard.plist"), pf_guard_plist_text().as_bytes(), 0o600)?;
+    Ok(stage)
+}
+
+/// Install / repair the L2 pf guard with a single admin prompt.
+pub fn install_pf_guard() -> Result<ActionFeedback, String> {
+    let stage = write_pf_guard_staging()?;
+    run_admin_shell_script(
+        &pf_guard_install_script(&stage),
+        "Claude Proxy Hub 需要管理员权限安装「系统级断网护栏」（pf 锚点 + 守护进程），用于阻断本机任何进程直连 Anthropic 官方 IP 段。",
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut st = pf_guard_status();
+    while !st.active && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(500));
+        st = pf_guard_status();
+    }
+    if st.active {
+        Ok(ActionFeedback {
+            ok: true,
+            message: "系统级断网护栏 (pf) 已安装并通过金丝雀自检".into(),
+            detail: Some(format!(
+                "{} 守护进程每 {} 秒自动复核并重载锚点，重启后自动恢复。",
+                st.detail,
+                guard_spec::PF_GUARD_INTERVAL_SECS
+            )),
+        })
+    } else {
+        Ok(ActionFeedback {
+            ok: false,
+            message: "护栏文件已部署，但自检尚未通过".into(),
+            detail: Some(format!("{} 请稍候点「重新检测」，仍失败可再次点击修复。", st.detail)),
+        })
+    }
+}
+
+/// Remove the L2 pf guard (bootout daemon, flush ONLY our anchor, delete files).
+pub fn uninstall_pf_guard() -> Result<ActionFeedback, String> {
+    run_admin_shell_script(
+        &pf_guard_uninstall_script(),
+        "Claude Proxy Hub 需要管理员权限卸载「系统级断网护栏」（仅清空本软件自己的 pf 锚点）。",
+    )?;
+    Ok(ActionFeedback {
+        ok: true,
+        message: "已卸载系统级断网护栏（仅清空本软件锚点，未关闭 pf、未改动其他规则）".into(),
+        detail: Some("注意：卸载后垫片将拒绝启动任何 Claude 会话，直至重新安装护栏。".into()),
+    })
+}
+
+// ============================================================================
+// L3 Clash Verge Rev guard (REJECT Claude domains / Anthropic CIDRs inside Clash)
+// ============================================================================
+
+pub const CLASH_GUARD_BEGIN: &str = "// >>> claude-proxy-hub guard";
+pub const CLASH_GUARD_END: &str = "// <<< claude-proxy-hub guard";
+const CLASH_DEFAULT_MAIN: &str =
+    "// Define main function (script entry)\n\nfunction main(config, profileName) {\n  return config;\n}\n";
+
+pub(crate) fn clash_verge_dir() -> PathBuf {
+    home_dir()
+        .join("Library")
+        .join("Application Support")
+        .join("io.github.clash-verge-rev.clash-verge-rev")
+}
+
+/// Rules prepended to Clash: only Claude/Anthropic domains and Anthropic's own CIDRs (never node IPs).
+pub fn clash_guard_rules() -> Vec<String> {
+    let mut rules: Vec<String> = guard_spec::CLAUDE_REJECT_DOMAINS
+        .iter()
+        .map(|d| format!("DOMAIN-SUFFIX,{d},REJECT"))
+        .collect();
+    for cidr in guard_spec::ANTHROPIC_BLOCK_V4 {
+        rules.push(format!("IP-CIDR,{cidr},REJECT,no-resolve"));
+    }
+    for cidr in guard_spec::ANTHROPIC_BLOCK_V6 {
+        rules.push(format!("IP-CIDR6,{cidr},REJECT,no-resolve"));
+    }
+    rules
+}
+
+/// JS block appended LAST to a Verge script: wraps whatever `main` exists and prepends our rules.
+pub fn build_clash_guard_block() -> String {
+    let rules_json = serde_json::to_string(&clash_guard_rules()).unwrap_or_else(|_| "[]".into());
+    format!(
+        r#"{CLASH_GUARD_BEGIN}
+// Managed by Claude Proxy Hub (L3 guard): prepend REJECT rules for Claude/Anthropic domains and IP ranges.
+// Do not edit inside this block; remove the whole block (both marker lines) to uninstall.
+;(() => {{
+  const hubGuardRules = {rules_json};
+  const hubPrevMain = typeof main === "function" ? main : (c) => c;
+  main = function (config, profileName) {{
+    const c = hubPrevMain(config, profileName) || config;
+    if (!c || typeof c !== "object") return c;
+    const existing = Array.isArray(c.rules) ? c.rules : [];
+    c.rules = hubGuardRules.concat(existing.filter((r) => !hubGuardRules.includes(r)));
+    return c;
+  }};
+}})();
+{CLASH_GUARD_END}
+"#
+    )
+}
+
+/// Remove every existing guard block (inclusive markers). Errors on an unterminated block so user code
+/// after a dangling BEGIN marker is never silently deleted.
+fn strip_clash_guard(content: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(content.len());
+    let mut skipping = false;
+    for line in content.split_inclusive('\n') {
+        let t = line.trim();
+        if !skipping && t == CLASH_GUARD_BEGIN {
+            skipping = true;
+            continue;
+        }
+        if skipping {
+            if t == CLASH_GUARD_END {
+                skipping = false;
+            }
+            continue;
+        }
+        out.push_str(line);
+    }
+    if skipping {
+        return Err("脚本中存在未闭合的 claude-proxy-hub 标记区块，已拒绝自动修改，请手动检查该文件。".into());
+    }
+    Ok(out)
+}
+
+/// Our block reassigns `main`, which throws on a `const main` binding (Verge then drops the whole
+/// script). Rewrite only that declaration token, at line start, to `let main`.
+pub(crate) fn rewrite_const_main(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    for line in content.split_inclusive('\n') {
+        let indent_len = line.len() - line.trim_start().len();
+        let (indent, rest) = line.split_at(indent_len);
+        let is_const_main = rest
+            .strip_prefix("const")
+            .filter(|r| r.starts_with(char::is_whitespace))
+            .map(|r| r.trim_start())
+            .and_then(|r| r.strip_prefix("main"))
+            .map(|r| r.trim_start().starts_with('='))
+            .unwrap_or(false);
+        if is_const_main {
+            out.push_str(indent);
+            out.push_str("let");
+            out.push_str(&rest["const".len()..]);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// Idempotently inject (or refresh) our guard block at the END of a Verge enhancement script,
+/// keeping all existing user logic intact.
+pub fn inject_clash_guard(content: &str) -> Result<String, String> {
+    let stripped = rewrite_const_main(&strip_clash_guard(content)?);
+    let mut base = stripped.trim_end().to_string();
+    let has_main = base.contains("function main") || base.contains("main =") || base.contains("main=");
+    if !has_main {
+        base = if base.is_empty() {
+            CLASH_DEFAULT_MAIN.trim_end().to_string()
+        } else {
+            format!("{}\n\n{}", CLASH_DEFAULT_MAIN.trim_end(), base)
+        };
+    }
+    Ok(format!("{base}\n\n{}", build_clash_guard_block()))
+}
+
+fn script_has_current_guard(content: &str) -> bool {
+    inject_clash_guard(content)
+        .map(|next| next == content)
+        .unwrap_or(false)
+}
+
+/// All Verge `type: script` enhancement files (global `Script.js` + every profile's own script).
+pub(crate) fn verge_script_files(dir: &Path) -> Vec<PathBuf> {
+    let profiles_dir = dir.join("profiles");
+    let mut files = vec![profiles_dir.join("Script.js")];
+    let Ok(raw) = fs::read_to_string(dir.join("profiles.yaml")) else {
+        return files;
+    };
+    let mut cur_type: Option<String> = None;
+    let mut cur_file: Option<String> = None;
+    let flush = |t: &mut Option<String>, f: &mut Option<String>, files: &mut Vec<PathBuf>| {
+        if t.as_deref() == Some("script") {
+            if let Some(name) = f.as_deref() {
+                // Only plain file names inside profiles/ (never follow paths out of the Verge dir).
+                if !name.contains('/') && !name.contains("..") && !name.is_empty() {
+                    let p = profiles_dir.join(name);
+                    if !files.contains(&p) {
+                        files.push(p);
+                    }
+                }
+            }
+        }
+        *t = None;
+        *f = None;
+    };
+    for line in raw.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.starts_with("- ") {
+            flush(&mut cur_type, &mut cur_file, &mut files);
+            let rest = line[2..].trim_start();
+            if let Some(v) = rest.strip_prefix("type:") {
+                cur_type = Some(v.trim().trim_matches(|c| c == '"' || c == '\'').to_string());
+            } else if let Some(v) = rest.strip_prefix("file:") {
+                cur_file = Some(v.trim().trim_matches(|c| c == '"' || c == '\'').to_string());
+            }
+            continue;
+        }
+        // Direct item keys are indented by exactly two spaces (nested `option:` children use four).
+        if let Some(rest) = line.strip_prefix("  ") {
+            if rest.starts_with(' ') {
+                continue;
+            }
+            if let Some(v) = rest.strip_prefix("type:") {
+                cur_type = Some(v.trim().trim_matches(|c| c == '"' || c == '\'').to_string());
+            } else if let Some(v) = rest.strip_prefix("file:") {
+                cur_file = Some(v.trim().trim_matches(|c| c == '"' || c == '\'').to_string());
+            }
+        } else if !line.is_empty() && !line.starts_with('#') {
+            flush(&mut cur_type, &mut cur_file, &mut files);
+        }
+    }
+    flush(&mut cur_type, &mut cur_file, &mut files);
+    files
+}
+
+/// Extract top-level `rules:` list entries from a generated mihomo/Clash YAML (no YAML crate needed).
+pub fn parse_clash_runtime_rules(yaml: &str) -> Vec<String> {
+    let mut rules = Vec::new();
+    let mut in_rules = false;
+    for raw in yaml.lines() {
+        let line = raw.trim_end_matches('\r');
+        if !in_rules {
+            if line.trim_end() == "rules:" {
+                in_rules = true;
+            }
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(item) = trimmed.strip_prefix("- ") {
+            let v = item.trim();
+            let v = v
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(v);
+            rules.push(v.to_string());
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            break; // next top-level key
+        }
+    }
+    rules
+}
+
+fn normalize_clash_rule(r: &str) -> String {
+    r.chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// Effective iff the runtime rule list STARTS with all of our guard rules (so nothing can match the
+/// Claude domains / Anthropic CIDRs before our REJECTs).
+pub fn clash_rules_guard_effective(rules: &[String]) -> bool {
+    let guard: std::collections::HashSet<String> =
+        clash_guard_rules().iter().map(|r| normalize_clash_rule(r)).collect();
+    if rules.len() < guard.len() {
+        return false;
+    }
+    let head: std::collections::HashSet<String> = rules[..guard.len()]
+        .iter()
+        .map(|r| normalize_clash_rule(r))
+        .collect();
+    head == guard
+}
+
+/// Every detected local proxy app except Clash Verge (ClashX / Mihomo Party / FlClash / Surge /
+/// Shadowrocket / V2RayU / v2rayN): the L3 rules can only be added there by hand.
+fn detect_other_clash_clients() -> Option<String> {
+    let others: Vec<String> = detect_local_proxy_apps()
+        .into_iter()
+        .filter(|a| a != "Clash Verge")
+        .collect();
+    if others.is_empty() {
+        None
+    } else {
+        Some(others.join("、"))
+    }
+}
+
+/// Top-level `mode:` of a Clash/mihomo YAML (lowercased), e.g. Verge's config.yaml written by the tray
+/// mode switch. In `global` / `direct` mode mihomo skips `rules`, so our REJECTs never run.
+pub fn parse_clash_mode(yaml: &str) -> Option<String> {
+    for raw in yaml.lines() {
+        let Some(v) = raw.trim_end_matches('\r').strip_prefix("mode:") else {
+            continue;
+        };
+        let v = v.split(" #").next().unwrap_or("").trim();
+        let v = v.trim_matches(|c| c == '"' || c == '\'').trim().to_ascii_lowercase();
+        if !v.is_empty() {
+            return Some(v);
+        }
+    }
+    None
+}
+
+pub fn clash_guard_status() -> ClashGuardStatus {
+    clash_guard_status_and_mode().0
+}
+
+/// L3 status plus the Clash mode when it is NOT `rule` (rules not evaluated => guard not effective).
+fn clash_guard_status_and_mode() -> (ClashGuardStatus, Option<String>) {
+    let dir = clash_verge_dir();
+    let mut st = ClashGuardStatus {
+        other_clash_client: detect_other_clash_clients(),
+        ..Default::default()
+    };
+    if !dir.join("profiles.yaml").is_file() {
+        st.detail = match st.other_clash_client {
+            Some(ref o) => format!(
+                "未检测到 Clash Verge Rev；检测到 {o}，本软件无法自动写入。若它在接管系统代理/增强模式/TUN，请在其规则最前面手动添加等效的拒绝规则（以下为 Clash 写法）：{}",
+                clash_guard_rules().join(" ; ")
+            ),
+            None => "未检测到 Clash Verge Rev（无需配置 L3 拦截规则）。".into(),
+        };
+        return (st, None);
+    }
+    st.verge_detected = true;
+    st.verge_dir = Some(dir.to_string_lossy().to_string());
+
+    let scripts: Vec<PathBuf> = verge_script_files(&dir)
+        .into_iter()
+        .filter(|p| p.is_file())
+        .collect();
+    st.total_script_count = scripts.len();
+    let global = dir.join("profiles").join("Script.js");
+    for p in &scripts {
+        let content = fs::read_to_string(p).unwrap_or_default();
+        if script_has_current_guard(&content) {
+            st.injected_script_count += 1;
+            if p == &global {
+                st.injected = true;
+            }
+        }
+    }
+
+    let runtime = dir.join("clash-verge.yaml");
+    let runtime_yaml = fs::read_to_string(&runtime).ok();
+    if let Some(ref yaml) = runtime_yaml {
+        st.runtime_config_found = true;
+        st.effective = clash_rules_guard_effective(&parse_clash_runtime_rules(yaml));
+    }
+    // The tray mode switch writes Verge's config.yaml (the runtime file can be stale); mihomo's default
+    // mode is `rule` when neither file sets it.
+    let mode = fs::read_to_string(dir.join("config.yaml"))
+        .ok()
+        .and_then(|y| parse_clash_mode(&y))
+        .or_else(|| runtime_yaml.as_deref().and_then(parse_clash_mode))
+        .unwrap_or_else(|| "rule".to_string());
+    let bad_mode = (mode != "rule").then_some(mode);
+    if bad_mode.is_some() {
+        st.effective = false;
+    }
+
+    st.detail = if let Some(ref m) = bad_mode {
+        format!(
+            "Clash 处于全局/直连模式（mode: {m}），L3 拦截规则不生效：此模式下 Clash 不执行任何规则。请在 Clash Verge 切回「规则」模式。"
+        )
+    } else if st.effective {
+        format!(
+            "Clash Verge 运行配置已把 {} 条 Claude/Anthropic REJECT 规则置顶 ✓（已注入 {}/{} 个增强脚本，规则模式）。经 Clash（含 DIRECT 规则、TUN）访问这些域名 / IP 段的连接都会被拒绝。",
+            clash_guard_rules().len(),
+            st.injected_script_count,
+            st.total_script_count
+        )
+    } else if st.injected {
+        "已写入，需在 Clash Verge 中重新激活一次订阅/重启 Verge 后生效（当前运行配置中拦截规则尚未置顶）。".into()
+    } else if !st.runtime_config_found {
+        "检测到 Clash Verge Rev，但未找到运行配置 clash-verge.yaml，且尚未写入拦截规则。".into()
+    } else {
+        "检测到 Clash Verge Rev，但尚未写入 Claude 拦截规则：Claude/Anthropic 流量可能经 Clash 节点或 DIRECT 以错误 IP 出网。".into()
+    };
+    (st, bad_mode)
+}
+
+/// Cheap L3 check for periodic polling. None when Clash Verge Rev is not installed; otherwise
+/// (effective, short reason). Global/direct mode counts as not effective.
+pub fn clash_guard_quick_status() -> Option<(bool, String)> {
+    let (st, bad_mode) = clash_guard_status_and_mode();
+    if !st.verge_detected {
+        return None;
+    }
+    let reason = if let Some(m) = bad_mode {
+        format!("Clash 处于全局/直连模式（mode: {m}），L3 拦截规则不生效")
+    } else if st.effective {
+        "Clash 拦截规则已生效".to_string()
+    } else if st.injected {
+        "拦截规则已写入，需在 Clash Verge 重新激活订阅或重启 Verge 后生效".to_string()
+    } else {
+        "尚未写入 Clash 拦截规则".to_string()
+    };
+    Some((st.effective, reason))
+}
+
+static CLASH_RESTART_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[derive(Debug, Clone)]
+enum ScriptRollbackEntry {
+    RestoreBackup { target: PathBuf, backup: PathBuf },
+    RemoveCreated { target: PathBuf },
+}
+
+fn rollback_clash_scripts(entries: &[ScriptRollbackEntry]) -> Vec<String> {
+    let mut restored = Vec::new();
+    for entry in entries {
+        match entry {
+            ScriptRollbackEntry::RestoreBackup { target, backup } => {
+                if backup.is_file() && fs::copy(backup, target).is_ok() {
+                    if let Some(name) = target.file_name().map(|s| s.to_string_lossy().to_string()) {
+                        restored.push(name);
+                    }
+                }
+            }
+            ScriptRollbackEntry::RemoveCreated { target } => {
+                if fs::remove_file(target).is_ok() {
+                    if let Some(name) = target.file_name().map(|s| s.to_string_lossy().to_string()) {
+                        restored.push(format!("移除新建 {name}"));
+                    }
+                }
+            }
+        }
+    }
+    restored
+}
+
+/// Syntax-check a Clash Verge `Script.js` via macOS JavaScriptCore (`osascript -l JavaScript`)
+/// BEFORE writing it to disk, catching SyntaxError / duplicate `const` declarations without
+/// executing user code against mock data.
+fn validate_clash_script_syntax(src: &str, filename: &str) -> Result<(), String> {
+    const JXA_SYNTAX_CHECK: &str = r#"
+ObjC.import("Foundation");
+var data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+var raw = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
+var src = (raw && !raw.isNil()) ? raw.js : "";
+try {
+  new Function(src);
+  "OK";
+} catch (e) {
+  "ERR:" + String(e);
+}
+"#;
+    let Ok(mut child) = Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", JXA_SYNTAX_CHECK])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return Ok(());
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(src.as_bytes());
+    }
+    let Ok(out) = child.wait_with_output() else {
+        return Ok(());
+    };
+    if !out.status.success() {
+        return Ok(());
+    }
+    let reply = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if let Some(err) = reply.strip_prefix("ERR:") {
+        return Err(format!(
+            "安全中止：注入后的 Clash 脚本 {filename} 存在 JS 语法错误（{err}），未写入任何文件，请先检查该脚本原有语法。"
+        ));
+    }
+    Ok(())
+}
+
+/// Extract `.app` bundle path ONLY from a real Clash Verge GUI process command line
+/// (`.../Clash Verge.app/Contents/MacOS/clash-verge`). Never matches `clash-verge-service`
+/// or standalone `verge-mihomo`.
+fn extract_clash_verge_bundle_from_cmdline(cmd: &str) -> Option<PathBuf> {
+    const SUFFIX: &str = "/Contents/MacOS/clash-verge";
+    let trimmed = cmd.trim();
+    let idx = trimmed.find(SUFFIX)?;
+    let after = &trimmed[idx + SUFFIX.len()..];
+    if !after.is_empty() && !after.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let app_str = trimmed[..idx].trim();
+    if app_str.ends_with(".app") {
+        Some(PathBuf::from(app_str))
+    } else {
+        None
+    }
+}
+
+/// Return `(pid, app_bundle_path)` for all currently running Clash Verge GUI processes.
+pub(crate) fn find_running_clash_verge_gui_processes() -> Vec<(u32, PathBuf)> {
+    let Ok(out) = Command::new("/bin/ps")
+        .args(["-ww", "-eo", "pid=,args="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let trimmed = line.trim_start();
+        let Some((pid_str, args)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(pid) = pid_str.trim().parse::<u32>() else {
+            continue;
+        };
+        if let Some(bundle) = extract_clash_verge_bundle_from_cmdline(args) {
+            found.push((pid, bundle));
+        }
+    }
+    found
+}
+
+/// Parse top-level `mixed-port` (fallback `port` / `socks-port`) from Clash Verge `config.yaml` / `clash-verge.yaml`.
+pub(crate) fn parse_clash_proxy_port(yaml: &str) -> Option<u16> {
+    let mut fallback: Option<u16> = None;
+    for line in yaml.lines() {
+        if line.starts_with(' ') || line.starts_with('\t') || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = rest.split('#').next().unwrap_or("").trim().trim_matches(|c| c == '"' || c == '\'');
+        let Ok(p) = val.parse::<u16>() else {
+            continue;
+        };
+        if p == 0 {
+            continue;
+        }
+        if key == "mixed-port" {
+            return Some(p);
+        }
+        if matches!(key, "port" | "socks-port") && fallback.is_none() {
+            fallback = Some(p);
+        }
+    }
+    fallback
+}
+
+fn detect_clash_verge_expected_port(dir: &Path) -> Option<u16> {
+    fs::read_to_string(dir.join("config.yaml"))
+        .ok()
+        .and_then(|y| parse_clash_proxy_port(&y))
+        .or_else(|| {
+            fs::read_to_string(dir.join("clash-verge.yaml"))
+                .ok()
+                .and_then(|y| parse_clash_proxy_port(&y))
+        })
+}
+
+fn read_clash_verge_recent_error_hint(dir: &Path) -> Option<String> {
+    let logs_dir = dir.join("logs");
+    let entries = fs::read_dir(&logs_dir).ok()?;
+    let mut newest: Option<(SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        if newest.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+            newest = Some((mtime, path));
+        }
+    }
+    let (_, path) = newest?;
+    let content = fs::read_to_string(path).ok()?;
+    content
+        .lines()
+        .rev()
+        .take(80)
+        .find(|line| {
+            let low = line.to_ascii_lowercase();
+            low.contains("error") || low.contains("panic") || low.contains("failed") || low.contains("syntax")
+        })
+        .map(|s| s.trim().chars().take(180).collect())
+}
+
+fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::process::Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            return child.wait_with_output().ok();
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
+fn launch_clash_verge_bundle(app_path: &Path) -> Result<(), String> {
+    let out1 = Command::new("/usr/bin/open")
+        .arg("-a")
+        .arg(app_path)
+        .output()
+        .map_err(|e| format!("执行 open 启动 Clash Verge 失败: {e}"))?;
+    if out1.status.success() {
+        return Ok(());
+    }
+    let err1 = String::from_utf8_lossy(&out1.stderr).trim().to_string();
+    // Fallback: direct `open <bundle_path>` when LaunchServices `-a` lookup fails
+    let out2 = Command::new("/usr/bin/open")
+        .arg(app_path)
+        .output()
+        .map_err(|e| format!("启动 Clash Verge 失败: {err1}；回退也失败: {e}"))?;
+    if out2.status.success() {
+        return Ok(());
+    }
+    let err2 = String::from_utf8_lossy(&out2.stderr).trim().to_string();
+    Err(format!(
+        "无法启动 {}（open -a: {err1}；open: {err2}），请手动从「应用程序」打开 Clash Verge。",
+        app_path.display()
+    ))
+}
+
+pub(crate) enum ClashRestartError {
+    /// Aborted safely before Clash Verge was quit (or while it remained running): no recovery launch needed.
+    AbortedBeforeQuit(String),
+    /// Clash Verge was already stopped (or not running), and relaunching or startup stability failed.
+    FailedAfterQuit { message: String, app_path: PathBuf },
+}
+
+impl ClashRestartError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::AbortedBeforeQuit(m) | Self::FailedAfterQuit { message: m, .. } => m,
+        }
+    }
+}
+
+pub(crate) struct ClashRestartHandle {
+    pub app_path: PathBuf,
+    pub new_pid: u32,
+    pub pre_restart_mtime: Option<SystemTime>,
+}
+
+pub(crate) fn try_lock_clash_restart() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    CLASH_RESTART_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .try_lock()
+        .map_err(|_| "Clash Verge 正在重启中，请等待本次重启完成后再操作。".to_string())
+}
+
+/// Hardened graceful restart of Clash Verge Rev shared by L3 guard & Antigravity routing.
+/// Caller must hold `try_lock_clash_restart()` for the entire write + restart + verify sequence.
+pub(crate) fn graceful_restart_clash_verge_locked(
+    dir: &Path,
+) -> Result<ClashRestartHandle, ClashRestartError> {
+    let running_before = find_running_clash_verge_gui_processes();
+    let app_path = running_before
+        .iter()
+        .find(|(_, p)| p.is_dir())
+        .map(|(_, p)| p.clone())
+        .or_else(|| find_app_bundle(&["Clash Verge.app"]))
+        .ok_or_else(|| {
+            ClashRestartError::AbortedBeforeQuit(
+                "未找到 Clash Verge.app 安装包（已检查当前运行路径、/Applications 与 ~/Applications），为防止退出后无法重新启动，已中止重启。".to_string(),
+            )
+        })?;
+    if !app_path.is_dir() {
+        return Err(ClashRestartError::AbortedBeforeQuit(format!(
+            "Clash Verge 应用路径不存在（{}），已中止重启以防代理中断。",
+            app_path.display()
+        )));
+    }
+
+    let pre_restart_mtime = fs::metadata(dir.join("clash-verge.yaml"))
+        .and_then(|m| m.modified())
+        .ok();
+    let old_pids: Vec<u32> = running_before.iter().map(|(pid, _)| *pid).collect();
+
+    if !old_pids.is_empty() {
+        let mut osa = Command::new("/usr/bin/osascript");
+        osa.args([
+            "-e",
+            "on run argv",
+            "-e",
+            "tell application (item 1 of argv) to quit",
+            "-e",
+            "end run",
+            "--",
+        ])
+        .arg(&app_path);
+        let osa_out = run_command_with_timeout(osa, Duration::from_secs(4));
+        let osa_ok = osa_out.as_ref().is_some_and(|o| o.status.success());
+
+        let wait_after_osa = if osa_ok {
+            Duration::from_secs(6)
+        } else {
+            // AppleEvents denied (-1743) or timed out: brief grace then fall back to graceful SIGTERM
+            Duration::from_millis(800)
+        };
+        let deadline1 = Instant::now() + wait_after_osa;
+        while Instant::now() < deadline1 {
+            if find_running_clash_verge_gui_processes().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+
+        // Fallback: graceful SIGTERM to verified clash-verge GUI PIDs only (never SIGKILL)
+        let still_running = find_running_clash_verge_gui_processes();
+        if !still_running.is_empty() {
+            for (pid, _) in &still_running {
+                if old_pids.contains(pid) {
+                    let _ = Command::new("/bin/kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .output();
+                }
+            }
+            let deadline2 = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline2 {
+                if find_running_clash_verge_gui_processes().is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+
+        if !find_running_clash_verge_gui_processes().is_empty() {
+            return Err(ClashRestartError::AbortedBeforeQuit(
+                "Clash Verge 未能自动退出（可能有未关闭弹窗或受系统自动化权限限制），已中止重启以防破坏系统代理/TUN。请手动退出 Clash Verge 后重试。".into(),
+            ));
+        }
+        // Brief settle window for singleton-instance.lock and IPC socket release
+        std::thread::sleep(Duration::from_millis(450));
+    }
+
+    if let Err(e) = launch_clash_verge_bundle(&app_path) {
+        return Err(ClashRestartError::FailedAfterQuit {
+            message: e,
+            app_path,
+        });
+    }
+
+    // Wait up to 8s for a NEW clash-verge GUI PID to appear
+    let spawn_deadline = Instant::now() + Duration::from_secs(8);
+    let mut new_pid: Option<u32> = None;
+    while Instant::now() < spawn_deadline {
+        let cur = find_running_clash_verge_gui_processes();
+        if let Some((pid, _)) = cur.iter().find(|(p, _)| !old_pids.contains(p)) {
+            new_pid = Some(*pid);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let Some(pid) = new_pid else {
+        let hint = read_clash_verge_recent_error_hint(dir)
+            .map(|h| format!("（最近日志：{h}）"))
+            .unwrap_or_default();
+        return Err(ClashRestartError::FailedAfterQuit {
+            message: format!(
+                "已尝试启动 Clash Verge（{}），但 8 秒内未检测到进程存活{hint}。请手动打开 Clash Verge 检查是否触发系统安全拦截或启动报错。",
+                app_path.display()
+            ),
+            app_path,
+        });
+    };
+
+    // Confirm it doesn't crash immediately within 1.5s of launch
+    let stability_deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < stability_deadline {
+        if !find_running_clash_verge_gui_processes()
+            .iter()
+            .any(|(p, _)| *p == pid)
+        {
+            let hint = read_clash_verge_recent_error_hint(dir)
+                .map(|h| format!("（最近日志：{h}）"))
+                .unwrap_or_default();
+            return Err(ClashRestartError::FailedAfterQuit {
+                message: format!("Clash Verge 启动后立即异常退出{hint}。"),
+                app_path,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    Ok(ClashRestartHandle {
+        app_path,
+        new_pid: pid,
+        pre_restart_mtime,
+    })
+}
+
+fn apply_clash_guard_inner() -> Result<(Vec<String>, Vec<String>, Vec<ScriptRollbackEntry>), String> {
+    let dir = clash_verge_dir();
+    if !dir.join("profiles.yaml").is_file() {
+        return Err("未检测到 Clash Verge Rev 配置目录（~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev）。".into());
+    }
+    let global = dir.join("profiles").join("Script.js");
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+
+    // Pass 1: prepare & syntax-validate ALL target scripts BEFORE mutating a single file!
+    let mut pending: Vec<(PathBuf, bool, String, u32, String)> = Vec::new();
+    for path in verge_script_files(&dir) {
+        let exists = path.is_file();
+        if !exists && path != global {
+            continue;
+        }
+        let fname = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Script.js".to_string());
+        let original = if exists {
+            fs::read_to_string(&path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?
+        } else {
+            String::new()
+        };
+        let next = inject_clash_guard(&original)
+            .map_err(|e| format!("{}：{e}", path.display()))?;
+        if next == original {
+            continue;
+        }
+        validate_clash_script_syntax(&next, &fname)?;
+        let mode = if exists {
+            fs::metadata(&path)
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0o644)
+        } else {
+            0o644
+        };
+        pending.push((path, exists, next, mode, fname));
+    }
+
+    // Pass 2: backup & atomically write validated scripts
+    let mut changed = Vec::new();
+    let mut backup_paths = Vec::new();
+    let mut rollbacks = Vec::new();
+    for (path, exists, next, mode, fname) in pending {
+        if exists {
+            let bak = path.with_file_name(format!("{fname}.bak-claude-hub-{ts}"));
+            fs::copy(&path, &bak).map_err(|e| {
+                let _ = rollback_clash_scripts(&rollbacks);
+                format!("备份 {} 失败（已中止并回滚）: {e}", path.display())
+            })?;
+            backup_paths.push(bak.to_string_lossy().to_string());
+            rollbacks.push(ScriptRollbackEntry::RestoreBackup {
+                target: path.clone(),
+                backup: bak,
+            });
+        } else {
+            rollbacks.push(ScriptRollbackEntry::RemoveCreated {
+                target: path.clone(),
+            });
+        }
+        if let Err(e) = atomic_write(&path, next.as_bytes(), mode) {
+            let _ = rollback_clash_scripts(&rollbacks);
+            return Err(format!("写入 {} 失败（已回滚）: {e}", path.display()));
+        }
+        changed.push(fname);
+    }
+
+    Ok((changed, backup_paths, rollbacks))
+}
+
+/// Inject the guard block into the global Script.js and every profile script (pre-validated & backed up).
+pub fn apply_clash_guard() -> Result<ActionFeedback, String> {
+    let (changed, backups, _) = apply_clash_guard_inner()?;
+    let st = clash_guard_status();
+    let changed_note = if changed.is_empty() {
+        "拦截区块已是最新，无需改动".to_string()
+    } else {
+        format!("已更新 {} 个增强脚本（{}）", changed.len(), changed.join("、"))
+    };
+    let backup_note = if backups.is_empty() {
+        String::new()
+    } else {
+        format!("；原文件已备份：{}", backups.join("、"))
+    };
+    if st.effective {
+        Ok(ActionFeedback {
+            ok: true,
+            message: "Clash Claude 拦截规则已生效".into(),
+            detail: Some(format!("{changed_note}{backup_note}。{}", st.detail)),
+        })
+    } else {
+        Ok(ActionFeedback {
+            ok: true,
+            message: "已写入，需重启 Clash Verge（或重新激活订阅）后生效".into(),
+            detail: Some(format!(
+                "{changed_note}{backup_note}。可点「一键重启 Clash 生效」，或在 Verge「订阅」页双击当前订阅重新激活。"
+            )),
+        })
+    }
+}
+
+/// Apply L3 Claude guard rules (pre-validated), gracefully restart Clash Verge Rev with full
+/// failure handling (bundle pre-check, concurrency lock, AppleEvents -> SIGTERM fallback,
+/// crash detection + automatic backup rollback, runtime YAML refresh check, and proxy port
+/// liveness verification), and re-pin Antigravity proxy group if enabled.
+pub fn apply_and_restart_clash_guard(state: &AppState) -> Result<ActionFeedback, String> {
+    let dir = clash_verge_dir();
+    if !dir.join("profiles.yaml").is_file() {
+        return Err("未检测到 Clash Verge Rev 配置目录（~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev）。".into());
+    }
+    // Acquire concurrency lock BEFORE modifying Script.js so overlapping clicks never race on scripts.
+    let _restart_guard = try_lock_clash_restart()?;
+    let (changed, _, rollbacks) = apply_clash_guard_inner()?;
+    let scripts_modified = !changed.is_empty();
+
+    let handle = match graceful_restart_clash_verge_locked(&dir) {
+        Ok(h) => h,
+        Err(ClashRestartError::AbortedBeforeQuit(msg)) => {
+            // Clash Verge was never killed (or refused to quit while still alive); scripts are
+            // already syntax-validated and safely on disk — just report why restart aborted.
+            return Err(msg);
+        }
+        Err(ClashRestartError::FailedAfterQuit { message, app_path }) => {
+            if !rollbacks.is_empty() {
+                let restored = rollback_clash_scripts(&rollbacks);
+                let recovered = launch_clash_verge_bundle(&app_path).is_ok();
+                let rec_note = if recovered {
+                    "已自动回滚刚修改的 Clash 脚本并尝试重新拉起原配置"
+                } else {
+                    "已自动回滚刚修改的 Clash 脚本，请手动重新打开 Clash Verge"
+                };
+                return Err(format!(
+                    "{message}（{rec_note}：{}）",
+                    restored.join("、")
+                ));
+            }
+            return Err(message);
+        }
+    };
+
+    let runtime_path = dir.join("clash-verge.yaml");
+    let expected_port = detect_clash_verge_expected_port(&dir);
+    let wait_deadline = Instant::now() + Duration::from_secs(24);
+    let boot_start = Instant::now();
+    let mut rules_loaded = false;
+    let mut crashed_mid_boot = false;
+
+    while Instant::now() < wait_deadline {
+        // Fast-fail if Clash Verge crashed mid-boot!
+        if !find_running_clash_verge_gui_processes()
+            .iter()
+            .any(|(p, _)| *p == handle.new_pid)
+        {
+            crashed_mid_boot = true;
+            break;
+        }
+        let yaml_fresh = !scripts_modified
+            || fs::metadata(&runtime_path)
+                .and_then(|m| m.modified())
+                .ok()
+                .map(|m| handle.pre_restart_mtime.map(|old| m > old).unwrap_or(true))
+                .unwrap_or(false)
+            || boot_start.elapsed() >= Duration::from_secs(5);
+        if yaml_fresh {
+            if let Ok(yaml) = fs::read_to_string(&runtime_path) {
+                if clash_rules_guard_effective(&parse_clash_runtime_rules(&yaml)) {
+                    rules_loaded = true;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(600));
+    }
+
+    if crashed_mid_boot {
+        let hint = read_clash_verge_recent_error_hint(&dir)
+            .map(|h| format!("（最近日志：{h}）"))
+            .unwrap_or_default();
+        if !rollbacks.is_empty() {
+            let restored = rollback_clash_scripts(&rollbacks);
+            let _ = launch_clash_verge_bundle(&handle.app_path);
+            return Err(format!(
+                "Clash Verge 在启动加载配置期间异常退出{hint}。已自动回滚刚修改的脚本（{}）并尝试重新拉起 Clash Verge。",
+                restored.join("、")
+            ));
+        }
+        return Err(format!(
+            "Clash Verge 在启动期间异常退出{hint}，请手动打开 Clash Verge 查看报错。"
+        ));
+    }
+
+    // Confirm Clash Verge's proxy core actually came back online (don't report green if core died!)
+    let mut proxy_port_ok = expected_port.map(is_port_listening).unwrap_or(true);
+    if !proxy_port_ok {
+        if let Some(p) = expected_port {
+            let port_deadline = Instant::now() + Duration::from_secs(6);
+            while Instant::now() < port_deadline {
+                if is_port_listening(p) {
+                    proxy_port_ok = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        }
+    }
+
+    if state.antigravity.clash_routing_enabled {
+        let sock_deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < sock_deadline {
+            if crate::antigravity::select_antigravity_hub_via_mihomo_api(&dir) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    let (st, bad_mode) = clash_guard_status_and_mode();
+    let port_warn = if !proxy_port_ok {
+        let p_str = expected_port
+            .map(|p| format!(" :{p}"))
+            .unwrap_or_default();
+        let hint = read_clash_verge_recent_error_hint(&dir)
+            .map(|h| format!("（最近日志：{h}）"))
+            .unwrap_or_default();
+        Some(format!(
+            "Clash Verge 已重启，但本地代理端口{p_str}尚未监听（内核可能启动异常）{hint}。请打开 Clash Verge 检查内核或订阅配置。"
+        ))
+    } else {
+        None
+    };
+
+    if let Some(warn) = port_warn {
+        return Ok(ActionFeedback {
+            ok: false,
+            message: "Clash Verge 已启动，但本地代理端口未就绪".into(),
+            detail: Some(warn),
+        });
+    }
+
+    if st.effective {
+        let port_note = expected_port
+            .map(|p| format!("（本地代理 127.0.0.1:{p} 运行正常）"))
+            .unwrap_or_default();
+        Ok(ActionFeedback {
+            ok: true,
+            message: format!("Clash Verge 已重启，L3 拦截规则已生效 ✓{port_note}"),
+            detail: Some(st.detail),
+        })
+    } else if rules_loaded {
+        if let Some(m) = bad_mode {
+            Ok(ActionFeedback {
+                ok: false,
+                message: format!("Clash Verge 已重启且规则已加载，但当前处于「{m}」模式"),
+                detail: Some(st.detail),
+            })
+        } else {
+            Ok(ActionFeedback {
+                ok: true,
+                message: "Clash Verge 已重启，L3 拦截规则已加载".into(),
+                detail: Some(st.detail),
+            })
+        }
+    } else {
+        Ok(ActionFeedback {
+            ok: false,
+            message: "Clash Verge 已重启（本地代理正常），但运行配置未检测到完整 L3 规则".into(),
+            detail: Some(format!(
+                "{} 请打开 Clash Verge →「订阅」确认「全局扩展脚本 (Script.js)」未被禁用，或双击当前订阅重新激活。",
+                st.detail
+            )),
+        })
+    }
+}
+
+// ============================================================================
+// Extra preflight detectors (warnings)
+// ============================================================================
+
+/// IDE-bundled Claude Code binaries (VS Code / Cursor / Windsurf ...) that bypass the shim.
+/// IDE-bundled claude binaries that still bypass the shim (already-redirected ones are excluded).
+pub fn detect_ide_bundled_claude_binaries() -> Vec<String> {
+    let shim = shim_bin_path();
+    ide_bundled_claude_paths()
+        .into_iter()
+        .filter(|(_, p)| fs::read_link(p).ok().as_deref() != Some(shim.as_path()))
+        .map(|(label, p)| format!("{label}: {}", p.display()))
+        .collect()
+}
+
+/// Serializes redirect / restore runs (startup maintenance, watchdog, rollback button).
+static IDE_REDIRECT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Replace every IDE-bundled `claude` with a symlink to the hub shim (user-approved), so the IDE
+/// panel runs through L1 + the account port like a terminal `claude`. The original binary is kept
+/// next to it as `claude.hub-original` (the shim runs it, sandboxed, for version matching). Only
+/// while the global shim is enabled; re-run by maintenance and every watchdog tick so extension
+/// updates are redirected too. Claude processes still running the original path are terminated.
+pub fn redirect_ide_bundled_claude() -> Vec<String> {
+    let _guard = IDE_REDIRECT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let shim = shim_bin_path();
+    if !shim.is_file() || !shim_enabled_marker().is_file() {
+        return Vec::new();
+    }
+    let mut notes = Vec::new();
+    for (label, path) in ide_bundled_claude_paths() {
+        let meta = fs::symlink_metadata(&path).ok();
+        let is_link = meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
+        if is_link && fs::read_link(&path).ok().as_deref() == Some(shim.as_path()) {
+            continue;
+        }
+        let is_regular = meta.as_ref().is_some_and(|m| m.file_type().is_file());
+        let backup = path.with_file_name("claude.hub-original");
+        let res = (|| -> Result<(), String> {
+            if is_regular {
+                // Real binary: keep it as the version-matched backup (never chmod through a link).
+                fs::rename(&path, &backup).map_err(|e| format!("备份原文件失败: {e}"))?;
+                let _ = fs::set_permissions(&backup, fs::Permissions::from_mode(0o700));
+            }
+            // Symlink elsewhere / missing after a half-finished run: only (re)point the link.
+            let tmp = path.with_file_name(format!(".claude.hub-tmp.{}", Uuid::new_v4()));
+            symlink(&shim, &tmp).map_err(|e| format!("创建符号链接失败: {e}"))?;
+            fs::rename(&tmp, &path).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                format!("替换失败: {e}")
+            })
+        })();
+        notes.push(match res {
+            Ok(()) => {
+                let killed = terminate_processes_running(&path);
+                let extra = if killed > 0 {
+                    format!("并结束了 {killed} 个仍在用原文件、未受保护的 Claude 进程（请在 IDE 里重新打开 Claude 面板）")
+                } else {
+                    String::new()
+                };
+                format!("{label} 扩展内置的 claude 已自动重定向到本软件垫片{extra}。原文件保留为 {}。", backup.display())
+            }
+            Err(e) => format!("{label} 扩展内置的 claude（{}）重定向失败：{e}", path.display()),
+        });
+    }
+    notes
+}
+
+/// Undo `redirect_ide_bundled_claude` (deliberate rollback): put each original binary back.
+fn restore_ide_bundled_claude() -> Vec<String> {
+    let _guard = IDE_REDIRECT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let shim = shim_bin_path();
+    let mut notes = Vec::new();
+    for (label, path) in ide_bundled_claude_paths() {
+        let backup = path.with_file_name("claude.hub-original");
+        let points_at_shim = fs::read_link(&path).ok().as_deref() == Some(shim.as_path());
+        let missing = fs::symlink_metadata(&path).is_err();
+        if !(points_at_shim || missing) || !backup.is_file() {
+            continue;
+        }
+        let res = (|| -> Result<(), String> {
+            let _ = fs::set_permissions(&backup, fs::Permissions::from_mode(0o755));
+            fs::rename(&backup, &path).map_err(|e| e.to_string())
+        })();
+        if let Err(e) = res {
+            notes.push(format!("{label}: 恢复 {} 失败：{e}", path.display()));
+        }
+    }
+    notes
+}
+
+/// SIGTERM processes whose command line starts with exactly `exe` (not the `.hub-original` copy).
+fn terminate_processes_running(exe: &Path) -> usize {
+    let exe = exe.to_string_lossy().to_string();
+    let Ok(out) = Command::new("ps").args(["-axww", "-o", "pid=,command="]).output() else {
+        return 0;
+    };
+    let mut n = 0;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Some((pid, cmd)) = line.trim_start().split_once(' ') else {
+            continue;
+        };
+        let cmd = cmd.trim_start();
+        let matches = cmd == exe || cmd.strip_prefix(exe.as_str()).is_some_and(|r| r.starts_with(' '));
+        if !matches {
+            continue;
+        }
+        if let Ok(pid) = pid.parse::<u32>() {
+            if pid != std::process::id()
+                && Command::new("kill").args(["-TERM", &pid.to_string()]).status().is_ok_and(|s| s.success())
+            {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// Every `~/.<dir>/extensions/anthropic.claude-code*` bundled claude (VS Code and all its forks).
+/// Also lists a missing `claude` whose `claude.hub-original` exists (half-finished redirect).
+fn ide_bundled_claude_paths() -> Vec<(String, PathBuf)> {
+    let home = home_dir();
+    let mut found = Vec::new();
+    let Ok(dot_dirs) = fs::read_dir(&home) else {
+        return found;
+    };
+    for d in dot_dirs.flatten() {
+        let dname = d.file_name().to_string_lossy().to_string();
+        if !dname.starts_with('.') {
+            continue;
+        }
+        let label = match dname.as_str() {
+            ".vscode" => "VS Code".to_string(),
+            ".vscode-insiders" => "VS Code Insiders".to_string(),
+            ".cursor" => "Cursor".to_string(),
+            ".windsurf" => "Windsurf".to_string(),
+            ".vscode-oss" => "VSCodium".to_string(),
+            other => other.trim_start_matches('.').to_string(),
+        };
+        let Ok(entries) = fs::read_dir(d.path().join("extensions")) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.starts_with("anthropic.claude-code") {
+                continue;
+            }
+            let resources = e.path().join("resources");
+            let mut candidates = vec![resources.join("native-binary").join("claude")];
+            if let Ok(sub) = fs::read_dir(&resources) {
+                for s in sub.flatten() {
+                    let sn = s.file_name().to_string_lossy().to_string();
+                    if sn.starts_with("native-binar") && s.path().is_dir() {
+                        candidates.push(s.path().join("claude"));
+                        if let Ok(inner) = fs::read_dir(s.path()) {
+                            for i in inner.flatten() {
+                                if i.path().is_dir() {
+                                    candidates.push(i.path().join("claude"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for c in candidates {
+                // symlink_metadata: a redirected (symlink) entry must still be listed.
+                let present = fs::symlink_metadata(&c).is_ok_and(|m| !m.is_dir());
+                let half_done = !present && c.with_file_name("claude.hub-original").is_file();
+                if present || half_done {
+                    let item = (label.clone(), c);
+                    if !found.contains(&item) {
+                        found.push(item);
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Process names listening on TCP 9222 (Chrome DevTools remote debugging).
+pub fn detect_chrome_remote_debugging() -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    if let Ok(out) = Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-iTCP:9222", "-sTCP:LISTEN", "-Fc"])
+        .output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some(c) = line.strip_prefix('c') {
+                let c = c.trim().to_string();
+                if !c.is_empty() && !names.contains(&c) {
+                    names.push(c);
+                }
+            }
+        }
+    }
+    if names.is_empty() && !is_port_listening(9222) {
+        return None;
+    }
+    Some(names)
+}
+
+pub fn open_chrome_remote_debugging_settings() -> Result<ActionFeedback, String> {
+    let _ = Command::new("open")
+        .args(["-a", "Google Chrome", "chrome://inspect/#remote-debugging"])
+        .spawn();
+    Ok(ActionFeedback {
+        ok: true,
+        message: "已尝试在 Chrome 打开 chrome://inspect/#remote-debugging".into(),
+        detail: Some("请关闭「Discover network targets / 远程调试」相关开关，并移除带 --remote-debugging-port=9222 的启动方式后重启 Chrome。".into()),
+    })
+}
+
+/// Port of a loopback proxy URL (`http://127.0.0.1:2082`, `localhost:2082` ...) that is served only by
+/// the hub's own sing-box (no foreign listener).
+fn hub_owned_proxy_port(value: &str) -> Option<u16> {
+    let v = value.trim();
+    let url = Url::parse(v)
+        .ok()
+        .filter(|u| u.host_str().is_some())
+        .or_else(|| Url::parse(&format!("http://{v}")).ok())?;
+    let host = url.host_str()?;
+    if !matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
+        return None;
+    }
+    url.port().filter(|p| crate::singbox::hub_owns_port(*p))
+}
+
+/// Risky env keys in ~/.claude/settings.json (`env` block): proxies / base URL override.
+pub fn detect_claude_settings_env_risks() -> Vec<(String, String)> {
+    let path = home_dir().join(".claude").join("settings.json");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(env) = v.get("env").and_then(|e| e.as_object()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (k, val) in env {
+        let up = k.to_ascii_uppercase();
+        if matches!(
+            up.as_str(),
+            "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "ANTHROPIC_BASE_URL"
+        ) {
+            out.push((k.clone(), val.as_str().unwrap_or("").to_string()));
+        }
+    }
+    out.sort();
+    out
+}
+
+fn legacy_launch_agent_paths() -> Vec<PathBuf> {
+    let la = home_dir().join("Library").join("LaunchAgents");
+    ["local.claude-proxy.docker.plist", "local.claude-vless.docker.plist"]
+        .iter()
+        .map(|n| la.join(n))
+        .filter(|p| p.is_file())
+        .collect()
+}
+
+// ============================================================================
+// Automatic maintenance (startup + before engine start/reload)
+// ============================================================================
+
+fn purge_dir_contents(dir: &Path) -> usize {
+    // Never follow a symlinked telemetry dir.
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return 0;
+    };
+    if !meta.is_dir() {
+        return 0;
+    }
+    let mut n = 0;
+    if let Ok(entries) = fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            let Ok(m) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            let res = if m.is_dir() {
+                fs::remove_dir_all(&p)
+            } else {
+                fs::remove_file(&p)
+            };
+            if res.is_ok() {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// Delete queued first-party telemetry events (carry device_id) for default, hub and Magpie accounts.
+pub fn purge_claude_telemetry(state: &AppState) -> usize {
+    let mut dirs = vec![home_dir().join(".claude").join("telemetry")];
+    for acc in &state.accounts {
+        if let Some(cd) = acc.config_dir.as_deref().filter(|s| !s.trim().is_empty()) {
+            dirs.push(PathBuf::from(cd).join("telemetry"));
+        }
+    }
+    if let Ok(entries) = fs::read_dir(hub_root().join("accounts")) {
+        for e in entries.flatten() {
+            dirs.push(e.path().join("claude-config").join("telemetry"));
+        }
+    }
+    if let Ok(entries) = fs::read_dir(crate::magpie_bridge::magpie_config_dir().join("claude-accounts")) {
+        for e in entries.flatten() {
+            dirs.push(e.path().join("telemetry"));
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    dirs.iter().map(|d| purge_dir_contents(d)).sum()
+}
+
+/// Parse `ps -o etime` (`[[dd-]hh:]mm:ss`) into seconds.
+fn parse_ps_etime(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (days, rest) = match s.split_once('-') {
+        Some((d, r)) => (d.parse::<u64>().ok()?, r),
+        None => (0, s),
+    };
+    let parts: Vec<u64> = rest
+        .split(':')
+        .map(|p| p.parse::<u64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    let secs = match parts.as_slice() {
+        [m, sec] => m * 60 + sec,
+        [h, m, sec] => h * 3600 + m * 60 + sec,
+        _ => return None,
+    };
+    Some(days * 86400 + secs)
+}
+
+const ORPHAN_PROBE_MAX_AGE_SECS: u64 = 600;
+
+/// Kill orphaned ephemeral sing-box probes (hub binary + `runtime/probe-*.json`). There is no
+/// cross-process probe tracking, so probes older than 10 min are orphans. At app startup no probe or
+/// inspector of this instance can exist yet, so all of them (incl. `inspect-*`) are killed.
+pub fn cleanup_orphan_probe_processes(startup: bool) -> usize {
+    let mut bins: Vec<String> = vec![singbox_bin_path().to_string_lossy().to_string()];
+    if let Some(b) = find_singbox_binary() {
+        let s = b.to_string_lossy().to_string();
+        if !bins.contains(&s) {
+            bins.push(s);
+        }
+    }
+    let runtime = hub_root().join("runtime");
+    let probe_prefix = runtime.join("probe-").to_string_lossy().to_string();
+    let inspect_prefix = runtime.join("inspect-").to_string_lossy().to_string();
+
+    let Ok(out) = Command::new("/bin/ps")
+        .args(["-axo", "pid=,etime=,command="])
+        .output()
+    else {
+        return 0;
+    };
+    let mut killed = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let line = line.trim_start();
+        let mut it = line.splitn(2, char::is_whitespace);
+        let Some(pid) = it.next().and_then(|p| p.parse::<u32>().ok()) else {
+            continue;
+        };
+        let rest = it.next().unwrap_or("").trim_start();
+        let mut it2 = rest.splitn(2, char::is_whitespace);
+        let etime = it2.next().unwrap_or("");
+        let command = it2.next().unwrap_or("").trim_start();
+        if !bins.iter().any(|b| command.starts_with(b.as_str())) {
+            continue;
+        }
+        let is_probe = command.contains(&probe_prefix);
+        let is_inspect = command.contains(&inspect_prefix);
+        if !(is_probe || (startup && is_inspect)) {
+            continue;
+        }
+        let age = parse_ps_etime(etime).unwrap_or(0);
+        if startup || age >= ORPHAN_PROBE_MAX_AGE_SECS {
+            let _ = Command::new("/bin/kill").args(["-TERM", &pid.to_string()]).output();
+            killed.push(pid);
+        }
+    }
+    if !killed.is_empty() {
+        std::thread::sleep(Duration::from_millis(300));
+        for pid in &killed {
+            let alive = Command::new("/bin/kill")
+                .args(["-0", &pid.to_string()])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if alive {
+                let _ = Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).output();
+            }
+        }
+    }
+
+    // Remove stale probe/inspector config files (contain node credentials).
+    if let Ok(entries) = fs::read_dir(&runtime) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let is_probe = name.starts_with("probe-") && name.ends_with(".json");
+            let is_inspect = name.starts_with("inspect-") && name.ends_with(".json");
+            if !(is_probe || (startup && is_inspect)) {
+                continue;
+            }
+            let old = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .map(|d| d.as_secs() >= ORPHAN_PROBE_MAX_AGE_SECS)
+                .unwrap_or(false);
+            if old || (startup && is_inspect) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+    killed.len()
+}
+
+/// While the shim-enabled marker exists, put ~/.local/bin/claude back on the shim if something else
+/// (updater, brew/npm, another installer) re-pointed it. Returns a user-visible warning when it acted.
+pub fn repoint_global_shim_if_needed() -> Option<String> {
+    let cli_link = home_dir().join(".local").join("bin").join("claude");
+    let current = fs::read_link(&cli_link).ok();
+    let points_at_shim = current.as_deref() == Some(shim_bin_path().as_path());
+    let marker = shim_enabled_marker();
+    if points_at_shim {
+        // Shim enabled before the marker existed: record it so later re-points are undone.
+        if !marker.is_file() {
+            let _ = atomic_write(&marker, b"1\n", 0o600);
+        }
+        return None;
+    }
+    if !marker.is_file() {
+        return None;
+    }
+    let was = match current {
+        Some(p) => p.display().to_string(),
+        None if fs::symlink_metadata(&cli_link).is_ok() => "一个普通可执行文件".to_string(),
+        None => "（已被删除）".to_string(),
+    };
+    Some(match point_cli_link_to_shim(false) {
+        Ok(()) => format!(
+            "~/.local/bin/claude 被改成了 {was}（不经过垫片与沙箱），已自动改回本软件垫片。如需停用垫片，请在「环境引导」点「回退旧垫片」。"
+        ),
+        Err(e) => format!("~/.local/bin/claude 已不再指向本软件垫片（当前：{was}），自动改回失败：{e}"),
+    })
+}
+
+/// Automatic maintenance; returns user-visible warnings (also logged).
+pub fn run_automatic_maintenance(state: &AppState, startup: bool) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let purged = purge_claude_telemetry(state);
+    let killed = cleanup_orphan_probe_processes(startup);
+    if purged > 0 || killed > 0 {
+        eprintln!(
+            "[Claude Proxy Hub] 自动维护：清理遥测队列 {purged} 项，结束孤儿探测进程 {killed} 个"
+        );
+    }
+    if let Err(e) = crate::accounts::ensure_browser_broker_agent() {
+        warnings.push(format!("浏览器中转 LaunchAgent 注册失败：{e}"));
+    }
+    if let Some(w) = repoint_global_shim_if_needed() {
+        warnings.push(w);
+    }
+    // pf / Clash health is shown live via get_guard_health; only log it here (no stale banner lines).
+    if let Some(w) = pf_guard_installed_but_stale() {
+        eprintln!("[Claude Proxy Hub] 护栏警告：{w}");
+    }
+    // Antigravity Clash Verge routing sync (if user enabled it): runs BEFORE L3 Claude guard so
+    // Claude/Anthropic REJECT rules always stay at the very top of c.rules.
+    if state.antigravity.clash_routing_enabled && clash_verge_dir().join("profiles.yaml").is_file() {
+        if let Some(w) = crate::antigravity::sync_antigravity_clash_scripts_if_enabled(state) {
+            warnings.push(w);
+        }
+    }
+    // L3: re-apply the Clash guard block (no-op, no backup, when every script is already current).
+    if clash_verge_dir().join("profiles.yaml").is_file() {
+        if let Err(e) = apply_clash_guard() {
+            warnings.push(format!("自动写入 Clash 拦截规则失败：{e}"));
+        }
+        if let Some((false, reason)) = clash_guard_quick_status() {
+            eprintln!("[Claude Proxy Hub] 护栏警告：Clash 拦截规则 (L3) 未生效：{reason}");
+        }
+    }
+    warnings.extend(crate::magpie_bridge::enforce_magpie_safe_settings());
+    warnings.extend(redirect_ide_bundled_claude());
+    for w in &warnings {
+        eprintln!("[Claude Proxy Hub] 护栏警告：{w}");
+    }
+    warnings
+}
+
 /// Visual replacement for check.sh (non-correlating: checks IP/geo/telemetry without synchronized Anthropic hits).
 pub async fn run_full_diagnostics(
     state: &AppState,
@@ -2568,7 +4737,7 @@ pub async fn run_full_diagnostics(
         checks.push(DiagnosticCheck {
             name: "sing-box 代理引擎".into(),
             status: CheckStatus::Missing,
-            detail: "代理引擎未运行，请在「账号与 IP」页点击启动引擎。".into(),
+            detail: "代理引擎未运行，请在「Claude 配置」或「Antigravity 配置」页点击启动引擎。".into(),
         });
     }
 
@@ -2678,69 +4847,78 @@ pub async fn run_full_diagnostics(
         });
     }
 
-    let fw = inspect_firewall_live_status();
-    if fw.extension_active && fw.lulu_disabled == Some(true) {
-        checks.push(DiagnosticCheck {
-            name: "LuLu 防火墙扩展与开关".into(),
-            status: CheckStatus::Missing,
-            detail: "⚠️ LuLu 网络扩展已安装但当前处于「已暂停 / Disabled」状态！请立即在顶部菜单栏重新开启 LuLu。".into(),
-        });
-    } else if fw.extension_active {
-        let kind_label = if fw.extension_kind.as_deref() == Some("little_snitch") {
-            "Little Snitch"
+    let pf = pf_guard_status();
+    checks.push(DiagnosticCheck {
+        name: "L2 系统级断网护栏 (pf)".into(),
+        status: if pf.active {
+            CheckStatus::Ok
         } else {
-            "LuLu"
-        };
-        checks.push(DiagnosticCheck {
-            name: format!("{kind_label} 防火墙扩展"),
-            status: CheckStatus::Ok,
-            detail: format!("{kind_label} 系统网络扩展已激活且运行中。"),
-        });
-    } else {
-        checks.push(DiagnosticCheck {
-            name: "LuLu 防火墙扩展".into(),
-            status: CheckStatus::Missing,
-            detail: "未检测到 LuLu 网络扩展激活，请前往「环境引导」安装并授权！".into(),
-        });
-    }
+            CheckStatus::Missing
+        },
+        detail: pf.detail,
+    });
 
-    if fw.extension_kind.as_deref() == Some("little_snitch") && !fw.lulu_app_installed {
-        checks.push(DiagnosticCheck {
-            name: "防火墙防漏规则 (Little Snitch)".into(),
-            status: CheckStatus::Warning,
-            detail: "检测到 Little Snitch，请确认已手动配置禁止 claude 访问非 127.0.0.1 网络。".into(),
-        });
-    } else if fw.claude_public_blocked {
-        let clash_desc = if fw.claude_clash_ports_blocked.is_empty() {
-            "（旧版基础规则，建议可选升级新版规则以补充阻断 Clash 本地端口）".to_string()
-        } else {
-            format!(" · 已阻断本机代理端口 {}", fw.claude_clash_ports_blocked.join("/"))
-        };
-        let desktop_warn = fw.claude_desktop_installed && !fw.claude_desktop_blocked;
-        checks.push(DiagnosticCheck {
-            name: "LuLu 实时生效规则 (rules.plist)".into(),
-            status: if desktop_warn {
+    let clash = clash_guard_status();
+    checks.push(DiagnosticCheck {
+        name: "L3 Clash Claude 拦截规则".into(),
+        status: if !clash.verge_detected {
+            if clash.other_clash_client.is_some() {
                 CheckStatus::Warning
             } else {
                 CheckStatus::Ok
-            },
-            detail: format!(
-                "已实测确认 LuLu 规则库生效：claude 公网 *:* 阻断 ✓{}{clash_desc}{}",
-                if fw.claude_loopback_allowed { " · 127.0.0.1 放行 ✓" } else { "" },
-                if desktop_warn { " ⚠️ 另检测到桌面版 Claude.app 尚未阻断！" } else { "" }
-            ),
-        });
-    } else if fw.rules_template_generated {
+            }
+        } else if clash.effective {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Missing
+        },
+        detail: clash.detail,
+    });
+
+    let (sb_active, _, sb_detail) = inspect_singbox_sandbox_status(state);
+    checks.push(DiagnosticCheck {
+        name: "L4 sing-box 内核网络沙箱 (sandbox-exec)".into(),
+        status: if sb_active {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Warning
+        },
+        detail: sb_detail,
+    });
+
+    let broker_ok = crate::accounts::browser_broker_loaded();
+    checks.push(DiagnosticCheck {
+        name: "沙箱外浏览器中转 (LaunchAgent)".into(),
+        status: if broker_ok {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Missing
+        },
+        detail: if broker_ok {
+            "浏览器中转 LaunchAgent 已加载，L1 沙箱内 /login 链接将安全路由到对应账号隔离浏览器。".into()
+        } else {
+            "浏览器中转 LaunchAgent 未加载，请到「环境引导」一键注册中转。".into()
+        },
+    });
+
+    if state.antigravity.clash_routing_enabled
+        || state
+            .service_accounts
+            .iter()
+            .any(|a| a.provider == crate::models::ServiceProvider::Antigravity)
+    {
+        let ag = crate::antigravity::inspect_antigravity_clash_status(state);
+        let ag_status = if ag.clash_routing_enabled && ag.runtime_effective && ag.gateway_listening {
+            CheckStatus::Ok
+        } else if ag.clash_routing_enabled || ag.gateway_listening {
+            CheckStatus::Warning
+        } else {
+            CheckStatus::Missing
+        };
         checks.push(DiagnosticCheck {
-            name: "LuLu 实时生效规则 (rules.plist)".into(),
-            status: CheckStatus::Missing,
-            detail: "规则文件已生成，但实时读取 LuLu 规则库未检测到 claude 阻断规则！请立即在 LuLu Rules → Import 导入。".into(),
-        });
-    } else {
-        checks.push(DiagnosticCheck {
-            name: "LuLu 实时生效规则 (rules.plist)".into(),
-            status: CheckStatus::Missing,
-            detail: "实时读取 LuLu 规则库未发现 claude 阻断规则，请前往「环境引导」一键生成并导入。".into(),
+            name: "Antigravity 进程分流与固定网关".into(),
+            status: ag_status,
+            detail: ag.detail,
         });
     }
 
@@ -2788,21 +4966,188 @@ mod tests {
             magpie_bindings: Vec::new(),
             magpie_auto_guard: false,
             magpie_signin_slot: None,
+            service_accounts: Vec::new(),
+            antigravity: crate::models::AntigravityRoutingConfig::default(),
+            hardware_slots: Vec::new(),
         };
         let report = run_preflight(&state);
-        assert_eq!(report.items.len(), 11);
-        // If live LuLu already blocks claude *:*, report must reflect lulu_rules_active = true
-        if fw.claude_public_blocked {
-            assert!(report.lulu_rules_active);
-            let rule_item = report
-                .items
-                .iter()
-                .find(|i| i.id == "lulu_rules")
-                .expect("lulu_rules item");
+        for id in ["pf_guard", "clash_guard", "singbox_sandbox", "browser_broker"] {
+            assert!(report.items.iter().any(|i| i.id == id), "missing preflight item {id}");
+        }
+        for removed in ["lulu_app", "lulu_ext", "lulu_rules"] {
             assert!(
-                !matches!(rule_item.status, CheckStatus::Missing),
-                "Existing LuLu claude block rule must never show Missing"
+                !report.items.iter().any(|i| i.id == removed),
+                "LuLu item {removed} should no longer appear in preflight items"
             );
         }
+    }
+
+    #[test]
+    fn launch_gate_enforces_pf_and_clash_rule_mode() {
+        let pf_ok = PfGuardStatus {
+            active: true,
+            ..Default::default()
+        };
+        let pf_down = PfGuardStatus {
+            active: false,
+            detail: "pf 未运行".into(),
+            ..Default::default()
+        };
+        let no_clash = ClashGuardStatus::default();
+        let clash_ok = ClashGuardStatus {
+            verge_detected: true,
+            effective: true,
+            ..Default::default()
+        };
+        let clash_global = ClashGuardStatus {
+            verge_detected: true,
+            effective: false,
+            detail: "全局模式".into(),
+            ..Default::default()
+        };
+
+        assert!(check_launch_guards(&pf_down, &clash_ok, None).is_err());
+        assert!(check_launch_guards(&pf_ok, &no_clash, None).is_ok());
+        assert!(check_launch_guards(&pf_ok, &clash_ok, None).is_ok());
+        let err_global = check_launch_guards(&pf_ok, &clash_global, Some("global")).unwrap_err();
+        assert!(err_global.contains("global") && err_global.contains("规则"), "{err_global}");
+        let err_direct = check_launch_guards(&pf_ok, &clash_global, Some("direct")).unwrap_err();
+        assert!(err_direct.contains("direct"), "{err_direct}");
+        let err_missing = check_launch_guards(&pf_ok, &clash_global, None).unwrap_err();
+        assert!(err_missing.contains("L3"), "{err_missing}");
+    }
+
+    #[test]
+    fn clash_guard_inject_variants_idempotent() {
+        let variants = [
+            "function main(config, profileName) {\n  return config;\n}\n",
+            "let main = (config, profileName) => config;\n",
+            "const main = (config, profileName) => {\n  return config;\n};\n",
+            "  const   main=function (config) { return config; }\n",
+            "",
+        ];
+        for v in variants {
+            let once = inject_clash_guard(v).expect("inject");
+            assert!(once.contains(CLASH_GUARD_BEGIN) && once.contains(CLASH_GUARD_END));
+            assert!(!once.contains("const main") && !once.contains("const   main"), "{once}");
+            assert_eq!(inject_clash_guard(&once).unwrap(), once, "inject not idempotent");
+            assert!(script_has_current_guard(&once));
+            let stripped = strip_clash_guard(&once).unwrap();
+            assert!(!stripped.contains(CLASH_GUARD_BEGIN));
+            assert_eq!(inject_clash_guard(&stripped).unwrap(), once);
+        }
+        assert_eq!(
+            rewrite_const_main("const main = (c) => c;\nconst mainX = 1;\nconstant main = 2;\n"),
+            "let main = (c) => c;\nconst mainX = 1;\nconstant main = 2;\n"
+        );
+    }
+
+    #[test]
+    fn clash_mode_parsing() {
+        assert_eq!(parse_clash_mode("mixed-port: 7897\nmode: rule\n").as_deref(), Some("rule"));
+        assert_eq!(parse_clash_mode("mode: Global\n").as_deref(), Some("global"));
+        assert_eq!(parse_clash_mode("mode: 'direct' # tray\n").as_deref(), Some("direct"));
+        assert_eq!(parse_clash_mode("dns:\n  enhanced-mode: fake-ip\ntun:\n  mode: x\n"), None);
+    }
+
+    #[test]
+    fn pf_guard_outdated_files_are_inactive() {
+        let now = 1_000_000;
+        let status = format!("ok=1\nts={}\npf_enabled=1\nanchor=1\n", now - 2);
+        let ok = evaluate_pf_guard_status(true, true, true, Some(&status), now, &|| true);
+        assert!(ok.active);
+        let old = evaluate_pf_guard_status(true, true, false, Some(&status), now, &|| true);
+        assert!(!old.active);
+        assert!(old.detail.contains("护栏版本过旧或被改动"), "{}", old.detail);
+        // Plist removed but status file left behind: not "never installed".
+        let gone = evaluate_pf_guard_status(false, true, false, Some(&status), now, &|| true);
+        assert!(!gone.active && !gone.detail.contains("尚未安装"));
+    }
+
+    #[test]
+    fn pf_guard_scripts_parse_and_pin_hashes() {
+        let install = pf_guard_install_script(Path::new("/tmp/stage dir"));
+        for text in [
+            pf_guard_script_text(),
+            pf_guard_anchor_text(),
+            pf_guard_plist_text(),
+        ] {
+            assert!(install.contains(&sha256_hex(text.as_bytes())));
+        }
+        let dir = std::env::temp_dir().join(format!("hub-pf-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        for (name, text) in [
+            ("guard.sh", pf_guard_script_text()),
+            ("install.sh", install),
+            ("uninstall.sh", pf_guard_uninstall_script()),
+        ] {
+            let p = dir.join(name);
+            fs::write(&p, text).unwrap();
+            let st = Command::new("/bin/sh").arg("-n").arg(&p).status().unwrap();
+            assert!(st.success(), "{name} has a shell syntax error");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(pf_guard_script_text().contains("grep -q '^anchor \"com.apple/\\*\"'"));
+    }
+
+    #[test]
+    fn clash_restart_helpers_validate_syntax_bundle_port_and_rollback() {
+        // 1. JS syntax validation
+        let injected = inject_clash_guard("const main = (c) => c;\n").unwrap();
+        assert!(validate_clash_script_syntax(&injected, "Script.js").is_ok());
+        assert!(validate_clash_script_syntax("function main(c { return c; }", "Script.js").is_err());
+
+        // 2. Process cmdline -> .app bundle matching (ignores service & standalone mihomo!)
+        assert_eq!(
+            extract_clash_verge_bundle_from_cmdline(
+                "/Applications/Clash Verge.app/Contents/MacOS/clash-verge"
+            ),
+            Some(PathBuf::from("/Applications/Clash Verge.app"))
+        );
+        assert_eq!(
+            extract_clash_verge_bundle_from_cmdline(
+                "/Library/PrivilegedHelperTools/io.github.clash-verge-rev.clash-verge-rev.service.bundle/Contents/MacOS/clash-verge-service"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_clash_verge_bundle_from_cmdline(
+                "/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo -f /tmp/x.yaml"
+            ),
+            None
+        );
+
+        // 3. Top-level mixed-port / port parsing
+        assert_eq!(
+            parse_clash_proxy_port("redir-port: 7895\nmixed-port: 7897\nport: 7899\n"),
+            Some(7897)
+        );
+        assert_eq!(
+            parse_clash_proxy_port("dns:\n  mixed-port: 9999\nport: 7890 # legacy\n"),
+            Some(7890)
+        );
+
+        // 4. Backup rollback restores modified file and removes newly created file
+        let td = std::env::temp_dir().join(format!("hub-clash-rb-{}", Uuid::new_v4()));
+        fs::create_dir_all(&td).unwrap();
+        let target = td.join("Script.js");
+        let backup = td.join("Script.js.bak");
+        let created = td.join("new.js");
+        fs::write(&backup, "orig").unwrap();
+        fs::write(&target, "broken").unwrap();
+        fs::write(&created, "new").unwrap();
+        let restored = rollback_clash_scripts(&[
+            ScriptRollbackEntry::RestoreBackup {
+                target: target.clone(),
+                backup: backup.clone(),
+            },
+            ScriptRollbackEntry::RemoveCreated {
+                target: created.clone(),
+            },
+        ]);
+        assert_eq!(restored.len(), 2);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "orig");
+        assert!(!created.exists());
+        let _ = fs::remove_dir_all(&td);
     }
 }
