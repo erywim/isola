@@ -11,6 +11,7 @@ pub mod parser;
 pub mod singbox;
 pub mod storage;
 pub mod sys_fast;
+pub mod traffic;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -104,6 +105,9 @@ use crate::storage::{
     import_legacy_nodes_from_claude_proxy, is_port_listening, load_state, save_state,
     shim_bin_path,
 };
+use crate::traffic::{
+    build_loopback_stats_client, TrafficResetScope, TrafficSnapshot, TrafficTracker,
+};
 
 #[derive(Default)]
 pub struct EmbeddedViewerSession {
@@ -148,6 +152,7 @@ pub struct ManagedState {
     /// anything on disk (e.g. restore the unprotected Antigravity binaries).
     pub state_loaded_cleanly: bool,
     pub singbox: Arc<SingboxManager>,
+    pub traffic: Arc<TrafficTracker>,
     pub embedded_viewer: Mutex<EmbeddedViewerSession>,
     pub last_magpie_guard_run: Mutex<Option<Instant>>,
     /// Warnings from the last run_automatic_maintenance (startup / engine reload), shown in the UI banner.
@@ -1568,6 +1573,46 @@ fn take_pending_notification_target(
         .lock()
         .ok()
         .and_then(|mut g| g.take())
+}
+
+#[tauri::command]
+fn get_traffic_snapshot(mgr: State<'_, ManagedState>) -> Result<TrafficSnapshot, String> {
+    let snapshot = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
+    Ok(mgr.traffic.snapshot(&snapshot))
+}
+
+#[tauri::command]
+fn reset_traffic_stats(
+    scope: String,
+    target: Option<String>,
+    app: AppHandle,
+    mgr: State<'_, ManagedState>,
+) -> Result<TrafficSnapshot, String> {
+    let parsed_scope = match scope.trim().to_ascii_lowercase().as_str() {
+        "all" => TrafficResetScope::All,
+        "today" => TrafficResetScope::Today,
+        "node" => {
+            let nid = target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "缺少节点 ID".to_string())?;
+            TrafficResetScope::Node(nid.to_string())
+        }
+        "ip" => {
+            let ip = target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "缺少出口 IP".to_string())?;
+            TrafficResetScope::Ip(ip.to_string())
+        }
+        other => return Err(format!("不支持的清零范围: {other}")),
+    };
+    let snapshot = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
+    let updated = mgr.traffic.reset(parsed_scope, &snapshot)?;
+    let _ = app.emit("traffic-updated", &updated);
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -4594,6 +4639,7 @@ fn watchdog_tick(handle: &AppHandle) {
 
 fn restart_app_inner(app: &AppHandle, mgr: &ManagedState) {
     close_embedded_session_inner(app, mgr);
+    mgr.traffic.flush_now();
     // Clean ONLY disposable inspector proxies — NEVER stop main sing-box carrying Claude traffic!
     mgr.singbox.cleanup_inspector_only();
     cleanup_all_hardware_slot_signin_sessions();
@@ -6337,6 +6383,7 @@ pub fn run() {
         app_state: Mutex::new(initial_state),
         state_loaded_cleanly,
         singbox: Arc::new(SingboxManager::default()),
+        traffic: Arc::new(TrafficTracker::load_or_default()),
         embedded_viewer: Mutex::new(EmbeddedViewerSession::default()),
         last_magpie_guard_run: Mutex::new(None),
         last_maintenance_warnings: Mutex::new(Vec::new()),
@@ -6435,6 +6482,29 @@ pub fn run() {
                             *flagged = false;
                         } else {
                             std::thread::sleep(Duration::from_secs(LIVE_MONITOR_INTERVAL_SECS));
+                        }
+                    }
+                });
+            }
+            // 24/7 Per-Node / Per-IP / Hardware-Slot Traffic Collector (1s loopback poll, zero proxy latency):
+            {
+                let handle = app.handle().clone();
+                let traffic = Arc::clone(&app.state::<ManagedState>().traffic);
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    let client = build_loopback_stats_client();
+                    let mut interval = tokio::time::interval(Duration::from_secs(1));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        interval.tick().await;
+                        let snapshot = {
+                            let mgr = handle.state::<ManagedState>();
+                            mgr.app_state.lock().ok().map(|g| g.clone())
+                        };
+                        let Some(st) = snapshot else { continue };
+                        let (changed, view) = traffic.poll_once(&client, &st).await;
+                        if changed {
+                            let _ = handle.emit("traffic-updated", &view);
                         }
                     }
                 });
@@ -6571,6 +6641,8 @@ pub fn run() {
             get_preflight,
             get_engine_status,
             get_guard_health,
+            get_traffic_snapshot,
+            reset_traffic_stats,
             trigger_live_health_sweep,
             start_or_reload_engine,
             stop_engine,
@@ -6671,6 +6743,7 @@ pub fn run() {
             }
             tauri::RunEvent::Exit => {
                 let mgr = app_handle.state::<ManagedState>();
+                mgr.traffic.flush_now();
                 // Leave main sing-box running independently even after GUI exits
                 mgr.singbox.cleanup_inspector_only();
                 cleanup_all_hardware_slot_signin_sessions();

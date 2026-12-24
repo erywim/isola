@@ -63,6 +63,14 @@ pub fn singbox_pid_path() -> PathBuf {
     hub_root().join("runtime").join("sing-box.pid")
 }
 
+pub fn singbox_stats_secret_path() -> PathBuf {
+    hub_root().join("sing-box").join("stats-secret")
+}
+
+pub fn traffic_stats_path() -> PathBuf {
+    hub_root().join("traffic-stats.json")
+}
+
 pub fn lulu_rules_path() -> PathBuf {
     hub_root().join("lulu").join("lulu-rules.json")
 }
@@ -295,15 +303,24 @@ pub fn hub_used_ports(state: &AppState) -> HashSet<u16> {
         used.insert(slot.local_port);
     }
     used.extend(state.hardware_slots.iter().filter_map(|s| s.gateway_port));
+    used.extend(
+        state
+            .hardware_slots
+            .iter()
+            .filter_map(|s| s.gateway_port.and_then(crate::guard_spec::slot_stats_port)),
+    );
     used.extend(crate::singbox::split_ports(state));
+    used.insert(crate::guard_spec::SINGBOX_STATS_PORT);
     used
 }
 
 /// Ports that must NEVER become a hub inbound: well-known local proxy ports (Clash/mihomo/Surge/
-/// v2rayN/legacy docker…, see `guard_spec::KNOWN_LOCAL_PROXY_PORTS`) and every node's Clash jump
-/// (`detour_port`). Binding one of them would either steal or shadow the user's other proxy.
+/// v2rayN/legacy docker…, see `guard_spec::KNOWN_LOCAL_PROXY_PORTS`), Isola's internal stats port,
+/// and every node's Clash jump (`detour_port`). Binding one of them would either steal or shadow
+/// another proxy or control endpoint.
 pub fn is_reserved_local_port(state: &AppState, port: u16) -> bool {
     port == 0
+        || port == crate::guard_spec::SINGBOX_STATS_PORT
         || crate::guard_spec::KNOWN_LOCAL_PROXY_PORTS.contains(&port)
         || state.nodes.iter().any(|n| n.detour_port == port)
 }

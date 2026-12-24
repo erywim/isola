@@ -2403,9 +2403,50 @@ pub async fn prepare_all_slot_components(
 /// - Inbound 2 (`in-magpie-reverse`, `direct` on `0.0.0.0:3425`): ONLY forwards host loopback
 ///   requests straight to `<slot_ip>:3425` (`out-slot-lan`), strictly constrained by inbound + `/32`
 ///   destination IP + port `3425` so `in-slot-proxy` can NEVER touch `out-slot-lan`!
+/// Load or create a host-only 32-hex secret for a hardware slot's egress sing-box stats API.
+/// Stored in `slots/<slot_id>/egress-stats-secret` (mode 0600) and never mounted into `cph-slot`.
+pub fn slot_egress_stats_secret(slot_id: &str) -> String {
+    let dir = slot_dir(slot_id);
+    let path = dir.join("egress-stats-secret");
+    if let Ok(raw) = fs::read_to_string(&path) {
+        let trimmed = raw.trim();
+        if trimmed.len() >= 16 && trimmed.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return trimmed.to_string();
+        }
+    }
+    let secret = Uuid::new_v4().simple().to_string();
+    let _ = fs::create_dir_all(&dir);
+    let _ = atomic_write(&path, secret.as_bytes(), 0o600);
+    secret
+}
+
+/// Read the active `(host_loopback_port, secret)` of a hardware slot's egress stats API, if
+/// the slot's `egress-config.json` includes `experimental.clash_api`.
+pub fn read_slot_egress_stats_endpoint(slot: &HardwareSlot) -> Option<(u16, String)> {
+    let gw_port = slot.gateway_port?;
+    let host_port = crate::guard_spec::slot_stats_port(gw_port)?;
+    let cfg_path = slot_dir(&slot.id).join("egress-config.json");
+    let raw = fs::read_to_string(&cfg_path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let ca = val.pointer("/experimental/clash_api")?.as_object()?;
+    let secret = ca.get("secret")?.as_str()?;
+    if secret.len() < 16 {
+        return None;
+    }
+    Some((host_port, secret.to_string()))
+}
+
 pub fn build_slot_egress_singbox_config(
     node: &ProxyNode,
     slot_ip: &str,
+) -> Result<Value, String> {
+    build_slot_egress_singbox_config_with_stats(node, slot_ip, None)
+}
+
+pub fn build_slot_egress_singbox_config_with_stats(
+    node: &ProxyNode,
+    slot_ip: &str,
+    stats_secret: Option<&str>,
 ) -> Result<Value, String> {
     if let Some(ref probe) = node.last_probe {
         if let Some(ref cc) = probe.country {
@@ -2502,7 +2543,7 @@ pub fn build_slot_egress_singbox_config(
         }),
     ];
 
-    Ok(json!({
+    let mut cfg = json!({
         "log": {
             "level": "info",
             "timestamp": true
@@ -2512,7 +2553,16 @@ pub fn build_slot_egress_singbox_config(
         "route": {
             "rules": rules
         }
-    }))
+    });
+    if let Some(secret) = stats_secret.map(str::trim).filter(|s| s.len() >= 16) {
+        cfg["experimental"] = json!({
+            "clash_api": {
+                "external_controller": "0.0.0.0:9090",
+                "secret": secret
+            }
+        });
+    }
+    Ok(cfg)
 }
 
 /// Strictly verify a per-slot egress `sing-box` config guarantees fail-closed isolation:
@@ -2611,6 +2661,34 @@ pub fn verify_slot_egress_fail_closed(cfg: &Value, expected_slot_ip: &str) -> bo
         return false;
     }
 
+    if let Some(exp) = cfg.get("experimental") {
+        let Some(exp_obj) = exp.as_object() else {
+            return false;
+        };
+        if exp_obj.len() != 1 {
+            return false;
+        }
+        let Some(ca) = exp_obj.get("clash_api").and_then(|v| v.as_object()) else {
+            return false;
+        };
+        if !ca
+            .keys()
+            .all(|k| ["external_controller", "secret"].contains(&k.as_str()))
+        {
+            return false;
+        }
+        if ca.get("external_controller").and_then(|v| v.as_str()) != Some("0.0.0.0:9090") {
+            return false;
+        }
+        let secret_ok = ca
+            .get("secret")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.len() >= 16 && s.chars().all(|c| c.is_ascii_graphic()));
+        if !secret_ok {
+            return false;
+        }
+    }
+
     // Verify final catch-all rejects TCP & UDP
     let last = rules.last().unwrap();
     let catchall_ok = last.get("action").and_then(|v| v.as_str()) == Some("reject")
@@ -2673,7 +2751,10 @@ pub async fn start_hardware_slot_containers(
     let egress_ip = egress_internal_ip(slot.subnet_octet);
     let slot_ip = slot_internal_ip(slot.subnet_octet);
 
-    let egress_cfg = build_slot_egress_singbox_config(node, &slot_ip)?;
+    let stats_port = crate::guard_spec::slot_stats_port(gw_port)
+        .ok_or_else(|| "硬件槽流量统计端口溢出".to_string())?;
+    let stats_secret = slot_egress_stats_secret(&slot.id);
+    let egress_cfg = build_slot_egress_singbox_config_with_stats(node, &slot_ip, Some(&stats_secret))?;
     if !verify_slot_egress_fail_closed(&egress_cfg, &slot_ip) {
         return Err("安全拦截：槽出口 sing-box 配置未通过 Fail-Closed 校验，已拒绝启动！".to_string());
     }
@@ -2726,6 +2807,8 @@ pub async fn start_hardware_slot_containers(
             "--add-host=host.docker.internal:host-gateway",
             "-p",
             &format!("127.0.0.1:{gw_port}:3425"),
+            "-p",
+            &format!("127.0.0.1:{stats_port}:9090"),
             "-v",
             &format!("{}:/etc/sing-box/config.json:ro", egress_cfg_path.display()),
             EGRESS_IMAGE,
@@ -4152,11 +4235,23 @@ mod tests {
         // Must fail verification if checked against wrong slot IP
         assert!(!verify_slot_egress_fail_closed(&cfg, "172.30.20.9"));
 
-        // With Clash detour enabled, jump outbound must target host.docker.internal
+        // With Clash detour + locked stats API enabled, must still pass fail-closed and sing-box check
         node.detour_enabled = true;
         node.detour_port = 7897;
-        let cfg_detour = build_slot_egress_singbox_config(&node, "172.30.21.3").unwrap();
+        let cfg_detour = build_slot_egress_singbox_config_with_stats(
+            &node,
+            "172.30.21.3",
+            Some("0123456789abcdef0123456789abcdef"),
+        )
+        .unwrap();
         assert!(verify_slot_egress_fail_closed(&cfg_detour, "172.30.21.3"));
+        // Tampered clash_api (external_ui or weak secret) must fail fail-closed verification
+        let mut tampered = cfg_detour.clone();
+        tampered["experimental"]["clash_api"]["external_ui"] = json!("ui");
+        assert!(!verify_slot_egress_fail_closed(&tampered, "172.30.21.3"));
+        let mut weak_secret = cfg_detour.clone();
+        weak_secret["experimental"]["clash_api"]["secret"] = json!("short");
+        assert!(!verify_slot_egress_fail_closed(&weak_secret, "172.30.21.3"));
         let jump = cfg_detour["outbounds"]
             .as_array()
             .unwrap()

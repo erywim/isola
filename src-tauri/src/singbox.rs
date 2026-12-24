@@ -20,13 +20,15 @@ use crate::models::{
     PortBinding, Protocol, ProxyNode, ServiceProvider,
 };
 use crate::guard_spec::{
-    ANTHROPIC_BLOCK_V4, ANTHROPIC_BLOCK_V6, ANTIGRAVITY_DOMAINS, CLAUDE_REJECT_DOMAINS, CLAUDE_TELEMETRY_HOSTS, KNOWN_LOCAL_PROXY_PORTS, SHELL_SPLIT_PORT, split_port,
+    ANTHROPIC_BLOCK_V4, ANTHROPIC_BLOCK_V6, ANTIGRAVITY_DOMAINS, CLAUDE_REJECT_DOMAINS,
+    CLAUDE_TELEMETRY_HOSTS, KNOWN_LOCAL_PROXY_PORTS, SHELL_SPLIT_PORT, SINGBOX_STATS_PORT,
+    split_port,
 };
 use crate::parser::{is_anthropic_host, is_private_or_local_host, resolves_to_private};
 use crate::storage::{
     allocate_ephemeral_port, atomic_write, atomic_write_fast, ensure_hub_dirs, hub_root,
     is_port_listening, is_reserved_local_port, singbox_bin_path, singbox_config_path,
-    singbox_log_path, singbox_pid_path, singbox_sandbox_profile_path,
+    singbox_log_path, singbox_pid_path, singbox_sandbox_profile_path, singbox_stats_secret_path,
 };
 use crate::sys_fast::{self, file_stamp, FileStamp};
 
@@ -1112,6 +1114,62 @@ pub(crate) fn without_split(mut cfg: Value) -> Value {
     cfg
 }
 
+/// Deterministic per-install 32-hex secret for the host `sing-box` loopback Clash API stats
+/// endpoint (`127.0.0.1:29090`), persisted in `0600` so `is_live_config_in_sync` stays stable.
+pub fn singbox_stats_secret() -> String {
+    let path = singbox_stats_secret_path();
+    if let Ok(raw) = fs::read_to_string(&path) {
+        let trimmed = raw.trim();
+        if trimmed.len() >= 16 && trimmed.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return trimmed.to_string();
+        }
+    }
+    static FALLBACK_SECRET: OnceLock<String> = OnceLock::new();
+    let fresh = FALLBACK_SECRET
+        .get_or_init(|| Uuid::new_v4().simple().to_string())
+        .clone();
+    let _ = ensure_hub_dirs();
+    if atomic_write(&path, fresh.as_bytes(), 0o600).is_ok() {
+        return fresh;
+    }
+    fresh
+}
+
+/// Extract `(port, secret)` from an `experimental.clash_api` block if and only if it satisfies
+/// strict loopback-only, secret-protected, zero-UI security invariants.
+pub fn parse_verified_clash_api(exp: &Value) -> Option<(u16, String)> {
+    let exp_obj = exp.as_object()?;
+    if exp_obj.len() != 1 {
+        return None;
+    }
+    let ca = exp_obj.get("clash_api")?.as_object()?;
+    if !ca
+        .keys()
+        .all(|k| ["external_controller", "secret"].contains(&k.as_str()))
+    {
+        return None;
+    }
+    let ctrl = ca.get("external_controller")?.as_str()?;
+    let port_str = ctrl.strip_prefix("127.0.0.1:")?;
+    let port = port_str.parse::<u16>().ok()?;
+    if port == 0 || KNOWN_LOCAL_PROXY_PORTS.contains(&port) {
+        return None;
+    }
+    let secret = ca.get("secret")?.as_str()?;
+    if secret.len() < 16 || !secret.chars().all(|c| c.is_ascii_graphic()) {
+        return None;
+    }
+    Some((port, secret.to_string()))
+}
+
+/// Read the active host `sing-box` stats API `(port, secret)` from live `config.json`.
+pub fn live_singbox_stats_endpoint() -> Option<(u16, String)> {
+    let raw = fs::read_to_string(singbox_config_path()).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let exp = val.get("experimental")?;
+    parse_verified_clash_api(exp)
+}
+
 /// Build strict fail-closed multi-inbound -> multi-outbound sing-box config.
 /// Zero `direct` outbound; sniff enabled; all 43 TELEMETRY_DOMAINS rejected; conditioned catch-all reject.
 /// Any listen-port collision or reserved port is a hard error (never silently skipped).
@@ -1494,8 +1552,15 @@ fn build_multi_account_config_parts(
         }
     }
 
+    let stats_secret = singbox_stats_secret();
     let cfg = json!({
         "log": log_obj,
+        "experimental": {
+            "clash_api": {
+                "external_controller": format!("127.0.0.1:{SINGBOX_STATS_PORT}"),
+                "secret": stats_secret
+            }
+        },
         "inbounds": inbounds,
         "outbounds": outbounds,
         "route": {
@@ -1598,6 +1663,11 @@ pub fn extract_singbox_sandbox_spec(cfg: &Value) -> SingboxSandboxSpec {
                     spec.listen_ports.insert(port as u16);
                 }
             }
+        }
+    }
+    if let Some(exp) = cfg.get("experimental") {
+        if let Some((stats_port, _)) = parse_verified_clash_api(exp) {
+            spec.listen_ports.insert(stats_port);
         }
     }
     if let Some(outbounds) = cfg.get("outbounds").and_then(|v| v.as_array()) {
@@ -2027,16 +2097,19 @@ fn is_exact_catchall_reject(r: &Value) -> bool {
     *r == json!({ "network": ["tcp", "udp"], "action": "reject" })
 }
 
-/// Top-level: only `log` / `inbounds` / `outbounds` / `route` (no dns, experimental, endpoints,
-/// clash_api ...), and `route` may contain nothing but `rules` (no `final`, `auto_detect_interface`,
-/// rule sets ...).
-fn verify_top_level_shape(config: &Value) -> Option<&Vec<Value>> {
+/// Top-level: only `log` / `inbounds` / `outbounds` / `route`, plus optional tightly locked
+/// `experimental.clash_api` (loopback-only `127.0.0.1:<port>` + secret >= 16 chars, no external_ui).
+/// `route` may contain nothing but `rules` (no `final`, `auto_detect_interface`, rule sets ...).
+fn verify_top_level_shape(config: &Value, allow_clash_api: bool) -> Option<&Vec<Value>> {
     let root = config.as_object()?;
-    if !root
-        .keys()
-        .all(|k| ["log", "inbounds", "outbounds", "route"].contains(&k.as_str()))
-    {
+    if !root.keys().all(|k| {
+        ["log", "inbounds", "outbounds", "route"].contains(&k.as_str())
+            || (allow_clash_api && k == "experimental")
+    }) {
         return None;
+    }
+    if let Some(exp) = root.get("experimental") {
+        parse_verified_clash_api(exp)?;
     }
     let route = root.get("route")?.as_object()?;
     if route.len() != 1 {
@@ -2050,7 +2123,7 @@ fn verify_top_level_shape(config: &Value) -> Option<&Vec<Value>> {
 }
 
 pub fn verify_standby_fail_closed(config: &Value) -> bool {
-    let Some(rules) = verify_top_level_shape(config) else {
+    let Some(rules) = verify_top_level_shape(config, false) else {
         return false;
     };
     let inbounds_empty = config
@@ -2125,9 +2198,14 @@ pub fn build_single_node_probe_config(node: &ProxyNode, port: u16) -> Result<Val
 
 /// Strict whitelist verification of a live / probe sing-box config. Any deviation => `false`.
 pub fn verify_fail_closed(config: &Value) -> bool {
-    let Some(rules) = verify_top_level_shape(config) else {
+    let Some(rules) = verify_top_level_shape(config, true) else {
         return false;
     };
+
+    let stats_port = config
+        .get("experimental")
+        .and_then(parse_verified_clash_api)
+        .map(|(p, _)| p);
 
     // ---- inbounds: loopback-only `mixed`, unique tags, never on a well-known local proxy port
     let Some(inbounds) = config.get("inbounds").and_then(|v| v.as_array()) else {
@@ -2155,7 +2233,10 @@ pub fn verify_fail_closed(config: &Value) -> bool {
         let Some(port) = obj.get("listen_port").and_then(|v| v.as_u64()) else {
             return false;
         };
-        if !(1..=65535).contains(&port) || KNOWN_LOCAL_PROXY_PORTS.contains(&(port as u16)) {
+        if !(1..=65535).contains(&port)
+            || KNOWN_LOCAL_PROXY_PORTS.contains(&(port as u16))
+            || stats_port == Some(port as u16)
+        {
             return false;
         }
         let tag = obj.get("tag").and_then(|v| v.as_str()).unwrap_or("");
@@ -5407,6 +5488,10 @@ mod tests {
         let mutations: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
             ("dns top-level", Box::new(|c| c["dns"] = json!({"servers": []}))),
             ("experimental", Box::new(|c| c["experimental"] = json!({}))),
+            ("clash_api non-loopback", Box::new(|c| c["experimental"] = json!({"clash_api": {"external_controller": "0.0.0.0:29090", "secret": "0123456789abcdef"}}))),
+            ("clash_api weak secret", Box::new(|c| c["experimental"] = json!({"clash_api": {"external_controller": "127.0.0.1:29090", "secret": "short"}}))),
+            ("clash_api external_ui", Box::new(|c| c["experimental"] = json!({"clash_api": {"external_controller": "127.0.0.1:29090", "secret": "0123456789abcdef", "external_ui": "ui"}}))),
+            ("clash_api port 7890", Box::new(|c| c["experimental"] = json!({"clash_api": {"external_controller": "127.0.0.1:7890", "secret": "0123456789abcdef"}}))),
             ("route.final", Box::new(|c| c["route"]["final"] = json!("node-x"))),
             ("route.auto_detect", Box::new(|c| c["route"]["auto_detect_interface"] = json!(true))),
             ("urltest outbound", Box::new(|c| c["outbounds"].as_array_mut().unwrap().push(json!({"type":"urltest","tag":"u","outbounds":["x"]})))),

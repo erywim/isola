@@ -1,0 +1,1482 @@
+//! Per-node, per-exit-IP, and per-hardware-slot traffic accounting backed by `sing-box`'s
+//! loopback-only, secret-protected `experimental.clash_api` (`/connections`).
+
+use chrono::{Local, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::net::IpAddr;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use crate::hardware_slots::read_slot_egress_stats_endpoint;
+use crate::models::{AppState, ProxyNode};
+use crate::parser::is_private_or_local_host;
+use crate::singbox::live_singbox_stats_endpoint;
+use crate::storage::{atomic_write_fast, ensure_hub_dirs, traffic_stats_path};
+
+const TRAFFIC_STORE_VERSION: u32 = 1;
+const FLUSH_INTERVAL: Duration = Duration::from_secs(15);
+const MAX_DAILY_HISTORY_DAYS: i64 = 90;
+const SNAPSHOT_HISTORY_DAYS: i64 = 30;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficCounters {
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+}
+
+impl TrafficCounters {
+    pub fn total(&self) -> u64 {
+        self.upload_bytes.saturating_add(self.download_bytes)
+    }
+
+    pub fn add(&mut self, up: u64, down: u64) {
+        self.upload_bytes = self.upload_bytes.saturating_add(up);
+        self.download_bytes = self.download_bytes.saturating_add(down);
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.upload_bytes == 0 && self.download_bytes == 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveTrafficRate {
+    pub upload_bps: u64,
+    pub download_bps: u64,
+    pub active_connections: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyTrafficPoint {
+    pub date: String,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+}
+
+fn prune_daily_map(daily: &mut BTreeMap<String, TrafficCounters>, today_date: &str, keep_days: i64) {
+    let Ok(today) = NaiveDate::parse_from_str(today_date, "%Y-%m-%d") else {
+        return;
+    };
+    let cutoff = (today - chrono::Duration::days(keep_days.saturating_sub(1)))
+        .format("%Y-%m-%d")
+        .to_string();
+    daily.retain(|d, c| d.as_str() >= cutoff.as_str() && !c.is_zero());
+}
+
+fn daily_map_to_points(
+    daily: &BTreeMap<String, TrafficCounters>,
+    today_date: &str,
+    window_days: i64,
+) -> Vec<DailyTrafficPoint> {
+    let cutoff = NaiveDate::parse_from_str(today_date, "%Y-%m-%d")
+        .ok()
+        .map(|today| {
+            (today - chrono::Duration::days(window_days.saturating_sub(1)))
+                .format("%Y-%m-%d")
+                .to_string()
+        });
+    daily
+        .iter()
+        .filter(|(d, c)| {
+            !c.is_zero()
+                && cutoff
+                    .as_deref()
+                    .map(|cut| d.as_str() >= cut)
+                    .unwrap_or(true)
+        })
+        .map(|(d, c)| DailyTrafficPoint {
+            date: d.clone(),
+            upload_bytes: c.upload_bytes,
+            download_bytes: c.download_bytes,
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IpTrafficEntry {
+    pub ip: String,
+    #[serde(default)]
+    pub country: Option<String>,
+    #[serde(default)]
+    pub city: Option<String>,
+    pub total: TrafficCounters,
+    pub today: TrafficCounters,
+    #[serde(default)]
+    pub today_date: String,
+    #[serde(default)]
+    pub daily: BTreeMap<String, TrafficCounters>,
+    #[serde(default)]
+    pub last_seen_at: i64,
+}
+
+impl IpTrafficEntry {
+    fn backfill_daily_if_needed(&mut self) {
+        if !self.today_date.is_empty()
+            && !self.today.is_zero()
+            && !self.daily.contains_key(&self.today_date)
+        {
+            self.daily.insert(self.today_date.clone(), self.today);
+        }
+    }
+
+    fn rollover_if_needed(&mut self, today_date: &str) {
+        self.backfill_daily_if_needed();
+        if self.today_date != today_date {
+            self.today = TrafficCounters::default();
+            self.today_date = today_date.to_string();
+        }
+        prune_daily_map(&mut self.daily, today_date, MAX_DAILY_HISTORY_DAYS);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeTrafficEntry {
+    pub node_id: String,
+    #[serde(default)]
+    pub node_name: String,
+    pub total: TrafficCounters,
+    pub today: TrafficCounters,
+    #[serde(default)]
+    pub today_date: String,
+    /// Per-day local calendar history (`YYYY-MM-DD` -> upload/download bytes), pruned to 90 days.
+    #[serde(default)]
+    pub daily: BTreeMap<String, TrafficCounters>,
+    /// Per-exit-IP history observed through this node (supports rotating/replaced exit IPs).
+    #[serde(default)]
+    pub by_ip: HashMap<String, IpTrafficEntry>,
+    /// Subset of this node's traffic generated by Docker hardware isolation slots.
+    #[serde(default)]
+    pub hardware_slot_total: TrafficCounters,
+    #[serde(default)]
+    pub hardware_slot_today: TrafficCounters,
+    #[serde(default)]
+    pub last_active_at: i64,
+}
+
+impl NodeTrafficEntry {
+    fn backfill_daily_if_needed(&mut self) {
+        if !self.today_date.is_empty()
+            && !self.today.is_zero()
+            && !self.daily.contains_key(&self.today_date)
+        {
+            self.daily.insert(self.today_date.clone(), self.today);
+        }
+    }
+
+    fn rollover_if_needed(&mut self, today_date: &str) {
+        self.backfill_daily_if_needed();
+        if self.today_date != today_date {
+            self.today = TrafficCounters::default();
+            self.hardware_slot_today = TrafficCounters::default();
+            self.today_date = today_date.to_string();
+        }
+        prune_daily_map(&mut self.daily, today_date, MAX_DAILY_HISTORY_DAYS);
+        for ip_entry in self.by_ip.values_mut() {
+            ip_entry.rollover_if_needed(today_date);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficStoreData {
+    #[serde(default = "default_store_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub nodes: HashMap<String, NodeTrafficEntry>,
+    /// Global per-exit-IP totals aggregated across all nodes (retained even if a node is re-imported).
+    #[serde(default)]
+    pub ips: HashMap<String, IpTrafficEntry>,
+}
+
+fn default_store_version() -> u32 {
+    TRAFFIC_STORE_VERSION
+}
+
+impl Default for TrafficStoreData {
+    fn default() -> Self {
+        Self {
+            version: TRAFFIC_STORE_VERSION,
+            updated_at: 0,
+            nodes: HashMap::new(),
+            ips: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeTrafficView {
+    pub node_id: String,
+    pub node_name: String,
+    pub total: TrafficCounters,
+    pub today: TrafficCounters,
+    pub live: LiveTrafficRate,
+    pub hardware_slot_total: TrafficCounters,
+    pub hardware_slot_today: TrafficCounters,
+    pub daily: Vec<DailyTrafficPoint>,
+    pub by_ip: Vec<IpTrafficEntry>,
+    pub last_active_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct IpTrafficView {
+    pub ip: String,
+    pub country: Option<String>,
+    pub city: Option<String>,
+    pub node_names: Vec<String>,
+    pub total: TrafficCounters,
+    pub today: TrafficCounters,
+    pub live: LiveTrafficRate,
+    pub daily: Vec<DailyTrafficPoint>,
+    pub last_seen_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficSnapshot {
+    pub today_date: String,
+    pub collector_connected: bool,
+    pub active_slot_collectors: usize,
+    pub grand_total: TrafficCounters,
+    pub grand_today: TrafficCounters,
+    pub grand_live: LiveTrafficRate,
+    pub daily: Vec<DailyTrafficPoint>,
+    pub nodes: HashMap<String, NodeTrafficView>,
+    pub ips: Vec<IpTrafficView>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClashConnectionsSnapshot {
+    #[serde(default)]
+    pub upload_total: u64,
+    #[serde(default)]
+    pub download_total: u64,
+    #[serde(default)]
+    pub connections: Vec<ClashConnectionItem>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClashConnectionItem {
+    pub id: String,
+    #[serde(default)]
+    pub upload: u64,
+    #[serde(default)]
+    pub download: u64,
+    #[serde(default)]
+    pub chains: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PrevConnState {
+    node_id: Option<String>,
+    upload: u64,
+    download: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SourceIngestDelta {
+    pub node_deltas: HashMap<String, TrafficCounters>,
+    pub active_conns: HashMap<String, usize>,
+}
+
+/// Stateful per-`sing-box`-instance connection tracker with closing-tail residual reconciliation.
+#[derive(Debug, Default)]
+pub struct SourceConnectionTracker {
+    initialized: bool,
+    prev_upload_total: u64,
+    prev_download_total: u64,
+    prev_conns: HashMap<String, PrevConnState>,
+}
+
+impl SourceConnectionTracker {
+    pub fn reset(&mut self) {
+        self.initialized = false;
+        self.prev_upload_total = 0;
+        self.prev_download_total = 0;
+        self.prev_conns.clear();
+    }
+
+    pub fn ingest_snapshot<F>(
+        &mut self,
+        snap: &ClashConnectionsSnapshot,
+        mut map_chains: F,
+    ) -> SourceIngestDelta
+    where
+        F: FnMut(&[String]) -> Option<String>,
+    {
+        let mut out = SourceIngestDelta::default();
+
+        // Detect sing-box restart / reload (monotonic totals went backwards)
+        if self.initialized
+            && (snap.upload_total < self.prev_upload_total
+                || snap.download_total < self.prev_download_total)
+        {
+            self.prev_upload_total = 0;
+            self.prev_download_total = 0;
+            self.prev_conns.clear();
+        }
+
+        // First attach after app boot: seed existing connection offsets so we don't double-count
+        // bytes that were already persisted before Isola restarted.
+        if !self.initialized {
+            self.initialized = true;
+            self.prev_upload_total = snap.upload_total;
+            self.prev_download_total = snap.download_total;
+            self.prev_conns.clear();
+            for conn in &snap.connections {
+                let mapped = map_chains(&conn.chains);
+                if let Some(ref nid) = mapped {
+                    *out.active_conns.entry(nid.clone()).or_insert(0) += 1;
+                }
+                self.prev_conns.insert(
+                    conn.id.clone(),
+                    PrevConnState {
+                        node_id: mapped,
+                        upload: conn.upload,
+                        download: conn.download,
+                    },
+                );
+            }
+            return out;
+        }
+
+        let global_up_delta = snap.upload_total.saturating_sub(self.prev_upload_total);
+        let global_down_delta = snap.download_total.saturating_sub(self.prev_download_total);
+
+        let mut next_conns: HashMap<String, PrevConnState> =
+            HashMap::with_capacity(snap.connections.len());
+        let mut tracked_up_delta: u64 = 0;
+        let mut tracked_down_delta: u64 = 0;
+
+        for conn in &snap.connections {
+            let mapped = map_chains(&conn.chains);
+            let (du, dd) = match self.prev_conns.get(&conn.id) {
+                Some(prev) => (
+                    conn.upload.saturating_sub(prev.upload),
+                    conn.download.saturating_sub(prev.download),
+                ),
+                None => (conn.upload, conn.download),
+            };
+            tracked_up_delta = tracked_up_delta.saturating_add(du);
+            tracked_down_delta = tracked_down_delta.saturating_add(dd);
+
+            if let Some(ref nid) = mapped {
+                *out.active_conns.entry(nid.clone()).or_insert(0) += 1;
+                if du > 0 || dd > 0 {
+                    out.node_deltas.entry(nid.clone()).or_default().add(du, dd);
+                }
+            }
+
+            next_conns.insert(
+                conn.id.clone(),
+                PrevConnState {
+                    node_id: mapped,
+                    upload: conn.upload,
+                    download: conn.download,
+                },
+            );
+        }
+
+        // Reconcile closing-tail bytes from connections that closed between ticks:
+        // Only attribute residuals when EVERY disappeared connection mapped to a tracked node
+        // (never attribute mixed `normal-clash` / `out-slot-lan` residuals to a residential node).
+        let rem_up = global_up_delta.saturating_sub(tracked_up_delta);
+        let rem_down = global_down_delta.saturating_sub(tracked_down_delta);
+        if rem_up > 0 || rem_down > 0 {
+            let mut disappeared_nodes: HashMap<String, usize> = HashMap::new();
+            let mut any_non_node_disappeared = false;
+            let mut total_disappeared_tracked: usize = 0;
+
+            for (id, prev) in &self.prev_conns {
+                if !next_conns.contains_key(id) {
+                    match &prev.node_id {
+                        Some(nid) => {
+                            *disappeared_nodes.entry(nid.clone()).or_insert(0) += 1;
+                            total_disappeared_tracked += 1;
+                        }
+                        None => {
+                            any_non_node_disappeared = true;
+                        }
+                    }
+                }
+            }
+
+            if !any_non_node_disappeared && total_disappeared_tracked > 0 {
+                if disappeared_nodes.len() == 1 {
+                    if let Some((nid, _)) = disappeared_nodes.into_iter().next() {
+                        out.node_deltas.entry(nid).or_default().add(rem_up, rem_down);
+                    }
+                } else {
+                    // Split proportionally by closed connection count; give rounding remainder to first node.
+                    let mut items: Vec<(String, usize)> = disappeared_nodes.into_iter().collect();
+                    items.sort_by(|a, b| a.0.cmp(&b.0));
+                    let denom = total_disappeared_tracked as u64;
+                    let mut alloc_up: u64 = 0;
+                    let mut alloc_down: u64 = 0;
+                    for (idx, (nid, count)) in items.iter().enumerate() {
+                        let is_last = idx + 1 == items.len();
+                        let share_up = if is_last {
+                            rem_up.saturating_sub(alloc_up)
+                        } else {
+                            (rem_up.saturating_mul(*count as u64)) / denom
+                        };
+                        let share_down = if is_last {
+                            rem_down.saturating_sub(alloc_down)
+                        } else {
+                            (rem_down.saturating_mul(*count as u64)) / denom
+                        };
+                        alloc_up = alloc_up.saturating_add(share_up);
+                        alloc_down = alloc_down.saturating_add(share_down);
+                        out.node_deltas
+                            .entry(nid.clone())
+                            .or_default()
+                            .add(share_up, share_down);
+                    }
+                }
+            }
+        }
+
+        self.prev_conns = next_conns;
+        self.prev_upload_total = snap.upload_total;
+        self.prev_download_total = snap.download_total;
+        out
+    }
+}
+
+/// Extract `<node_id>` from a host `sing-box` connection's `chains`, skipping `-jump` and `normal-clash`.
+pub fn extract_node_id_from_chains(chains: &[String]) -> Option<String> {
+    chains.iter().find_map(|c| {
+        if !c.ends_with("-jump") {
+            c.strip_prefix("node-").map(str::to_string)
+        } else {
+            None
+        }
+    })
+}
+
+/// Whether a hardware-slot egress `sing-box` connection traversed the residential proxy (`node-exit`)
+/// rather than the internal host-Magpie LAN reverse tunnel (`out-slot-lan`).
+pub fn is_slot_egress_chain(chains: &[String]) -> bool {
+    chains.iter().any(|c| c == "node-exit")
+}
+
+fn current_local_date() -> String {
+    Local::now().format("%Y-%m-%d").to_string()
+}
+
+fn resolve_node_ip_meta(node: &ProxyNode) -> (Option<String>, Option<String>, Option<String>) {
+    let probe_ip = node
+        .last_probe
+        .as_ref()
+        .and_then(|p| p.exit_ip.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let country = node
+        .last_probe
+        .as_ref()
+        .and_then(|p| p.country.clone())
+        .filter(|s| !s.trim().is_empty());
+    let city = node
+        .last_probe
+        .as_ref()
+        .and_then(|p| p.city.clone())
+        .filter(|s| !s.trim().is_empty());
+
+    let ip = probe_ip.or_else(|| {
+        let srv = node.server.trim().trim_start_matches('[').trim_end_matches(']');
+        if srv.parse::<IpAddr>().is_ok() && !is_private_or_local_host(srv) {
+            Some(srv.to_string())
+        } else {
+            None
+        }
+    });
+    (ip, country, city)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrafficResetScope {
+    All,
+    Today,
+    Node(String),
+    Ip(String),
+}
+
+struct TrafficRuntime {
+    store: TrafficStoreData,
+    dirty: bool,
+    last_flush_at: Instant,
+    host_tracker: SourceConnectionTracker,
+    slot_trackers: HashMap<String, SourceConnectionTracker>,
+    collector_connected: bool,
+    active_slot_collectors: usize,
+    live_by_node: HashMap<String, LiveTrafficRate>,
+    live_by_ip: HashMap<String, LiveTrafficRate>,
+    last_tick_at: Option<Instant>,
+    last_emit_sig: (u64, u64, u64, u64, usize, bool, usize),
+}
+
+pub struct TrafficTracker {
+    inner: Mutex<TrafficRuntime>,
+}
+
+impl Default for TrafficTracker {
+    fn default() -> Self {
+        Self::load_or_default()
+    }
+}
+
+impl TrafficTracker {
+    pub fn load_or_default() -> Self {
+        let path = traffic_stats_path();
+        let store = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<TrafficStoreData>(&raw).ok())
+            .unwrap_or_default();
+        Self {
+            inner: Mutex::new(TrafficRuntime {
+                store,
+                dirty: false,
+                last_flush_at: Instant::now(),
+                host_tracker: SourceConnectionTracker::default(),
+                slot_trackers: HashMap::new(),
+                collector_connected: false,
+                active_slot_collectors: 0,
+                live_by_node: HashMap::new(),
+                live_by_ip: HashMap::new(),
+                last_tick_at: None,
+                last_emit_sig: (0, 0, 0, 0, 0, false, 0),
+            }),
+        }
+    }
+
+    pub fn from_store_for_test(store: TrafficStoreData) -> Self {
+        Self {
+            inner: Mutex::new(TrafficRuntime {
+                store,
+                dirty: false,
+                last_flush_at: Instant::now(),
+                host_tracker: SourceConnectionTracker::default(),
+                slot_trackers: HashMap::new(),
+                collector_connected: false,
+                active_slot_collectors: 0,
+                live_by_node: HashMap::new(),
+                live_by_ip: HashMap::new(),
+                last_tick_at: None,
+                last_emit_sig: (0, 0, 0, 0, 0, false, 0),
+            }),
+        }
+    }
+
+    fn apply_node_delta(
+        store: &mut TrafficStoreData,
+        today_date: &str,
+        now_ts: i64,
+        node_id: &str,
+        node_opt: Option<&ProxyNode>,
+        delta: TrafficCounters,
+        from_hardware_slot: bool,
+    ) {
+        if delta.is_zero() {
+            return;
+        }
+        let node_name = node_opt
+            .map(|n| n.name.clone())
+            .unwrap_or_else(|| node_id.to_string());
+        let (ip_opt, country, city) = node_opt
+            .map(resolve_node_ip_meta)
+            .unwrap_or((None, None, None));
+
+        let entry = store
+            .nodes
+            .entry(node_id.to_string())
+            .or_insert_with(|| NodeTrafficEntry {
+                node_id: node_id.to_string(),
+                node_name: node_name.clone(),
+                today_date: today_date.to_string(),
+                ..Default::default()
+            });
+        entry.rollover_if_needed(today_date);
+        if !node_name.is_empty() {
+            entry.node_name = node_name;
+        }
+        entry.total.add(delta.upload_bytes, delta.download_bytes);
+        entry.today.add(delta.upload_bytes, delta.download_bytes);
+        entry
+            .daily
+            .entry(today_date.to_string())
+            .or_default()
+            .add(delta.upload_bytes, delta.download_bytes);
+        if from_hardware_slot {
+            entry
+                .hardware_slot_total
+                .add(delta.upload_bytes, delta.download_bytes);
+            entry
+                .hardware_slot_today
+                .add(delta.upload_bytes, delta.download_bytes);
+        }
+        entry.last_active_at = now_ts;
+
+        if let Some(ip) = ip_opt {
+            let per_node_ip = entry
+                .by_ip
+                .entry(ip.clone())
+                .or_insert_with(|| IpTrafficEntry {
+                    ip: ip.clone(),
+                    country: country.clone(),
+                    city: city.clone(),
+                    today_date: today_date.to_string(),
+                    ..Default::default()
+                });
+            per_node_ip.rollover_if_needed(today_date);
+            if country.is_some() {
+                per_node_ip.country = country.clone();
+            }
+            if city.is_some() {
+                per_node_ip.city = city.clone();
+            }
+            per_node_ip.total.add(delta.upload_bytes, delta.download_bytes);
+            per_node_ip.today.add(delta.upload_bytes, delta.download_bytes);
+            per_node_ip
+                .daily
+                .entry(today_date.to_string())
+                .or_default()
+                .add(delta.upload_bytes, delta.download_bytes);
+            per_node_ip.last_seen_at = now_ts;
+
+            let global_ip = store
+                .ips
+                .entry(ip.clone())
+                .or_insert_with(|| IpTrafficEntry {
+                    ip,
+                    country: country.clone(),
+                    city: city.clone(),
+                    today_date: today_date.to_string(),
+                    ..Default::default()
+                });
+            global_ip.rollover_if_needed(today_date);
+            if country.is_some() {
+                global_ip.country = country;
+            }
+            if city.is_some() {
+                global_ip.city = city;
+            }
+            global_ip.total.add(delta.upload_bytes, delta.download_bytes);
+            global_ip.today.add(delta.upload_bytes, delta.download_bytes);
+            global_ip
+                .daily
+                .entry(today_date.to_string())
+                .or_default()
+                .add(delta.upload_bytes, delta.download_bytes);
+            global_ip.last_seen_at = now_ts;
+        }
+        store.updated_at = now_ts;
+    }
+
+    /// Record polled snapshots (host + zero or more hardware slots) into the persistent store.
+    /// Pure/deterministic for unit testing and called by `poll_once`.
+    pub fn record_polled_snapshots(
+        &self,
+        state: &AppState,
+        today_date: &str,
+        now_ts: i64,
+        now_inst: Instant,
+        host_snap: Option<&ClashConnectionsSnapshot>,
+        slot_snaps: &[(String, String, Option<ClashConnectionsSnapshot>)],
+    ) -> (bool, TrafficSnapshot) {
+        let node_map: HashMap<&str, &ProxyNode> =
+            state.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+
+        let mut rt = match self.inner.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+
+        let elapsed_secs = rt
+            .last_tick_at
+            .map(|prev| now_inst.saturating_duration_since(prev).as_secs_f64().max(0.25))
+            .unwrap_or(1.0);
+        rt.last_tick_at = Some(now_inst);
+
+        let mut tick_node_deltas: HashMap<String, TrafficCounters> = HashMap::new();
+        let mut tick_active_conns: HashMap<String, usize> = HashMap::new();
+        let mut any_bytes_added = false;
+
+        // 1. Host sing-box
+        if let Some(snap) = host_snap {
+            rt.collector_connected = true;
+            let delta = rt.host_tracker.ingest_snapshot(snap, extract_node_id_from_chains);
+            for (nid, cnt) in delta.active_conns {
+                *tick_active_conns.entry(nid).or_insert(0) += cnt;
+            }
+            for (nid, bytes) in delta.node_deltas {
+                if !bytes.is_zero() {
+                    any_bytes_added = true;
+                    Self::apply_node_delta(
+                        &mut rt.store,
+                        today_date,
+                        now_ts,
+                        &nid,
+                        node_map.get(nid.as_str()).copied(),
+                        bytes,
+                        false,
+                    );
+                    tick_node_deltas
+                        .entry(nid)
+                        .or_default()
+                        .add(bytes.upload_bytes, bytes.download_bytes);
+                }
+            }
+        } else {
+            rt.collector_connected = false;
+            rt.host_tracker.reset();
+        }
+
+        // 2. Hardware slot egress containers (each mapped to its bound `node_id`)
+        let active_slot_ids: HashSet<&str> = slot_snaps.iter().map(|(sid, _, _)| sid.as_str()).collect();
+        rt.slot_trackers
+            .retain(|sid, _| active_slot_ids.contains(sid.as_str()));
+
+        let mut connected_slots = 0usize;
+        for (slot_id, bound_node_id, snap_opt) in slot_snaps {
+            if let Some(snap) = snap_opt {
+                connected_slots += 1;
+                let tracker = rt.slot_trackers.entry(slot_id.clone()).or_default();
+                let nid_owned = bound_node_id.clone();
+                let delta = tracker.ingest_snapshot(snap, |chains| {
+                    if is_slot_egress_chain(chains) {
+                        Some(nid_owned.clone())
+                    } else {
+                        None
+                    }
+                });
+                for (nid, cnt) in delta.active_conns {
+                    *tick_active_conns.entry(nid).or_insert(0) += cnt;
+                }
+                for (nid, bytes) in delta.node_deltas {
+                    if !bytes.is_zero() {
+                        any_bytes_added = true;
+                        Self::apply_node_delta(
+                            &mut rt.store,
+                            today_date,
+                            now_ts,
+                            &nid,
+                            node_map.get(nid.as_str()).copied(),
+                            bytes,
+                            true,
+                        );
+                        tick_node_deltas
+                            .entry(nid)
+                            .or_default()
+                            .add(bytes.upload_bytes, bytes.download_bytes);
+                    }
+                }
+            } else if let Some(tracker) = rt.slot_trackers.get_mut(slot_id) {
+                tracker.reset();
+            }
+        }
+        rt.active_slot_collectors = connected_slots;
+
+        // 3. Recompute instantaneous live rates per node and per exit IP
+        let mut live_by_node: HashMap<String, LiveTrafficRate> = HashMap::new();
+        let mut live_by_ip: HashMap<String, LiveTrafficRate> = HashMap::new();
+        let mut all_live_nodes: HashSet<&str> = HashSet::new();
+        for k in tick_node_deltas.keys() {
+            all_live_nodes.insert(k.as_str());
+        }
+        for k in tick_active_conns.keys() {
+            all_live_nodes.insert(k.as_str());
+        }
+        for nid in all_live_nodes {
+            let delta = tick_node_deltas.get(nid).copied().unwrap_or_default();
+            let conns = tick_active_conns.get(nid).copied().unwrap_or(0);
+            let up_bps = (delta.upload_bytes as f64 / elapsed_secs).round() as u64;
+            let down_bps = (delta.download_bytes as f64 / elapsed_secs).round() as u64;
+            let rate = LiveTrafficRate {
+                upload_bps: up_bps,
+                download_bps: down_bps,
+                active_connections: conns,
+            };
+            live_by_node.insert(nid.to_string(), rate);
+            if let Some(node) = node_map.get(nid) {
+                let (ip_opt, _, _) = resolve_node_ip_meta(node);
+                if let Some(ip) = ip_opt {
+                    let ip_rate = live_by_ip.entry(ip).or_default();
+                    ip_rate.upload_bps = ip_rate.upload_bps.saturating_add(up_bps);
+                    ip_rate.download_bps = ip_rate.download_bps.saturating_add(down_bps);
+                    ip_rate.active_connections += conns;
+                }
+            }
+        }
+        rt.live_by_node = live_by_node;
+        rt.live_by_ip = live_by_ip;
+
+        if any_bytes_added {
+            rt.dirty = true;
+        }
+
+        let flush_bytes = if rt.dirty && now_inst.saturating_duration_since(rt.last_flush_at) >= FLUSH_INTERVAL {
+            rt.dirty = false;
+            rt.last_flush_at = now_inst;
+            serde_json::to_vec_pretty(&rt.store).ok()
+        } else {
+            None
+        };
+
+        let snapshot = Self::build_snapshot_locked(&mut rt, state, today_date);
+        let sig = (
+            snapshot.grand_total.upload_bytes,
+            snapshot.grand_total.download_bytes,
+            snapshot.grand_live.upload_bps,
+            snapshot.grand_live.download_bps,
+            snapshot.grand_live.active_connections,
+            snapshot.collector_connected,
+            snapshot.active_slot_collectors,
+        );
+        let changed = sig != rt.last_emit_sig;
+        rt.last_emit_sig = sig;
+        drop(rt);
+
+        if let Some(bytes) = flush_bytes {
+            let _ = ensure_hub_dirs();
+            let _ = atomic_write_fast(&traffic_stats_path(), &bytes, 0o600);
+        }
+
+        (changed, snapshot)
+    }
+
+    fn build_snapshot_locked(
+        rt: &mut TrafficRuntime,
+        state: &AppState,
+        today_date: &str,
+    ) -> TrafficSnapshot {
+        for entry in rt.store.nodes.values_mut() {
+            entry.rollover_if_needed(today_date);
+        }
+        for ip_entry in rt.store.ips.values_mut() {
+            ip_entry.rollover_if_needed(today_date);
+        }
+
+        let mut ip_to_node_names: HashMap<String, Vec<String>> = HashMap::new();
+        for node in &state.nodes {
+            let (ip_opt, _, _) = resolve_node_ip_meta(node);
+            if let Some(ip) = ip_opt {
+                let names = ip_to_node_names.entry(ip).or_default();
+                if !names.contains(&node.name) {
+                    names.push(node.name.clone());
+                }
+            }
+        }
+        for entry in rt.store.nodes.values() {
+            for ip in entry.by_ip.keys() {
+                let names = ip_to_node_names.entry(ip.clone()).or_default();
+                if !entry.node_name.is_empty() && !names.contains(&entry.node_name) {
+                    names.push(entry.node_name.clone());
+                }
+            }
+        }
+
+        let mut grand_total = TrafficCounters::default();
+        let mut grand_today = TrafficCounters::default();
+        let mut grand_live = LiveTrafficRate::default();
+        let mut grand_daily_map: BTreeMap<String, TrafficCounters> = BTreeMap::new();
+
+        let mut nodes_out: HashMap<String, NodeTrafficView> = HashMap::new();
+        for entry in rt.store.nodes.values() {
+            grand_total.add(entry.total.upload_bytes, entry.total.download_bytes);
+            grand_today.add(entry.today.upload_bytes, entry.today.download_bytes);
+            for (date, c) in &entry.daily {
+                grand_daily_map
+                    .entry(date.clone())
+                    .or_default()
+                    .add(c.upload_bytes, c.download_bytes);
+            }
+            let live = rt
+                .live_by_node
+                .get(&entry.node_id)
+                .copied()
+                .unwrap_or_default();
+            let mut by_ip: Vec<IpTrafficEntry> = entry.by_ip.values().cloned().collect();
+            by_ip.sort_by(|a, b| {
+                b.total
+                    .total()
+                    .cmp(&a.total.total())
+                    .then_with(|| a.ip.cmp(&b.ip))
+            });
+            let node_name = state
+                .nodes
+                .iter()
+                .find(|n| n.id == entry.node_id)
+                .map(|n| n.name.clone())
+                .unwrap_or_else(|| entry.node_name.clone());
+            nodes_out.insert(
+                entry.node_id.clone(),
+                NodeTrafficView {
+                    node_id: entry.node_id.clone(),
+                    node_name,
+                    total: entry.total,
+                    today: entry.today,
+                    live,
+                    hardware_slot_total: entry.hardware_slot_total,
+                    hardware_slot_today: entry.hardware_slot_today,
+                    daily: daily_map_to_points(&entry.daily, today_date, SNAPSHOT_HISTORY_DAYS),
+                    by_ip,
+                    last_active_at: entry.last_active_at,
+                },
+            );
+        }
+
+        // Include live-only nodes that currently have open connections (0 bytes transferred yet)
+        for (nid, live) in &rt.live_by_node {
+            grand_live.upload_bps = grand_live.upload_bps.saturating_add(live.upload_bps);
+            grand_live.download_bps = grand_live.download_bps.saturating_add(live.download_bps);
+            grand_live.active_connections += live.active_connections;
+            nodes_out.entry(nid.clone()).or_insert_with(|| {
+                let node_name = state
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == *nid)
+                    .map(|n| n.name.clone())
+                    .unwrap_or_else(|| nid.clone());
+                NodeTrafficView {
+                    node_id: nid.clone(),
+                    node_name,
+                    live: *live,
+                    ..Default::default()
+                }
+            });
+        }
+
+        let mut ips_out: Vec<IpTrafficView> = rt
+            .store
+            .ips
+            .values()
+            .map(|e| IpTrafficView {
+                ip: e.ip.clone(),
+                country: e.country.clone(),
+                city: e.city.clone(),
+                node_names: ip_to_node_names.remove(&e.ip).unwrap_or_default(),
+                total: e.total,
+                today: e.today,
+                live: rt.live_by_ip.get(&e.ip).copied().unwrap_or_default(),
+                daily: daily_map_to_points(&e.daily, today_date, SNAPSHOT_HISTORY_DAYS),
+                last_seen_at: e.last_seen_at,
+            })
+            .collect();
+        ips_out.sort_by(|a, b| {
+            b.total
+                .total()
+                .cmp(&a.total.total())
+                .then_with(|| b.today.total().cmp(&a.today.total()))
+                .then_with(|| a.ip.cmp(&b.ip))
+        });
+
+        TrafficSnapshot {
+            today_date: today_date.to_string(),
+            collector_connected: rt.collector_connected,
+            active_slot_collectors: rt.active_slot_collectors,
+            grand_total,
+            grand_today,
+            grand_live,
+            daily: daily_map_to_points(&grand_daily_map, today_date, SNAPSHOT_HISTORY_DAYS),
+            nodes: nodes_out,
+            ips: ips_out,
+        }
+    }
+
+    pub fn snapshot(&self, state: &AppState) -> TrafficSnapshot {
+        let today = current_local_date();
+        let mut rt = match self.inner.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        Self::build_snapshot_locked(&mut rt, state, &today)
+    }
+
+    pub fn reset(&self, scope: TrafficResetScope, state: &AppState) -> Result<TrafficSnapshot, String> {
+        let today = current_local_date();
+        let now_ts = Utc::now().timestamp();
+        let (bytes, snap) = {
+            let mut rt = self.inner.lock().map_err(|e| e.to_string())?;
+            match scope {
+                TrafficResetScope::All => {
+                    rt.store = TrafficStoreData {
+                        version: TRAFFIC_STORE_VERSION,
+                        updated_at: now_ts,
+                        nodes: HashMap::new(),
+                        ips: HashMap::new(),
+                    };
+                }
+                TrafficResetScope::Today => {
+                    for entry in rt.store.nodes.values_mut() {
+                        entry.today = TrafficCounters::default();
+                        entry.hardware_slot_today = TrafficCounters::default();
+                        entry.today_date = today.clone();
+                        entry.daily.remove(&today);
+                        for ip_e in entry.by_ip.values_mut() {
+                            ip_e.today = TrafficCounters::default();
+                            ip_e.today_date = today.clone();
+                            ip_e.daily.remove(&today);
+                        }
+                    }
+                    for ip_e in rt.store.ips.values_mut() {
+                        ip_e.today = TrafficCounters::default();
+                        ip_e.today_date = today.clone();
+                        ip_e.daily.remove(&today);
+                    }
+                    rt.store.updated_at = now_ts;
+                }
+                TrafficResetScope::Node(ref node_id) => {
+                    if let Some(removed) = rt.store.nodes.remove(node_id) {
+                        for (ip, ip_stats) in removed.by_ip {
+                            if let Some(global_ip) = rt.store.ips.get_mut(&ip) {
+                                global_ip.total.upload_bytes = global_ip
+                                    .total
+                                    .upload_bytes
+                                    .saturating_sub(ip_stats.total.upload_bytes);
+                                global_ip.total.download_bytes = global_ip
+                                    .total
+                                    .download_bytes
+                                    .saturating_sub(ip_stats.total.download_bytes);
+                                if global_ip.today_date == ip_stats.today_date {
+                                    global_ip.today.upload_bytes = global_ip
+                                        .today
+                                        .upload_bytes
+                                        .saturating_sub(ip_stats.today.upload_bytes);
+                                    global_ip.today.download_bytes = global_ip
+                                        .today
+                                        .download_bytes
+                                        .saturating_sub(ip_stats.today.download_bytes);
+                                }
+                                for (date, dc) in &ip_stats.daily {
+                                    if let Some(g_dc) = global_ip.daily.get_mut(date) {
+                                        g_dc.upload_bytes =
+                                            g_dc.upload_bytes.saturating_sub(dc.upload_bytes);
+                                        g_dc.download_bytes =
+                                            g_dc.download_bytes.saturating_sub(dc.download_bytes);
+                                    }
+                                }
+                                global_ip.daily.retain(|_, c| !c.is_zero());
+                                if global_ip.total.is_zero() && global_ip.today.is_zero() {
+                                    rt.store.ips.remove(&ip);
+                                }
+                            }
+                        }
+                    }
+                    rt.store.updated_at = now_ts;
+                }
+                TrafficResetScope::Ip(ref ip) => {
+                    rt.store.ips.remove(ip);
+                    for entry in rt.store.nodes.values_mut() {
+                        entry.by_ip.remove(ip);
+                    }
+                    rt.store.updated_at = now_ts;
+                }
+            }
+            rt.dirty = false;
+            rt.last_flush_at = Instant::now();
+            let bytes = serde_json::to_vec_pretty(&rt.store)
+                .map_err(|e| format!("序列化流量统计失败: {e}"))?;
+            let snap = Self::build_snapshot_locked(&mut rt, state, &today);
+            (bytes, snap)
+        };
+        ensure_hub_dirs()?;
+        atomic_write_fast(&traffic_stats_path(), &bytes, 0o600)?;
+        Ok(snap)
+    }
+
+    pub fn flush_now(&self) {
+        let bytes = {
+            let Ok(mut rt) = self.inner.lock() else {
+                return;
+            };
+            if !rt.dirty {
+                return;
+            }
+            rt.dirty = false;
+            rt.last_flush_at = Instant::now();
+            serde_json::to_vec_pretty(&rt.store).ok()
+        };
+        if let Some(bytes) = bytes {
+            let _ = ensure_hub_dirs();
+            let _ = atomic_write_fast(&traffic_stats_path(), &bytes, 0o600);
+        }
+    }
+
+    /// Poll host `sing-box` + all enabled hardware slot egress containers concurrently over loopback.
+    pub async fn poll_once(
+        &self,
+        client: &reqwest::Client,
+        state: &AppState,
+    ) -> (bool, TrafficSnapshot) {
+        let host_ep = live_singbox_stats_endpoint();
+        let slot_eps: Vec<(String, String, u16, String)> = state
+            .hardware_slots
+            .iter()
+            .filter(|s| s.enabled)
+            .filter_map(|s| {
+                let node_id = s.node_id.clone()?;
+                let (port, secret) = read_slot_egress_stats_endpoint(s)?;
+                Some((s.id.clone(), node_id, port, secret))
+            })
+            .collect();
+
+        let host_fut = async {
+            if let Some((port, secret)) = host_ep {
+                fetch_connections_json(client, port, &secret).await
+            } else {
+                None
+            }
+        };
+
+        let slots_fut = async {
+            let mut handles = Vec::with_capacity(slot_eps.len());
+            for (slot_id, node_id, port, secret) in slot_eps {
+                let c = client.clone();
+                handles.push(tokio::spawn(async move {
+                    let snap = fetch_connections_json(&c, port, &secret).await;
+                    (slot_id, node_id, snap)
+                }));
+            }
+            let mut results = Vec::with_capacity(handles.len());
+            for h in handles {
+                if let Ok(item) = h.await {
+                    results.push(item);
+                }
+            }
+            results
+        };
+
+        let (host_snap, slot_snaps) = tokio::join!(host_fut, slots_fut);
+        let today = current_local_date();
+        let now_ts = Utc::now().timestamp();
+        self.record_polled_snapshots(
+            state,
+            &today,
+            now_ts,
+            Instant::now(),
+            host_snap.as_ref(),
+            &slot_snaps,
+        )
+    }
+}
+
+async fn fetch_connections_json(
+    client: &reqwest::Client,
+    port: u16,
+    secret: &str,
+) -> Option<ClashConnectionsSnapshot> {
+    let url = format!("http://127.0.0.1:{port}/connections");
+    let resp = client
+        .get(url)
+        .bearer_auth(secret)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<ClashConnectionsSnapshot>().await.ok()
+}
+
+pub fn build_loopback_stats_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_millis(400))
+        .timeout(Duration::from_millis(800))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{NodeProbeResult, Protocol};
+
+    fn sample_node(id: &str, name: &str, exit_ip: Option<&str>, country: Option<&str>) -> ProxyNode {
+        ProxyNode {
+            id: id.to_string(),
+            name: name.to_string(),
+            protocol: Protocol::Socks,
+            server: "198.51.100.10".to_string(),
+            server_port: 1080,
+            raw_link: "socks5://u:p@198.51.100.10:1080".to_string(),
+            outbound_json: serde_json::json!({}),
+            detour_enabled: true,
+            detour_host: "127.0.0.1".to_string(),
+            detour_port: 7897,
+            local_socks_enabled: true,
+            local_socks_port: Some(18081),
+            last_probe: exit_ip.map(|ip| NodeProbeResult {
+                ok: true,
+                exit_ip: Some(ip.to_string()),
+                country: country.map(str::to_string),
+                region: None,
+                city: Some("Los Angeles".to_string()),
+                org: None,
+                timezone: None,
+                api_ok: true,
+                api_status: Some(200),
+                api_latency_ms: Some(120),
+                telemetry_blocked: true,
+                net_coffee: None,
+                ip_report: None,
+                error: None,
+                checked_at: "2026-12-24T12:00:00Z".to_string(),
+            }),
+            created_at: "2026-12-24T12:00:00Z".to_string(),
+            updated_at: None,
+        }
+    }
+
+    #[test]
+    fn chain_extractors_skip_jump_split_and_slot_lan() {
+        assert_eq!(
+            extract_node_id_from_chains(&["node-abc-123".into()]),
+            Some("abc-123".into())
+        );
+        assert_eq!(
+            extract_node_id_from_chains(&["node-abc-123-jump".into(), "node-abc-123".into()]),
+            Some("abc-123".into())
+        );
+        assert_eq!(extract_node_id_from_chains(&["normal-clash".into()]), None);
+        assert!(is_slot_egress_chain(&["node-exit".into()]));
+        assert!(!is_slot_egress_chain(&["out-slot-lan".into()]));
+    }
+
+    #[test]
+    fn connection_tracker_reconciles_closing_tail_and_ignores_non_node_traffic() {
+        let mut tracker = SourceConnectionTracker::default();
+
+        // Tick 0 (initial attach): already-open connection is seeded without double counting
+        let s0 = ClashConnectionsSnapshot {
+            upload_total: 100,
+            download_total: 500,
+            connections: vec![ClashConnectionItem {
+                id: "c1".into(),
+                upload: 100,
+                download: 500,
+                chains: vec!["node-n1".into()],
+            }],
+        };
+        let d0 = tracker.ingest_snapshot(&s0, extract_node_id_from_chains);
+        assert!(d0.node_deltas.is_empty());
+        assert_eq!(d0.active_conns.get("n1"), Some(&1));
+
+        // Tick 1: c1 grows +82 up / +2163 down; normal-clash c2 opens +500/+1000 (must NOT count!)
+        let s1 = ClashConnectionsSnapshot {
+            upload_total: 682,
+            download_total: 3663,
+            connections: vec![
+                ClashConnectionItem {
+                    id: "c1".into(),
+                    upload: 182,
+                    download: 2663,
+                    chains: vec!["node-n1".into()],
+                },
+                ClashConnectionItem {
+                    id: "c2".into(),
+                    upload: 500,
+                    download: 1000,
+                    chains: vec!["normal-clash".into()],
+                },
+            ],
+        };
+        let d1 = tracker.ingest_snapshot(&s1, extract_node_id_from_chains);
+        assert_eq!(
+            d1.node_deltas.get("n1"),
+            Some(&TrafficCounters {
+                upload_bytes: 82,
+                download_bytes: 2163,
+            })
+        );
+        assert_eq!(d1.node_deltas.len(), 1);
+
+        // Tick 2: c1 writes +2048 final bytes and closes before poll; c2 stays open (+10/+20)
+        // Closing-tail reconciliation must attribute exact +2048 bytes to n1!
+        let s2 = ClashConnectionsSnapshot {
+            upload_total: 692,
+            download_total: 5731, // 3663 + 2048 + 20
+            connections: vec![ClashConnectionItem {
+                id: "c2".into(),
+                upload: 510,
+                download: 1020,
+                chains: vec!["normal-clash".into()],
+            }],
+        };
+        let d2 = tracker.ingest_snapshot(&s2, extract_node_id_from_chains);
+        assert_eq!(
+            d2.node_deltas.get("n1"),
+            Some(&TrafficCounters {
+                upload_bytes: 0,
+                download_bytes: 2048,
+            })
+        );
+
+        // Tick 3: sing-box restarts (totals drop back down) -> new conn counted from 0 cleanly
+        let s3 = ClashConnectionsSnapshot {
+            upload_total: 40,
+            download_total: 120,
+            connections: vec![ClashConnectionItem {
+                id: "c3".into(),
+                upload: 40,
+                download: 120,
+                chains: vec!["node-n1".into()],
+            }],
+        };
+        let d3 = tracker.ingest_snapshot(&s3, extract_node_id_from_chains);
+        assert_eq!(
+            d3.node_deltas.get("n1"),
+            Some(&TrafficCounters {
+                upload_bytes: 40,
+                download_bytes: 120,
+            })
+        );
+    }
+
+    #[test]
+    fn tracker_aggregates_host_and_hardware_slot_per_node_per_ip_and_rolls_over_day() {
+        let mut st = crate::storage::default_state();
+        st.nodes.push(sample_node("n1", "US 住宅 1", Some("203.0.113.10"), Some("US")));
+
+        let tracker = TrafficTracker::from_store_for_test(TrafficStoreData::default());
+        let t0 = Instant::now();
+
+        // Seed tick 0 (empty)
+        let empty = ClashConnectionsSnapshot {
+            upload_total: 0,
+            download_total: 0,
+            connections: vec![],
+        };
+        tracker.record_polled_snapshots(
+            &st,
+            "2026-12-24",
+            1700000000,
+            t0,
+            Some(&empty),
+            &[("slot-1".into(), "n1".into(), Some(empty.clone()))],
+        );
+
+        // Tick 1: host transfers 1000/5000 on n1; hardware slot transfers 200/800 on node-exit (and 9999 on out-slot-lan ignored!)
+        let host_s1 = ClashConnectionsSnapshot {
+            upload_total: 1000,
+            download_total: 5000,
+            connections: vec![ClashConnectionItem {
+                id: "h1".into(),
+                upload: 1000,
+                download: 5000,
+                chains: vec!["node-n1".into()],
+            }],
+        };
+        let slot_s1 = ClashConnectionsSnapshot {
+            upload_total: 10199,
+            download_total: 10799,
+            connections: vec![
+                ClashConnectionItem {
+                    id: "sl1".into(),
+                    upload: 200,
+                    download: 800,
+                    chains: vec!["node-exit".into()],
+                },
+                ClashConnectionItem {
+                    id: "lan1".into(),
+                    upload: 9999,
+                    download: 9999,
+                    chains: vec!["out-slot-lan".into()],
+                },
+            ],
+        };
+        let (changed, snap1) = tracker.record_polled_snapshots(
+            &st,
+            "2026-12-24",
+            1700000001,
+            t0 + Duration::from_secs(1),
+            Some(&host_s1),
+            &[("slot-1".into(), "n1".into(), Some(slot_s1))],
+        );
+        assert!(changed);
+        assert!(snap1.collector_connected);
+        assert_eq!(snap1.active_slot_collectors, 1);
+
+        let n1 = snap1.nodes.get("n1").expect("n1 traffic view");
+        assert_eq!(n1.total.upload_bytes, 1200);
+        assert_eq!(n1.total.download_bytes, 5800);
+        assert_eq!(n1.today.upload_bytes, 1200);
+        assert_eq!(n1.today.download_bytes, 5800);
+        assert_eq!(n1.hardware_slot_total.upload_bytes, 200);
+        assert_eq!(n1.hardware_slot_total.download_bytes, 800);
+        assert_eq!(n1.live.active_connections, 2);
+        assert_eq!(snap1.ips.len(), 1);
+        assert_eq!(snap1.ips[0].ip, "203.0.113.10");
+        assert_eq!(snap1.ips[0].total.download_bytes, 5800);
+
+        // Next day + exit IP changed on same node: today resets, total keeps accumulating, both IPs preserved!
+        st.nodes[0].last_probe.as_mut().unwrap().exit_ip = Some("203.0.113.20".into());
+        let host_s2 = ClashConnectionsSnapshot {
+            upload_total: 1300,
+            download_total: 5400,
+            connections: vec![ClashConnectionItem {
+                id: "h1".into(),
+                upload: 1300,
+                download: 5400,
+                chains: vec!["node-n1".into()],
+            }],
+        };
+        let (_, snap2) = tracker.record_polled_snapshots(
+            &st,
+            "2026-12-25",
+            1700086400,
+            t0 + Duration::from_secs(2),
+            Some(&host_s2),
+            &[],
+        );
+        let n1_day2 = snap2.nodes.get("n1").unwrap();
+        assert_eq!(n1_day2.today.upload_bytes, 300);
+        assert_eq!(n1_day2.today.download_bytes, 400);
+        assert_eq!(n1_day2.total.upload_bytes, 1500);
+        assert_eq!(n1_day2.total.download_bytes, 6200);
+        assert_eq!(n1_day2.by_ip.len(), 2);
+        assert_eq!(snap2.ips.len(), 2);
+
+        // Multi-day history series must preserve BOTH 2026-12-24 and 2026-12-25 cleanly!
+        assert_eq!(
+            snap2.daily,
+            vec![
+                DailyTrafficPoint {
+                    date: "2026-12-24".into(),
+                    upload_bytes: 1200,
+                    download_bytes: 5800,
+                },
+                DailyTrafficPoint {
+                    date: "2026-12-25".into(),
+                    upload_bytes: 300,
+                    download_bytes: 400,
+                },
+            ]
+        );
+        assert_eq!(n1_day2.daily.len(), 2);
+        assert_eq!(n1_day2.daily[0].date, "2026-12-24");
+        assert_eq!(n1_day2.daily[1].date, "2026-12-25");
+        assert!(snap2
+            .ips
+            .iter()
+            .any(|ip| ip.ip == "203.0.113.10" && ip.daily.len() == 1 && ip.daily[0].date == "2026-12-24"));
+        assert!(snap2
+            .ips
+            .iter()
+            .any(|ip| ip.ip == "203.0.113.20" && ip.daily.len() == 1 && ip.daily[0].date == "2026-12-25"));
+    }
+}

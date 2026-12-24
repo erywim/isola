@@ -99,9 +99,18 @@ pub const ANTIGRAVITY_DOMAINS: &[&str] = &[
     "antigravity-ide-auto-updater-974169037036.us-central1.run.app",
 ];
 
-/// Local control ports that drive a real browser (Chrome / AdsPower remote debugging) or Clash
-/// itself: a sandboxed session must never reach them.
-pub const BLOCKED_LOCAL_CONTROL_PORTS: &[u16] = &[9222, 9229, 9097, 50325];
+/// Local control ports that drive a real browser (Chrome / AdsPower remote debugging), Clash
+/// itself, or Isola's own internal sing-box traffic stats API: a sandboxed session must never reach them.
+pub const SINGBOX_STATS_PORT: u16 = 29090;
+/// Offset added to a hardware slot's loopback `gateway_port` (13425..=13599 -> 14425..=14599)
+/// for its container's loopback-only sing-box traffic stats API.
+pub const SLOT_STATS_PORT_OFFSET: u16 = 1000;
+
+pub fn slot_stats_port(gateway_port: u16) -> Option<u16> {
+    gateway_port.checked_add(SLOT_STATS_PORT_OFFSET)
+}
+
+pub const BLOCKED_LOCAL_CONTROL_PORTS: &[u16] = &[9222, 9229, 9097, 29090, 50325];
 
 /// Well-known local proxy ports of Clash / mihomo / Surge / v2rayN / legacy docker etc.
 /// Never allocated to hub inbounds and never allowed in any sandbox profile.
