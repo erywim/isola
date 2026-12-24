@@ -71,7 +71,7 @@ export const NetCoffeeInlineBadges: React.FC<{
   report?: AggregatedIpReport | null;
   nc?: NetCoffeeCheckResult | null;
   compact?: boolean;
-}> = ({ report, nc, compact = false }) => {
+}> = React.memo(({ report, nc, compact = false }) => {
   if (report) {
     const tone = verdictTone(report.verdict);
     return (
@@ -169,7 +169,7 @@ export const NetCoffeeInlineBadges: React.FC<{
       )}
     </span>
   );
-};
+});
 
 interface ModalProps {
   node: ProxyNode;
@@ -228,7 +228,7 @@ const ProviderRow: React.FC<{
   p: IpProviderResult;
   onEmbedSite: (url: string, label: string) => void;
   regionRestricted: boolean;
-}> = ({ p, onEmbedSite, regionRestricted }) => {
+}> = React.memo(({ p, onEmbedSite, regionRestricted }) => {
   const flags: string[] = [];
   if (p.isTor) flags.push("Tor");
   if (p.isProxy) flags.push("Proxy");
@@ -347,7 +347,7 @@ const ProviderRow: React.FC<{
       </div>
     </div>
   );
-};
+});
 
 export const NetCoffeeReportModal: React.FC<ModalProps> = ({
   node,
@@ -387,28 +387,56 @@ export const NetCoffeeReportModal: React.FC<ModalProps> = ({
   const regionRestricted = Boolean(report?.regionRestricted || nc?.regionRestricted);
   const enabledSiteCount = checkerSites.filter((s) => s.enabled).length;
 
-  // Cleanup all mounted native child webviews + ephemeral proxy when modal closes / unmounts!
-  useEffect(() => {
-    return () => {
+  const embedOpenedRef = useRef(false);
+  const closedRef = useRef(false);
+  const resizeRafRef = useRef<number | null>(null);
+  const lastBoundsRef = useRef<string>("");
+
+  const closeEmbeddedOnce = useCallback(() => {
+    if (closedRef.current) return;
+    closedRef.current = true;
+    if (resizeRafRef.current !== null) {
+      cancelAnimationFrame(resizeRafRef.current);
+      resizeRafRef.current = null;
+    }
+    if (embedOpenedRef.current) {
+      embedOpenedRef.current = false;
       void api.embedCloseAllCheckers().catch(() => {});
-    };
+    }
   }, []);
 
+  // Cleanup all mounted native child webviews + ephemeral proxy when modal closes / unmounts!
+  useEffect(() => {
+    closedRef.current = false;
+    return () => {
+      closeEmbeddedOnce();
+    };
+  }, [closeEmbeddedOnce]);
+
   const syncEmbeddedBounds = useCallback(() => {
-    const el = webSlotRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    if (rect.width >= 80 && rect.height >= 80) {
-      void api
-        .embedResizeCheckerView(rect.left, rect.top, rect.width, rect.height)
-        .catch(() => {});
-    }
+    if (resizeRafRef.current !== null) return;
+    resizeRafRef.current = requestAnimationFrame(() => {
+      resizeRafRef.current = null;
+      const el = webSlotRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width >= 80 && rect.height >= 80) {
+        const key = `${Math.round(rect.left)},${Math.round(rect.top)},${Math.round(rect.width)},${Math.round(rect.height)}`;
+        if (key === lastBoundsRef.current) return;
+        lastBoundsRef.current = key;
+        void api
+          .embedResizeCheckerView(rect.left, rect.top, rect.width, rect.height)
+          .catch(() => {});
+      }
+    });
   }, []);
 
   // Mount / show / hide embedded WKWebView whenever tab, URL, node, or add-site form changes
   useEffect(() => {
     if (activeTab !== "web" || showAddSite || regionRestricted) {
-      void api.embedHideCheckerView().catch(() => {});
+      if (embedOpenedRef.current) {
+        void api.embedHideCheckerView().catch(() => {});
+      }
       return;
     }
 
@@ -419,6 +447,8 @@ export const NetCoffeeReportModal: React.FC<ModalProps> = ({
       const rect = el.getBoundingClientRect();
       if (rect.width < 100 || rect.height < 100) return;
 
+      embedOpenedRef.current = true;
+      lastBoundsRef.current = `${Math.round(rect.left)},${Math.round(rect.top)},${Math.round(rect.width)},${Math.round(rect.height)}`;
       setEmbedLoading(true);
       setEmbedError(null);
       void api
@@ -450,24 +480,28 @@ export const NetCoffeeReportModal: React.FC<ModalProps> = ({
     return () => {
       cancelled = true;
       cancelAnimationFrame(rafId);
+      if (resizeRafRef.current !== null) {
+        cancelAnimationFrame(resizeRafRef.current);
+        resizeRafRef.current = null;
+      }
       ro?.disconnect();
       window.removeEventListener("resize", syncEmbeddedBounds);
     };
   }, [activeTab, showAddSite, selectedWebUrl, node.id, regionRestricted, syncEmbeddedBounds]);
 
-  const openInEmbeddedTab = (url: string, name: string) => {
+  const openInEmbeddedTab = useCallback((url: string, name: string) => {
     if (!checkerSites.some((s) => s.url === url)) {
       setAdhocSite({ url, name });
     }
     setSelectedWebUrl(url);
     setShowAddSite(false);
     setActiveTab("web");
-  };
+  }, [checkerSites]);
 
   const handleCloseModal = useCallback(() => {
-    void api.embedCloseAllCheckers().catch(() => {});
+    closeEmbeddedOnce();
     onClose();
-  }, [onClose]);
+  }, [closeEmbeddedOnce, onClose]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

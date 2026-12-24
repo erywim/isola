@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   ArrowDownCircle,
@@ -25,12 +25,15 @@ import {
 import type {
   AccountProfile,
   AccountRuntimeInfo,
+  ActionFeedback,
   AppState,
   BrowserMode,
+  DownloadNetworkMode,
   EngineStatus,
   HardwareSlot,
   HardwareSlotComponentKey,
   HardwareSlotSelfTestReport,
+  HardwareSlotSigninSessionInfo,
   HardwareSlotsOverview,
   MagpieBridgeStatus,
   MagpieDiscoveredAccount,
@@ -109,6 +112,7 @@ interface Props {
   hardwareSlotsOverview: HardwareSlotsOverview | null;
   onPrepareHardwareSlotComponent: (
     component: HardwareSlotComponentKey,
+    downloadMode: DownloadNetworkMode,
     downloadProxy?: string | null
   ) => Promise<void>;
   onCreateHardwareSlot: (input: {
@@ -139,13 +143,19 @@ interface Props {
   }) => Promise<void>;
   onRegenerateHardwareSlotFingerprint: (slotId: string) => Promise<void>;
   onDeleteHardwareSlot: (slotId: string) => Promise<void>;
+  onStartHardwareSlotSignin: (slotId: string) => Promise<HardwareSlotSigninSessionInfo>;
+  onSubmitHardwareSlotSignin: (
+    slotId: string,
+    callbackInput: string
+  ) => Promise<ActionFeedback>;
+  onCancelHardwareSlotSignin: (slotId: string) => Promise<void>;
   onLaunchHardwareSlotSignin: (slotId: string) => Promise<void>;
   onOpenHardwareSlotBrowser: (slotId: string, url?: string | null) => Promise<void>;
   onSelfTestHardwareSlot: (slotId: string) => Promise<HardwareSlotSelfTestReport>;
   onSyncHardwareSlotMagpie: (slotId: string) => Promise<void>;
 }
 
-export const AccountsView: React.FC<Props> = ({
+export const AccountsView: React.FC<Props> = React.memo(({
   state,
   runtime,
   engine,
@@ -188,6 +198,9 @@ export const AccountsView: React.FC<Props> = ({
   onUpdateHardwareSlot,
   onRegenerateHardwareSlotFingerprint,
   onDeleteHardwareSlot,
+  onStartHardwareSlotSignin,
+  onSubmitHardwareSlotSignin,
+  onCancelHardwareSlotSignin,
   onLaunchHardwareSlotSignin,
   onOpenHardwareSlotBrowser,
   onSelfTestHardwareSlot,
@@ -211,6 +224,9 @@ export const AccountsView: React.FC<Props> = ({
   const [auditing, setAuditing] = useState(false);
   const [auditReport, setAuditReport] = useState<MultiAccountAuditReport | null>(null);
   const [reportNodeId, setReportNodeId] = useState<string | null>(null);
+  const handleOpenHardwareNodeReport = useCallback((nid: string) => {
+    setReportNodeId(nid);
+  }, []);
   const [probingNodeId, setProbingNodeId] = useState<string | null>(null);
   const [openingNetCoffeeId, setOpeningNetCoffeeId] = useState<string | null>(null);
   const [pendingSwapGuard, setPendingSwapGuard] = useState<{
@@ -877,7 +893,10 @@ export const AccountsView: React.FC<Props> = ({
 
           {/* Active Sign-in Slot Banner */}
           {magpieBridge?.activeSigninSlot && (
-            <div className="rounded-xl px-4 py-3 bg-indigo-50/90 border border-indigo-200/80 flex items-center justify-between gap-3">
+            <div
+              data-focus-target="magpie-signin"
+              className="rounded-xl px-4 py-3 bg-indigo-50/90 border border-indigo-200/80 flex items-center justify-between gap-3"
+            >
               <div className="text-[12.5px] text-indigo-950 flex items-center gap-2 flex-wrap">
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600 shrink-0" />
                 <span>
@@ -1043,7 +1062,13 @@ export const AccountsView: React.FC<Props> = ({
                 const linkedSlot = slotByMagpieDirHash.get(mb.dirHash);
                 const linkedSlotLabel = linkedSlot ? `硬件槽 ${linkedSlot.name}` : null;
                 return (
-                  <div key={mb.dirHash} className="px-4 py-3.5 space-y-2">
+                  <div
+                    key={mb.dirHash}
+                    data-focus-target={
+                      mb.bindingId ? `magpie-binding:${mb.bindingId}` : `magpie-dir:${mb.dirHash}`
+                    }
+                    className="px-4 py-3.5 space-y-2"
+                  >
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div className="min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
@@ -1265,11 +1290,14 @@ export const AccountsView: React.FC<Props> = ({
         onUpdateSlot={onUpdateHardwareSlot}
         onRegenerateFingerprint={onRegenerateHardwareSlotFingerprint}
         onDeleteSlot={onDeleteHardwareSlot}
+        onStartSignin={onStartHardwareSlotSignin}
+        onSubmitSignin={onSubmitHardwareSlotSignin}
+        onCancelSignin={onCancelHardwareSlotSignin}
         onLaunchSignin={onLaunchHardwareSlotSignin}
         onOpenBrowser={onOpenHardwareSlotBrowser}
         onSelfTestSlot={onSelfTestHardwareSlot}
         onSyncMagpie={onSyncHardwareSlotMagpie}
-        onOpenNodeReport={(nid) => setReportNodeId(nid)}
+        onOpenNodeReport={handleOpenHardwareNodeReport}
         onCopyText={onCopyText}
         onGoToNodes={onGoToNodes}
       />
@@ -1324,7 +1352,11 @@ export const AccountsView: React.FC<Props> = ({
                 (rt?.activeClaudePids.length ?? 0) + (rt?.activeChromePids.length ?? 0);
 
               return (
-                <div key={acc.id} className="px-4 py-3.5 space-y-2">
+                <div
+                  key={acc.id}
+                  data-focus-target={`claude-account:${acc.id}`}
+                  className="px-4 py-3.5 space-y-2"
+                >
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
@@ -1848,4 +1880,4 @@ export const AccountsView: React.FC<Props> = ({
       )}
     </div>
   );
-};
+});

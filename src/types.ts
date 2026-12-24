@@ -472,6 +472,16 @@ export interface EngineStatus {
   autoReassignedNotes: string[];
 }
 
+export interface StartupPermissions {
+  autostartInstalled: boolean;
+  autostartLoaded: boolean;
+  autostartDisabledBySystem: boolean;
+  appManagementGranted: boolean;
+  appManagementNeedsRestart: boolean;
+  appManagementState: "granted" | "denied" | "unknown" | string;
+  appBundlePath: string | null;
+}
+
 export interface GuardHealth {
   pfOk: boolean;
   pfDetail: string;
@@ -661,6 +671,18 @@ export type HardwareSlotComponentKey =
   | "images"
   | "all";
 
+export type DownloadNetworkMode = "auto" | "direct" | "proxy";
+
+export interface HardwareSlotDownloadProgress {
+  component: string;
+  label: string;
+  route: string;
+  stage: "probing" | "downloading" | "verifying" | "building" | "done" | string;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  speedBytesPerSec: number;
+}
+
 export interface HardwareFingerprint {
   machineId: string;
   hostname: string;
@@ -753,6 +775,14 @@ export interface HardwareSlotSelfTestReport {
   observedMac: string | null;
   summary: string;
   checkedAt: string;
+}
+
+export interface HardwareSlotSigninSessionInfo {
+  slotId: string;
+  slotName: string;
+  nodeName: string;
+  oauthUrl: string;
+  createdAtUnix: number;
 }
 
 export interface HardwareSlotsOverview {

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -20,6 +20,7 @@ interface Props {
   engine: EngineStatus | null;
   preflight: PreflightReport | null;
   onRefresh: () => Promise<void>;
+  onPollRefresh?: () => Promise<void>;
   onRunAction: (actionId: string, downloadProxy?: string) => Promise<ActionFeedback>;
   onImportLegacy: () => Promise<void>;
   onQuickSetupNode: (
@@ -33,11 +34,12 @@ interface Props {
   onGoToAntigravity?: () => void;
 }
 
-export const PreflightView: React.FC<Props> = ({
+export const PreflightView: React.FC<Props> = React.memo(({
   state,
   engine,
   preflight,
   onRefresh,
+  onPollRefresh,
   onRunAction,
   onImportLegacy,
   onQuickSetupNode,
@@ -62,22 +64,54 @@ export const PreflightView: React.FC<Props> = ({
     ? downloadProxy
     : preflight?.detectedLocalProxy ?? "";
 
+  const pollRefreshRef = useRef(onPollRefresh ?? onRefresh);
+  pollRefreshRef.current = onPollRefresh ?? onRefresh;
+
+  const waiting = Boolean(
+    preflight &&
+      (!preflight.pfGuard?.active ||
+        (Boolean(preflight.clashGuard?.vergeDetected) && !preflight.clashGuard?.effective) ||
+        !preflight.browserBrokerLoaded ||
+        !preflight.claudeCliInstalled ||
+        engine?.autostartDisabledBySystem === true)
+  );
+
   useEffect(() => {
-    if (!preflight) return;
-    const clashNeedsWait =
-      Boolean(preflight.clashGuard?.vergeDetected) && !preflight.clashGuard?.effective;
-    const waiting =
-      !preflight.pfGuard?.active ||
-      clashNeedsWait ||
-      !preflight.browserBrokerLoaded ||
-      !preflight.claudeCliInstalled ||
-      engine?.autostartDisabledBySystem === true;
     if (!waiting) return;
-    const timer = setInterval(() => {
-      void onRefresh();
-    }, 2500);
-    return () => clearInterval(timer);
-  }, [preflight, engine?.autostartDisabledBySystem, onRefresh]);
+    let cancelled = false;
+    let timer: number | null = null;
+    const schedule = () => {
+      if (cancelled || document.hidden) return;
+      timer = window.setTimeout(async () => {
+        if (cancelled || document.hidden) return;
+        try {
+          await pollRefreshRef.current();
+        } catch {
+          // ignore transient poll errors
+        }
+        if (!cancelled && !document.hidden) schedule();
+      }, 2500);
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (timer !== null) {
+          window.clearTimeout(timer);
+          timer = null;
+        }
+      } else if (!cancelled && timer === null) {
+        void pollRefreshRef.current().finally(() => {
+          if (!cancelled && !document.hidden && timer === null) schedule();
+        });
+      }
+    };
+    schedule();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [waiting]);
 
   const handleAction = async (actionId: string) => {
     setBusyId(actionId);
@@ -156,8 +190,8 @@ export const PreflightView: React.FC<Props> = ({
             </div>
             <div className="w-full max-w-xs h-1.5 bg-black/[0.06] rounded-full overflow-hidden">
               <div
-                className="h-full bg-[#0071e3] rounded-full transition-all duration-300"
-                style={{ width: `${pct}%` }}
+                className="h-full w-full bg-[#0071e3] rounded-full origin-left transition-transform duration-300"
+                style={{ transform: `scaleX(${pct / 100})` }}
               />
             </div>
           </div>
@@ -827,4 +861,4 @@ export const PreflightView: React.FC<Props> = ({
       </details>
     </div>
   );
-};
+});

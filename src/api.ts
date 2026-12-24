@@ -6,11 +6,13 @@ import type {
   AppState,
   BatchImportResult,
   BrowserMode,
+  DownloadNetworkMode,
   EngineStatus,
   FullDiagnosticReport,
   GuardHealth,
   HardwareSlotComponentKey,
   HardwareSlotSelfTestReport,
+  HardwareSlotSigninSessionInfo,
   HardwareSlotsOverview,
   LegacyImportResult,
   MagpieBridgeStatus,
@@ -21,18 +23,42 @@ import type {
   SecurityGuardReport,
   ServiceAccountRuntimeInfo,
   ServiceProvider,
+  StartupPermissions,
 } from "./types";
 
+const inFlight = new Map<string, Promise<unknown>>();
+
+function dedupInFlight<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const existing = inFlight.get(key);
+  if (existing) return existing as Promise<T>;
+  const promise = run().finally(() => {
+    if (inFlight.get(key) === promise) {
+      inFlight.delete(key);
+    }
+  });
+  inFlight.set(key, promise);
+  return promise;
+}
+
 export const api = {
-  getState: () => invoke<AppState>("get_state"),
-  getPreflight: () => invoke<PreflightReport>("get_preflight"),
-  getEngineStatus: () => invoke<EngineStatus>("get_engine_status"),
-  getGuardHealth: () => invoke<GuardHealth>("get_guard_health"),
+  getState: () => dedupInFlight("get_state", () => invoke<AppState>("get_state")),
+  getStartupPermissions: () =>
+    dedupInFlight("get_startup_permissions", () =>
+      invoke<StartupPermissions>("get_startup_permissions")
+    ),
+  revealMainWindow: () => invoke<void>("reveal_main_window"),
+  getPreflight: () =>
+    dedupInFlight("get_preflight", () => invoke<PreflightReport>("get_preflight")),
+  getEngineStatus: () =>
+    dedupInFlight("get_engine_status", () => invoke<EngineStatus>("get_engine_status")),
+  getGuardHealth: () =>
+    dedupInFlight("get_guard_health", () => invoke<GuardHealth>("get_guard_health")),
   triggerLiveHealthSweep: () =>
     invoke<EngineStatus>("trigger_live_health_sweep"),
   startOrReloadEngine: () => invoke<EngineStatus>("start_or_reload_engine"),
   stopEngine: () => invoke<EngineStatus>("stop_engine"),
-  getLogs: (maxLines = 200) => invoke<string[]>("get_logs", { maxLines }),
+  getLogs: (maxLines = 200) =>
+    dedupInFlight(`get_logs:${maxLines}`, () => invoke<string[]>("get_logs", { maxLines })),
 
   importNodesBatch: (
     rawText: string,
@@ -151,13 +177,19 @@ export const api = {
     invoke<AppState>("delete_account", { accountId }),
   setDefaultAccount: (accountId: string) =>
     invoke<AppState>("set_default_account", { accountId }),
-  getAccountsRuntime: () => invoke<AccountRuntimeInfo[]>("get_accounts_runtime"),
+  getAccountsRuntime: () =>
+    dedupInFlight("get_accounts_runtime", () =>
+      invoke<AccountRuntimeInfo[]>("get_accounts_runtime")
+    ),
 
   launchAccountTerminal: (accountId: string, forLogin: boolean) =>
     invoke<ActionFeedback>("launch_account_terminal", { accountId, forLogin }),
   launchAccountBrowser: (accountId: string) =>
     invoke<ActionFeedback>("launch_account_browser", { accountId }),
-  getPendingLoginUrl: () => invoke<PendingLoginUrl | null>("get_pending_login_url"),
+  getPendingLoginUrl: () =>
+    dedupInFlight("get_pending_login_url", () =>
+      invoke<PendingLoginUrl | null>("get_pending_login_url")
+    ),
   dismissPendingLoginUrl: () => invoke<void>("dismiss_pending_login_url"),
 
   executePreflightAction: (actionId: string, downloadProxy?: string) =>
@@ -168,7 +200,10 @@ export const api = {
   runDiagnostics: () => invoke<FullDiagnosticReport>("run_diagnostics"),
   auditMultiAccountIsolation: () =>
     invoke<MultiAccountAuditReport>("audit_multi_account_isolation"),
-  getSecurityGuards: () => invoke<SecurityGuardReport>("get_security_guards"),
+  getSecurityGuards: () =>
+    dedupInFlight("get_security_guards", () =>
+      invoke<SecurityGuardReport>("get_security_guards")
+    ),
   isolateShellProxies: () => invoke<ActionFeedback>("isolate_shell_proxies"),
   terminateAccountSessions: (accountId: string) =>
     invoke<ActionFeedback>("terminate_account_sessions", { accountId }),
@@ -186,7 +221,9 @@ export const api = {
     }),
 
   getMagpieBridgeStatus: () =>
-    invoke<MagpieBridgeStatus>("get_magpie_bridge_status"),
+    dedupInFlight("get_magpie_bridge_status", () =>
+      invoke<MagpieBridgeStatus>("get_magpie_bridge_status")
+    ),
   hardenMagpieBridge: () =>
     invoke<ActionFeedback>("harden_magpie_bridge"),
   syncMagpieProxies: () =>
@@ -223,9 +260,11 @@ export const api = {
 
   // Multi-provider service accounts (Antigravity / future OpenAI) & Clash Verge Antigravity routing
   getServiceAccountsRuntime: (provider?: ServiceProvider | null) =>
-    invoke<ServiceAccountRuntimeInfo[]>("get_service_accounts_runtime", {
-      provider: provider ?? null,
-    }),
+    dedupInFlight(`get_service_accounts_runtime:${provider ?? "all"}`, () =>
+      invoke<ServiceAccountRuntimeInfo[]>("get_service_accounts_runtime", {
+        provider: provider ?? null,
+      })
+    ),
   createServiceAccount: (input: {
     provider: ServiceProvider;
     name: string;
@@ -274,7 +313,9 @@ export const api = {
   terminateServiceAccountBrowser: (accountId: string) =>
     invoke<ActionFeedback>("terminate_service_account_browser", { accountId }),
   getAntigravityClashStatus: () =>
-    invoke<AntigravityClashStatus>("get_antigravity_clash_status"),
+    dedupInFlight("get_antigravity_clash_status", () =>
+      invoke<AntigravityClashStatus>("get_antigravity_clash_status")
+    ),
   importClashAntigravityNodes: () =>
     invoke<ActionFeedback>("import_clash_antigravity_nodes"),
   adoptExistingAntigravitySetup: (
@@ -300,13 +341,17 @@ export const api = {
 
   // Advanced opt-in Docker Hardware Isolation Slots (coexisting with local mode)
   getHardwareSlotsOverview: () =>
-    invoke<HardwareSlotsOverview>("get_hardware_slots_overview"),
+    dedupInFlight("get_hardware_slots_overview", () =>
+      invoke<HardwareSlotsOverview>("get_hardware_slots_overview")
+    ),
   prepareHardwareSlotComponent: (
     component: HardwareSlotComponentKey,
+    downloadMode: DownloadNetworkMode = "auto",
     downloadProxy?: string | null
   ) =>
     invoke<ActionFeedback>("prepare_hardware_slot_component", {
       component,
+      downloadMode,
       downloadProxy: downloadProxy?.trim() || null,
     }),
   createHardwareSlot: (input: {
@@ -377,6 +422,15 @@ export const api = {
     invoke<ActionFeedback>("regenerate_hardware_slot_fingerprint", { slotId }),
   deleteHardwareSlot: (slotId: string) =>
     invoke<AppState>("delete_hardware_slot", { slotId }),
+  startHardwareSlotSignin: (slotId: string) =>
+    invoke<HardwareSlotSigninSessionInfo>("start_hardware_slot_signin", { slotId }),
+  submitHardwareSlotSignin: (slotId: string, callbackInput: string) =>
+    invoke<ActionFeedback>("submit_hardware_slot_signin", {
+      slotId,
+      callbackInput,
+    }),
+  cancelHardwareSlotSignin: (slotId: string) =>
+    invoke<void>("cancel_hardware_slot_signin", { slotId }),
   launchHardwareSlotSignin: (slotId: string) =>
     invoke<ActionFeedback>("launch_hardware_slot_signin", { slotId }),
   openHardwareSlotBrowser: (slotId: string, url?: string | null) =>

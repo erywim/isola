@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   AlertTriangle,
   ArrowDownCircle,
@@ -25,12 +26,16 @@ import {
   X,
 } from "lucide-react";
 import type {
+  ActionFeedback,
   AppState,
   BrowserMode,
+  DownloadNetworkMode,
   HardwareSlot,
   HardwareSlotComponentKey,
+  HardwareSlotDownloadProgress,
   HardwareSlotRuntime,
   HardwareSlotSelfTestReport,
+  HardwareSlotSigninSessionInfo,
   HardwareSlotsOverview,
   MagpieBridgeStatus,
 } from "../types";
@@ -42,6 +47,7 @@ export interface HardwareSlotsSectionProps {
   componentsPanelSignal: number;
   onPrepareComponent: (
     component: HardwareSlotComponentKey,
+    downloadMode: DownloadNetworkMode,
     downloadProxy?: string | null
   ) => Promise<void>;
   onCreateSlot: (input: {
@@ -71,6 +77,9 @@ export interface HardwareSlotsSectionProps {
   }) => Promise<void>;
   onRegenerateFingerprint: (slotId: string) => Promise<void>;
   onDeleteSlot: (slotId: string) => Promise<void>;
+  onStartSignin: (slotId: string) => Promise<HardwareSlotSigninSessionInfo>;
+  onSubmitSignin: (slotId: string, callbackInput: string) => Promise<ActionFeedback>;
+  onCancelSignin: (slotId: string) => Promise<void>;
   onLaunchSignin: (slotId: string) => Promise<void>;
   onOpenBrowser: (slotId: string, url?: string | null) => Promise<void>;
   onSelfTestSlot: (slotId: string) => Promise<HardwareSlotSelfTestReport>;
@@ -80,13 +89,26 @@ export interface HardwareSlotsSectionProps {
   onGoToNodes: () => void;
 }
 
+const EMPTY_SLOTS: HardwareSlot[] = [];
+
 function formatEstimatedSize(mb: number): string {
   if (mb <= 0) return "0 MB";
   if (mb >= 1000) return `${(mb / 1024).toFixed(2)} GB`;
   return `${Math.round(mb)} MB`;
 }
 
-export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = ({
+function formatBytesMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatSpeed(bytesPerSec: number): string {
+  if (bytesPerSec <= 0) return "";
+  const mb = bytesPerSec / (1024 * 1024);
+  if (mb >= 1) return `${mb.toFixed(1)} MB/s`;
+  return `${Math.round(bytesPerSec / 1024)} KB/s`;
+}
+
+export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = React.memo(({
   state,
   overview,
   magpieBridge,
@@ -98,6 +120,9 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = ({
   onUpdateSlot,
   onRegenerateFingerprint,
   onDeleteSlot,
+  onStartSignin,
+  onSubmitSignin,
+  onCancelSignin,
   onLaunchSignin,
   onOpenBrowser,
   onSelfTestSlot,
@@ -106,17 +131,107 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = ({
   onCopyText,
   onGoToNodes,
 }) => {
-  const slots = state.hardwareSlots ?? [];
+  const slots = state.hardwareSlots ?? EMPTY_SLOTS;
   const components = overview?.components;
   const allReady = components?.allReady ?? false;
 
   const [componentsOpen, setComponentsOpen] = useState(false);
+  const [downloadMode, setDownloadMode] = useState<DownloadNetworkMode>("auto");
   const [downloadProxy, setDownloadProxy] = useState("");
   const [proxyTouched, setProxyTouched] = useState(false);
+  const [downloadProgress, setDownloadProgress] =
+    useState<HardwareSlotDownloadProgress | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [expandedFpId, setExpandedFpId] = useState<string | null>(null);
   const [selfTests, setSelfTests] = useState<Record<string, HardwareSlotSelfTestReport>>({});
   const [confirmDeleteSlot, setConfirmDeleteSlot] = useState<HardwareSlot | null>(null);
+
+  // In-app Docker OAuth sign-in modal state (zero Terminal popup)
+  const [signinModalSlot, setSigninModalSlot] = useState<HardwareSlot | null>(null);
+  const [signinSession, setSigninSession] = useState<HardwareSlotSigninSessionInfo | null>(null);
+  const [signinLoading, setSigninLoading] = useState(false);
+  const [signinCallbackInput, setSigninCallbackInput] = useState("");
+  const [signinSubmitting, setSigninSubmitting] = useState(false);
+  const [signinError, setSigninError] = useState<string | null>(null);
+  const [signinBrowserBusy, setSigninBrowserBusy] = useState(false);
+  const signinReqIdRef = useRef(0);
+  const activeSigninSlotIdRef = useRef<string | null>(null);
+  const onCancelSigninRef = useRef(onCancelSignin);
+  onCancelSigninRef.current = onCancelSignin;
+
+  useEffect(() => {
+    return () => {
+      signinReqIdRef.current += 1;
+      if (activeSigninSlotIdRef.current) {
+        void onCancelSigninRef.current(activeSigninSlotIdRef.current);
+        activeSigninSlotIdRef.current = null;
+      }
+    };
+  }, []);
+
+  const openInAppSignin = async (slot: HardwareSlot) => {
+    const reqId = ++signinReqIdRef.current;
+    activeSigninSlotIdRef.current = slot.id;
+    setSigninModalSlot(slot);
+    setSigninSession(null);
+    setSigninCallbackInput("");
+    setSigninError(null);
+    setSigninLoading(true);
+    try {
+      const info = await onStartSignin(slot.id);
+      if (signinReqIdRef.current !== reqId) {
+        void onCancelSignin(slot.id);
+        return;
+      }
+      setSigninSession(info);
+    } catch (err) {
+      if (signinReqIdRef.current !== reqId) return;
+      setSigninError(String(err));
+    } finally {
+      if (signinReqIdRef.current === reqId) {
+        setSigninLoading(false);
+      }
+    }
+  };
+
+  const closeInAppSignin = () => {
+    signinReqIdRef.current += 1;
+    const slotId = signinModalSlot?.id ?? activeSigninSlotIdRef.current;
+    activeSigninSlotIdRef.current = null;
+    setSigninModalSlot(null);
+    setSigninSession(null);
+    setSigninCallbackInput("");
+    setSigninError(null);
+    setSigninLoading(false);
+    setSigninSubmitting(false);
+    if (slotId) {
+      void onCancelSignin(slotId);
+    }
+  };
+
+  const handleSubmitInAppSignin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!signinModalSlot || !signinCallbackInput.trim()) return;
+    setSigninSubmitting(true);
+    setSigninError(null);
+    try {
+      const res = await onSubmitSignin(signinModalSlot.id, signinCallbackInput.trim());
+      if (res.ok) {
+        signinReqIdRef.current += 1;
+        activeSigninSlotIdRef.current = null;
+        setSigninModalSlot(null);
+        setSigninSession(null);
+        setSigninCallbackInput("");
+        setSigninError(null);
+      } else {
+        setSigninError(res.detail || res.message);
+      }
+    } catch (err) {
+      setSigninError(String(err));
+    } finally {
+      setSigninSubmitting(false);
+    }
+  };
 
   // Create / Edit modal state
   const [modalOpen, setModalOpen] = useState(false);
@@ -144,6 +259,59 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = ({
       setComponentsOpen(true);
     }
   }, [componentsPanelSignal]);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    let lastEmitAt = 0;
+    let pending: HardwareSlotDownloadProgress | null = null;
+    let flushTimer: number | null = null;
+
+    const flush = () => {
+      flushTimer = null;
+      if (!active || !pending) return;
+      const next = pending;
+      pending = null;
+      lastEmitAt = performance.now();
+      setDownloadProgress(next);
+    };
+
+    void listen<HardwareSlotDownloadProgress>(
+      "hardware-slot-download-progress",
+      (event) => {
+        if (!active) return;
+        const p = event.payload;
+        const now = performance.now();
+        const isMilestone =
+          p.stage !== "downloading" ||
+          (p.totalBytes != null && p.totalBytes > 0 && p.downloadedBytes >= p.totalBytes);
+        if (isMilestone || now - lastEmitAt >= 100) {
+          if (flushTimer !== null) {
+            window.clearTimeout(flushTimer);
+            flushTimer = null;
+          }
+          pending = null;
+          lastEmitAt = now;
+          setDownloadProgress(p);
+        } else {
+          pending = p;
+          if (flushTimer === null) {
+            flushTimer = window.setTimeout(flush, Math.max(16, 100 - (now - lastEmitAt)));
+          }
+        }
+      }
+    )
+      .then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      if (flushTimer !== null) window.clearTimeout(flushTimer);
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   // Real measured download estimates (arm64 vs amd64)
   const sizeEstimates = useMemo(() => {
@@ -233,7 +401,18 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = ({
       await fn();
     } finally {
       setBusyKey(null);
+      if (key.startsWith("prep-")) {
+        setDownloadProgress(null);
+      }
     }
+  };
+
+  const triggerPrepare = (
+    key: string,
+    component: HardwareSlotComponentKey
+  ) => {
+    const px = downloadMode === "proxy" ? downloadProxy || null : null;
+    void runBusy(key, () => onPrepareComponent(component, downloadMode, px));
   };
 
   const openCreateModal = () => {
@@ -395,24 +574,14 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = ({
                 {allReady
                   ? "已全部就绪"
                   : sizeEstimates.remainingMb > 0
-                  ? `预估下载 ≈ ${formatEstimatedSize(sizeEstimates.remainingMb)}${
-                      sizeEstimates.remainingResidentialMb > 0
-                        ? `（其中 ≈ ${formatEstimatedSize(
-                            sizeEstimates.remainingResidentialMb
-                          )} 走住宅节点）`
-                        : ""
-                    }`
+                  ? `预估下载 ≈ ${formatEstimatedSize(sizeEstimates.remainingMb)}`
                   : "无需下载，启动 Docker 即可"}
               </span>
             </div>
 
             {!allReady && (
               <button
-                onClick={() =>
-                  runBusy("prep-all", () =>
-                    onPrepareComponent("all", downloadProxy || null)
-                  )
-                }
+                onClick={() => triggerPrepare("prep-all", "all")}
                 disabled={busyKey !== null}
                 className="btn-press shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0071e3] hover:bg-[#0077ed] text-white text-[12px] font-medium disabled:opacity-50"
               >
@@ -429,6 +598,61 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = ({
               </button>
             )}
           </div>
+
+          {/* Live Download / Build Progress Strip */}
+          {busyKey?.startsWith("prep-") && downloadProgress && (
+            <div className="rounded-xl bg-white border border-black/[0.06] px-3.5 py-2.5 space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-[12px] tabular-nums">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0071e3] shrink-0" />
+                  <span className="font-medium text-[#1d1d1f] truncate">
+                    {downloadProgress.label}
+                  </span>
+                  <span className="text-[#86868b] shrink-0">
+                    · {downloadProgress.route}
+                  </span>
+                </div>
+                <div className="text-[11.5px] font-mono text-[#515154] shrink-0">
+                  {downloadProgress.stage === "probing"
+                    ? "测速选路中..."
+                    : downloadProgress.stage === "verifying"
+                    ? "校验 SHA-256..."
+                    : downloadProgress.stage === "building"
+                    ? `构建中 (${downloadProgress.downloadedBytes}/${downloadProgress.totalBytes ?? 2})`
+                    : downloadProgress.totalBytes
+                    ? `${formatBytesMb(downloadProgress.downloadedBytes)} / ${formatBytesMb(
+                        downloadProgress.totalBytes
+                      )}${
+                        downloadProgress.speedBytesPerSec > 0
+                          ? ` · ${formatSpeed(downloadProgress.speedBytesPerSec)}`
+                          : ""
+                      }`
+                    : `${formatBytesMb(downloadProgress.downloadedBytes)}${
+                        downloadProgress.speedBytesPerSec > 0
+                          ? ` · ${formatSpeed(downloadProgress.speedBytesPerSec)}`
+                          : ""
+                      }`}
+                </div>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-black/[0.06] overflow-hidden">
+                {downloadProgress.stage === "downloading" &&
+                downloadProgress.totalBytes &&
+                downloadProgress.totalBytes > 0 ? (
+                  <div
+                    className="h-full w-full rounded-full bg-[#0071e3] origin-left transition-transform duration-200"
+                    style={{
+                      transform: `scaleX(${Math.min(
+                        1,
+                        downloadProgress.downloadedBytes / downloadProgress.totalBytes
+                      )})`,
+                    }}
+                  />
+                ) : (
+                  <div className="h-full w-1/3 rounded-full bg-[#0071e3]/75 animate-pulse" />
+                )}
+              </div>
+            </div>
+          )}
 
           {/* 5 Clean Component Rows with Estimated Download Size */}
           <div className="rounded-xl bg-white border border-black/[0.06] divide-y divide-black/[0.05] text-[12.5px]">
@@ -461,11 +685,7 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = ({
                 </span>
                 {!components?.dockerAppInstalled ? (
                   <button
-                    onClick={() =>
-                      runBusy("prep-docker", () =>
-                        onPrepareComponent("docker", downloadProxy || null)
-                      )
-                    }
+                    onClick={() => triggerPrepare("prep-docker", "docker")}
                     disabled={busyKey !== null}
                     className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0071e3] hover:bg-[#0077ed] text-white text-[11.5px] font-medium disabled:opacity-50"
                   >
@@ -476,11 +696,7 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = ({
                   </button>
                 ) : !components?.dockerRunning ? (
                   <button
-                    onClick={() =>
-                      runBusy("prep-start-docker", () =>
-                        onPrepareComponent("start_docker", null)
-                      )
-                    }
+                    onClick={() => triggerPrepare("prep-start-docker", "start_docker")}
                     disabled={busyKey !== null}
                     className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11.5px] font-medium disabled:opacity-50"
                   >
@@ -521,11 +737,7 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = ({
                   ≈ {formatEstimatedSize(sizeEstimates.singboxMb)}
                 </span>
                 <button
-                  onClick={() =>
-                    runBusy("prep-singbox", () =>
-                      onPrepareComponent("singbox_linux", downloadProxy || null)
-                    )
-                  }
+                  onClick={() => triggerPrepare("prep-singbox", "singbox_linux")}
                   disabled={busyKey !== null}
                   className={`btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium disabled:opacity-50 ${
                     components?.singboxLinuxReady
@@ -563,11 +775,7 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = ({
                   ≈ {formatEstimatedSize(sizeEstimates.magpieMb)}
                 </span>
                 <button
-                  onClick={() =>
-                    runBusy("prep-magpie", () =>
-                      onPrepareComponent("magpie_linux", downloadProxy || null)
-                    )
-                  }
+                  onClick={() => triggerPrepare("prep-magpie", "magpie_linux")}
                   disabled={busyKey !== null}
                   className={`btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium disabled:opacity-50 ${
                     components?.magpieLinuxReady
@@ -596,13 +804,11 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = ({
                 </span>
                 <span
                   className="text-[11.5px] text-[#86868b] truncate"
-                  title="官方原生二进制强制仅通过节点池住宅代理下载，绝不直连或走 Clash"
+                  title="官方公开 CDN 静态二进制（不含任何账号凭证），下载后校验官方 manifest SHA-256"
                 >
                   {components?.claudeLinuxReady
                     ? `v${components.claudeLinuxVersion ?? "latest"}`
-                    : components?.anthropicProxyReady
-                    ? "强制走住宅节点"
-                    : "需先导入海外节点"}
+                    : "官方原生二进制"}
                 </span>
               </div>
               <div className="flex items-center gap-3 shrink-0">
@@ -610,12 +816,8 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = ({
                   ≈ {formatEstimatedSize(sizeEstimates.claudeMb)}
                 </span>
                 <button
-                  onClick={() =>
-                    runBusy("prep-claude", () =>
-                      onPrepareComponent("claude_linux", null)
-                    )
-                  }
-                  disabled={busyKey !== null || !components?.anthropicProxyReady}
+                  onClick={() => triggerPrepare("prep-claude", "claude_linux")}
+                  disabled={busyKey !== null}
                   className={`btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium disabled:opacity-40 ${
                     components?.claudeLinuxReady
                       ? "bg-black/[0.04] hover:bg-black/[0.08] text-[#515154]"
@@ -654,11 +856,7 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = ({
                   ≈ {formatEstimatedSize(sizeEstimates.imagesMb)}
                 </span>
                 <button
-                  onClick={() =>
-                    runBusy("prep-images", () =>
-                      onPrepareComponent("images", downloadProxy || null)
-                    )
-                  }
+                  onClick={() => triggerPrepare("prep-images", "images")}
                   disabled={
                     busyKey !== null ||
                     !components?.dockerRunning ||
@@ -685,18 +883,53 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = ({
             </div>
           </div>
 
-          {/* Minimal Download Proxy Row */}
-          <div className="flex items-center gap-2 text-[11.5px] text-[#6e6e73] px-1">
-            <span className="shrink-0">GitHub/镜像代理</span>
-            <input
-              value={downloadProxy}
-              onChange={(e) => {
-                setProxyTouched(true);
-                setDownloadProxy(e.target.value);
-              }}
-              placeholder={components?.downloadProxyHint ?? "留空直连（如 http://127.0.0.1:7897）"}
-              className="flex-1 min-w-[180px] rounded-lg bg-white border border-black/[0.07] px-2.5 py-1 font-mono text-[11.5px] text-[#1d1d1f] focus:outline-none focus:ring-2 focus:ring-[#0071e3]/20"
-            />
+          {/* Clean 3-Mode Download Network Selector (Auto / Direct / Proxy) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[#6e6e73] px-0.5">
+            <div className="flex items-center gap-2">
+              <span className="shrink-0">下载网络</span>
+              <div className="inline-flex rounded-lg bg-black/[0.05] p-0.5">
+                {(
+                  [
+                    { id: "auto", label: "自动" },
+                    { id: "direct", label: "直连" },
+                    { id: "proxy", label: "代理" },
+                  ] as { id: DownloadNetworkMode; label: string }[]
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setDownloadMode(opt.id)}
+                    className={`px-2.5 py-0.5 rounded-md text-[11.5px] font-medium transition-colors ${
+                      downloadMode === opt.id
+                        ? "bg-white text-[#1d1d1f] shadow-xs"
+                        : "text-[#6e6e73] hover:text-[#1d1d1f]"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {downloadMode === "proxy" ? (
+              <input
+                value={downloadProxy}
+                onChange={(e) => {
+                  setProxyTouched(true);
+                  setDownloadProxy(e.target.value);
+                }}
+                placeholder={
+                  components?.downloadProxyHint ?? "普通代理（如 http://127.0.0.1:7897，不走住宅节点）"
+                }
+                className="flex-1 min-w-[200px] max-w-[320px] rounded-lg bg-white border border-black/[0.08] px-2.5 py-1 font-mono text-[11.5px] text-[#1d1d1f] focus:outline-none focus:ring-2 focus:ring-[#0071e3]/20"
+              />
+            ) : (
+              <span className="text-[11px] text-[#86868b]">
+                {downloadMode === "auto"
+                  ? "直连/TUN 优先，不通切本机普通代理（绝不消耗住宅 IP）"
+                  : "强制直连，不走任何代理"}
+              </span>
+            )}
           </div>
         </div>
       )}
@@ -848,38 +1081,22 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = ({
                       <>
                         {!rt?.loggedIn ? (
                           <button
-                            onClick={() =>
-                              runBusy(`signin-${slot.id}`, () =>
-                                onLaunchSignin(slot.id)
-                              )
-                            }
+                            onClick={() => void openInAppSignin(slot)}
                             disabled={busyKey !== null}
                             className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0071e3] hover:bg-[#0077ed] text-white text-[12px] font-medium disabled:opacity-45"
-                            title="槽内安全 OAuth 登录"
+                            title="生成官方 OAuth 登录链接（软件内完成，不弹终端）"
                           >
-                            {busyKey === `signin-${slot.id}` ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            ) : (
-                              <KeyRound className="w-3.5 h-3.5" />
-                            )}
+                            <KeyRound className="w-3.5 h-3.5" />
                             登录
                           </button>
                         ) : (
                           <button
-                            onClick={() =>
-                              runBusy(`signin-${slot.id}`, () =>
-                                onLaunchSignin(slot.id)
-                              )
-                            }
+                            onClick={() => void openInAppSignin(slot)}
                             disabled={busyKey !== null}
                             className="btn-press p-1.5 rounded-lg hover:bg-[#0071e3]/10 text-[#0071e3] disabled:opacity-40"
-                            title="重新槽内安全登录"
+                            title="重新 OAuth 登录（软件内完成，不弹终端）"
                           >
-                            {busyKey === `signin-${slot.id}` ? (
-                              <Loader2 className="w-4 h-4 animate-spin" />
-                            ) : (
-                              <KeyRound className="w-4 h-4" />
-                            )}
+                            <KeyRound className="w-4 h-4" />
                           </button>
                         )}
 
@@ -1439,6 +1656,172 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = ({
           </div>
         </div>
       )}
+      {/* ==================== In-App Docker Slot OAuth Sign-In Modal ==================== */}
+      {signinModalSlot && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-[2px] p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !signinSubmitting) {
+              closeInAppSignin();
+            }
+          }}
+        >
+          <div className="w-full max-w-lg rounded-2xl bg-white shadow-2xl border border-black/[0.08] overflow-hidden">
+            <div className="px-5 py-4 border-b border-black/[0.06] flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h3 className="text-[15px] font-semibold text-[#1d1d1f] truncate">
+                  安全 OAuth 登录 · {signinModalSlot.name}
+                </h3>
+                <p className="text-[11.5px] text-[#86868b] mt-0.5">
+                  在容器内后台生成一次性链接，全程免弹终端、绝不打开日常浏览器
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={closeInAppSignin}
+                disabled={signinSubmitting}
+                className="p-1 rounded-lg hover:bg-black/[0.05] text-[#86868b] shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitInAppSignin} className="p-5 space-y-4">
+              {signinLoading ? (
+                <div className="py-8 flex flex-col items-center justify-center gap-2.5 text-[13px] text-[#6e6e73]">
+                  <Loader2 className="w-5 h-5 animate-spin text-[#0071e3]" />
+                  <span>正在容器内生成官方 OAuth 登录链接...</span>
+                </div>
+              ) : signinSession ? (
+                <>
+                  {/* Step 1: OAuth URL + Copy / Isolated Chrome */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[12px] font-medium text-[#1d1d1f]">
+                        1. 打开官方授权链接（节点：{signinSession.nodeName}）
+                      </span>
+                    </div>
+                    <div className="rounded-xl border border-black/[0.1] bg-[#fafafa] px-3 py-2 text-[11.5px] font-mono text-[#515154] break-all max-h-20 overflow-y-auto selectable">
+                      {signinSession.oauthUrl}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onCopyText(signinSession.oauthUrl, "OAuth 登录链接")}
+                        className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0071e3] hover:bg-[#0077ed] text-white text-[12px] font-medium"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        复制登录链接（给 AdsPower）
+                      </button>
+                      <button
+                        type="button"
+                        disabled={signinBrowserBusy || !signinModalSlot.nodeId}
+                        onClick={async () => {
+                          setSigninBrowserBusy(true);
+                          try {
+                            await onOpenBrowser(signinModalSlot.id, signinSession.oauthUrl);
+                          } finally {
+                            setSigninBrowserBusy(false);
+                          }
+                        }}
+                        className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-black/[0.06] hover:bg-black/[0.1] text-[#1d1d1f] text-[12px] font-medium disabled:opacity-45"
+                      >
+                        {signinBrowserBusy ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Globe className="w-3.5 h-3.5" />
+                        )}
+                        用本槽隔离 Chrome 打开
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Step 2: Paste callback URL */}
+                  <div className="space-y-1.5">
+                    <label className="block text-[12px] font-medium text-[#1d1d1f]">
+                      2. 授权完成后，粘贴浏览器地址栏的回调链接
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={signinCallbackInput}
+                      onChange={(e) => setSigninCallbackInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !e.shiftKey) {
+                          e.preventDefault();
+                          if (signinCallbackInput.trim() && !signinSubmitting) {
+                            void handleSubmitInAppSignin(e);
+                          }
+                        }
+                      }}
+                      placeholder="授权后页面会跳转到无法打开的 http://localhost:xxxxx/callback?code=...，复制整个地址栏粘贴到这里并回车"
+                      className="w-full rounded-xl border border-black/[0.12] bg-white px-3 py-2 text-[12px] font-mono text-[#1d1d1f] focus:outline-none focus:ring-2 focus:ring-[#0071e3]/25 resize-none"
+                    />
+                  </div>
+                </>
+              ) : null}
+
+              {signinError && (
+                <div className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-[12px] text-rose-800 break-all">
+                  {signinError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={signinLoading || signinSubmitting}
+                    onClick={() => void openInAppSignin(signinModalSlot)}
+                    className="btn-press inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[12px] text-[#6e6e73] hover:text-[#1d1d1f] hover:bg-black/[0.04] disabled:opacity-40"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    重新生成
+                  </button>
+                  <button
+                    type="button"
+                    disabled={signinSubmitting}
+                    onClick={() => {
+                      const targetId = signinModalSlot.id;
+                      closeInAppSignin();
+                      void runBusy(`signin-${targetId}`, () => onLaunchSignin(targetId));
+                    }}
+                    className="text-[11.5px] text-[#86868b] hover:text-[#515154] underline underline-offset-2"
+                  >
+                    改用终端
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={closeInAppSignin}
+                    disabled={signinSubmitting}
+                    className="btn-press px-3.5 py-1.5 rounded-xl bg-black/[0.05] hover:bg-black/[0.08] text-[12.5px] font-medium text-[#1d1d1f]"
+                  >
+                    取消
+                  </button>
+                  {signinSession && (
+                    <button
+                      type="submit"
+                      disabled={signinSubmitting || !signinCallbackInput.trim()}
+                      className="btn-press inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-[12.5px] font-medium disabled:opacity-45"
+                    >
+                      {signinSubmitting ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          换取凭据中...
+                        </>
+                      ) : (
+                        "完成登录"
+                      )}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </section>
   );
-};
+});

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -26,7 +26,7 @@ interface Props {
   onRefreshLogs: () => Promise<void>;
 }
 
-export const DiagnosticsView: React.FC<Props> = ({
+export const DiagnosticsView: React.FC<Props> = React.memo(({
   diagnostics,
   securityGuards,
   logs,
@@ -40,20 +40,55 @@ export const DiagnosticsView: React.FC<Props> = ({
   const [guardBusy, setGuardBusy] = useState(false);
   const [guardsExpanded, setGuardsExpanded] = useState(false);
   const [filter, setFilter] = useState("");
+  const deferredFilter = useDeferredValue(filter);
   const [hideProbeEof, setHideProbeEof] = useState(true);
   const [autoRefresh, setAutoRefresh] = useState(true);
 
+  const onRefreshGuardsRef = useRef(onRefreshGuards);
+  onRefreshGuardsRef.current = onRefreshGuards;
+  const onRefreshLogsRef = useRef(onRefreshLogs);
+  onRefreshLogsRef.current = onRefreshLogs;
+
   useEffect(() => {
-    void onRefreshGuards();
-  }, [onRefreshGuards]);
+    void onRefreshGuardsRef.current();
+  }, []);
 
   useEffect(() => {
     if (!autoRefresh) return;
-    const timer = setInterval(() => {
-      void onRefreshLogs();
-    }, 2500);
-    return () => clearInterval(timer);
-  }, [autoRefresh, onRefreshLogs]);
+    let cancelled = false;
+    let timer: number | null = null;
+    const schedule = () => {
+      if (cancelled || document.hidden) return;
+      timer = window.setTimeout(async () => {
+        if (cancelled || document.hidden) return;
+        try {
+          await onRefreshLogsRef.current();
+        } catch {
+          // ignore transient poll errors
+        }
+        if (!cancelled && !document.hidden) schedule();
+      }, 2500);
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (timer !== null) {
+          window.clearTimeout(timer);
+          timer = null;
+        }
+      } else if (!cancelled && timer === null) {
+        void onRefreshLogsRef.current().finally(() => {
+          if (!cancelled && !document.hidden && timer === null) schedule();
+        });
+      }
+    };
+    schedule();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [autoRefresh]);
 
   const riskCount =
     (securityGuards?.unguardedShellCount ?? 0) + (securityGuards?.highRiskMcpCount ?? 0);
@@ -73,14 +108,13 @@ export const DiagnosticsView: React.FC<Props> = ({
     setGuardBusy(true);
     try {
       await onIsolateShellProxies();
-      await onRefreshGuards();
     } finally {
       setGuardBusy(false);
     }
   };
 
   const filteredLogs = useMemo(() => {
-    const q = filter.trim().toLowerCase();
+    const q = deferredFilter.trim().toLowerCase();
     return logs.filter((line) => {
       if (
         hideProbeEof &&
@@ -92,7 +126,7 @@ export const DiagnosticsView: React.FC<Props> = ({
       if (q && !line.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [logs, filter, hideProbeEof]);
+  }, [logs, deferredFilter, hideProbeEof]);
 
   return (
     <div className="space-y-5">
@@ -346,4 +380,4 @@ export const DiagnosticsView: React.FC<Props> = ({
       </div>
     </div>
   );
-};
+});

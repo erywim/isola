@@ -77,7 +77,7 @@ const BUILTIN_RULES = [
   "PROCESS-NAME,agy,Antigravity",
 ];
 
-export const AntigravityView: React.FC<Props> = ({
+export const AntigravityView: React.FC<Props> = React.memo(({
   state,
   engine,
   antigravityStatus,
@@ -458,6 +458,7 @@ export const AntigravityView: React.FC<Props> = ({
     <div className="space-y-6">
       {/* ==================== SECTION 1: Calm Single-Line Routing Control Bar ==================== */}
       <div
+        data-focus-target="ag-gateway"
         className={`mac-card rounded-2xl overflow-hidden divide-y divide-black/[0.06] ${
           clashModeWrong
             ? "ring-1 ring-rose-300"
@@ -843,7 +844,11 @@ export const AntigravityView: React.FC<Props> = ({
               const loginEmail = matchedLogin?.emailMasked ?? acc.emailMasked ?? null;
 
               return (
-                <div key={acc.id} className="px-4 py-3.5 space-y-2">
+                <div
+                  key={acc.id}
+                  data-focus-target={`ag-account:${acc.id}`}
+                  className="px-4 py-3.5 space-y-2"
+                >
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
@@ -1254,4 +1259,4 @@ export const AntigravityView: React.FC<Props> = ({
       )}
     </div>
   );
-};
+});
