@@ -567,6 +567,480 @@ pub fn select_antigravity_hub_via_mihomo_api(dir: &Path) -> bool {
     cmd.output().map(|o| o.status.success()).unwrap_or(false)
 }
 
+fn mihomo_get_json(ep: &MihomoEndpoint, secret: &str, path: &str) -> Option<Value> {
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy")
+        .args(["-sS", "--max-time", "1"]);
+    let url = match ep {
+        MihomoEndpoint::Unix(sock) => {
+            cmd.args(["--unix-socket", &sock.to_string_lossy()]);
+            format!("http://localhost{path}")
+        }
+        MihomoEndpoint::Tcp(base) => format!("{base}{path}"),
+    };
+    if !secret.is_empty() {
+        cmd.args(["-H", &format!("Authorization: Bearer {secret}")]);
+    }
+    cmd.arg(url);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice::<Value>(&out.stdout).ok()
+}
+
+fn is_non_relay_proxy_name(name: &str) -> bool {
+    let u = name.trim().to_ascii_uppercase();
+    if matches!(
+        u.as_str(),
+        "" | "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE" | "GLOBAL"
+    ) {
+        return true;
+    }
+    let lower = name.trim().to_ascii_lowercase();
+    lower.contains("traffic:")
+        || lower.contains("expire:")
+        || lower.contains("剩余流量")
+        || lower.contains("套餐到期")
+        || lower.contains("过期时间")
+        || lower == "antigravity-hub"
+        || lower == "claude-singbox"
+        || lower.starts_with("antigravity-")
+}
+
+fn proxy_last_delay_ms(info: &Value) -> Option<u64> {
+    info.get("history")
+        .and_then(|h| h.as_array())
+        .and_then(|arr| arr.last())
+        .and_then(|entry| entry.get("delay"))
+        .and_then(|d| d.as_u64())
+}
+
+fn is_group_proxy_type(typ: &str) -> bool {
+    matches!(
+        typ.to_ascii_lowercase().as_str(),
+        "selector" | "urltest" | "url-test" | "fallback" | "loadbalance" | "load-balance" | "relay"
+    )
+}
+
+fn resolve_proxy_alive_and_delay(
+    proxies: &serde_json::Map<String, Value>,
+    start: &str,
+) -> (Option<bool>, Option<u64>) {
+    let mut cur = start.to_string();
+    let mut seen = HashSet::new();
+    for _ in 0..12 {
+        if !seen.insert(cur.clone()) {
+            return (Some(false), None);
+        }
+        let Some(info) = proxies.get(&cur) else {
+            return (None, None);
+        };
+        let typ = info.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if is_group_proxy_type(typ) {
+            if let Some(next) = info.get("now").and_then(|v| v.as_str()) {
+                if !next.is_empty() && next != cur {
+                    cur = next.to_string();
+                    continue;
+                }
+            }
+        }
+        let alive = info.get("alive").and_then(|v| v.as_bool());
+        let delay = proxy_last_delay_ms(info);
+        return (alive, delay);
+    }
+    (None, None)
+}
+
+/// Pure, unit-testable evaluator for Clash Verge's live detour exit health.
+/// Traces the exact rule chain (`mode` -> `MATCH` target -> `Selector`/`URLTest` -> leaf node)
+/// that `sing-box`'s Clash HTTP detour (`127.0.0.1:7897`) will traverse when dialing residential proxies.
+pub fn evaluate_clash_detour_health(
+    mode: Option<&str>,
+    proxies_root: &Value,
+    rules_root: Option<&Value>,
+) -> crate::models::ClashDetourHealth {
+    let mut st = crate::models::ClashDetourHealth {
+        checked: true,
+        clash_running: true,
+        ok: true,
+        mode: mode.map(|s| s.to_ascii_lowercase()),
+        ..Default::default()
+    };
+
+    let Some(proxies) = proxies_root.get("proxies").and_then(|v| v.as_object()) else {
+        st.ok = false;
+        st.detail = Some("无法读取 Clash 代理组状态".to_string());
+        return st;
+    };
+
+    let mode_norm = st.mode.as_deref().unwrap_or("rule");
+    if mode_norm == "direct" {
+        st.ok = false;
+        st.leaf_proxy = Some("DIRECT".to_string());
+        st.route_chain = Some("DIRECT".to_string());
+        st.detail = Some(
+            "Clash 当前处于 Direct（直连）模式，住宅 IP 跳板无法经加密节点转发，请在 Clash Verge 切回「规则 (Rule)」模式。".to_string(),
+        );
+        return st;
+    }
+
+    // Determine entry proxy group Clash will use for non-CN residential IP detour connections
+    let entry_group: Option<String> = if mode_norm == "global" {
+        Some("GLOBAL".to_string())
+    } else {
+        let match_target = rules_root
+            .and_then(|r| r.get("rules"))
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter().rev().find_map(|rule| {
+                    let rt = rule.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if rt.eq_ignore_ascii_case("Match") {
+                        rule.get("proxy")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                    } else {
+                        None
+                    }
+                })
+            });
+        match_target
+            .or_else(|| proxies.contains_key("Final").then(|| "Final".to_string()))
+            .or_else(|| proxies.contains_key("Proxies").then(|| "Proxies".to_string()))
+            .or_else(|| proxies.contains_key("PROXY").then(|| "PROXY".to_string()))
+    };
+
+    let Some(mut cur) = entry_group else {
+        st.ok = true;
+        return st;
+    };
+
+    let mut chain = Vec::new();
+    let mut seen = HashSet::new();
+    let mut last_selector: Option<String> = None;
+
+    for _ in 0..12 {
+        if !seen.insert(cur.clone()) {
+            st.ok = false;
+            st.route_chain = Some(chain.join(" → "));
+            st.detail = Some(format!(
+                "Clash 代理组存在循环引用（{}），跳板无法转发流量。",
+                chain.join(" → ")
+            ));
+            return st;
+        }
+        chain.push(cur.clone());
+        let Some(info) = proxies.get(&cur) else {
+            break;
+        };
+        let typ = info.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if typ.eq_ignore_ascii_case("Selector") {
+            last_selector = Some(cur.clone());
+        }
+        if is_group_proxy_type(typ) {
+            if let Some(next) = info.get("now").and_then(|v| v.as_str()) {
+                if !next.is_empty() && next != cur {
+                    cur = next.to_string();
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+
+    let leaf_name = chain.last().cloned().unwrap_or_default();
+    let leaf_info = proxies.get(&leaf_name);
+    let leaf_alive = leaf_info.and_then(|v| v.get("alive")).and_then(|v| v.as_bool());
+    let leaf_delay = leaf_info.and_then(proxy_last_delay_ms);
+
+    st.route_chain = Some(chain.join(" → "));
+    st.selector_group = last_selector.clone();
+    st.leaf_proxy = Some(leaf_name.clone());
+    st.leaf_alive = leaf_alive;
+    st.leaf_delay_ms = leaf_delay;
+
+    // Pick best healthy candidate inside the selector group for 1-click failover
+    if let Some(ref grp_name) = last_selector {
+        if let Some(members) = proxies
+            .get(grp_name)
+            .and_then(|g| g.get("all"))
+            .and_then(|a| a.as_array())
+        {
+            let mut best: Option<(u64, String, Option<u64>)> = None;
+            for m in members {
+                let Some(cand) = m.as_str() else { continue };
+                if cand == leaf_name || is_non_relay_proxy_name(cand) {
+                    continue;
+                }
+                let (c_alive, c_delay) = resolve_proxy_alive_and_delay(proxies, cand);
+                if c_alive != Some(true) {
+                    continue;
+                }
+                let rank = match c_delay {
+                    Some(d) if d > 0 => d,
+                    _ => 50_000,
+                };
+                if best.as_ref().is_none_or(|(b_rank, _, _)| rank < *b_rank) {
+                    best = Some((rank, cand.to_string(), c_delay.filter(|d| *d > 0)));
+                }
+            }
+            if let Some((_, name, delay)) = best {
+                st.recommended_proxy = Some(name);
+                st.recommended_delay_ms = delay;
+            }
+        }
+    }
+
+    let leaf_upper = leaf_name.trim().to_ascii_uppercase();
+    let leaf_lower = leaf_name.trim().to_ascii_lowercase();
+    if matches!(leaf_upper.as_str(), "REJECT" | "REJECT-DROP") {
+        st.ok = false;
+        st.detail = Some(format!(
+            "Clash 跳板出口（{}）当前指向 REJECT，导致所有启用 Clash 握手的节点及本地 SOCKS5 被阻断！",
+            chain.join(" → ")
+        ));
+    } else if leaf_upper == "DIRECT" {
+        st.ok = false;
+        st.detail = Some(format!(
+            "Clash 跳板出口（{}）当前指向 DIRECT（未走加密节点），请在 Clash 中切换为有效代理节点。",
+            chain.join(" → ")
+        ));
+    } else if leaf_lower == "antigravity-hub" || leaf_lower == "claude-singbox" {
+        st.ok = false;
+        st.detail = Some(format!(
+            "Clash 跳板出口（{}）指向本地隔离网关，会造成代理环路！请切换为正常机场节点。",
+            chain.join(" → ")
+        ));
+    } else if leaf_alive == Some(false) {
+        let rec_hint = st
+            .recommended_proxy
+            .as_deref()
+            .map(|r| format!("（可一键切换至健康节点「{r}」）"))
+            .unwrap_or_else(|| "（请在 Clash Verge 中切换为可用节点）".to_string());
+        st.ok = false;
+        st.detail = Some(format!(
+            "Clash 跳板当前节点「{leaf_name}」已离线（路径 {}），导致启用 Clash 握手的住宅 IP 及本地 SOCKS5 全部超时 EOF！{rec_hint}",
+            chain.join(" → ")
+        ));
+    } else {
+        st.ok = true;
+    }
+
+    st
+}
+
+/// Inspect Clash Verge's live mihomo detour chain via local UNIX socket / loopback controller.
+pub fn inspect_clash_detour_health() -> crate::models::ClashDetourHealth {
+    let dir = clash_verge_dir();
+    if !dir.is_dir() {
+        return crate::models::ClashDetourHealth::default();
+    }
+    let runtime_yaml = fs::read_to_string(dir.join("clash-verge.yaml")).ok();
+    let (Some(ep), secret) = find_mihomo_endpoint_and_secret(&dir, runtime_yaml.as_deref()) else {
+        return crate::models::ClashDetourHealth {
+            checked: true,
+            clash_running: false,
+            ok: false,
+            detail: Some("未检测到正在运行的 Clash Verge 内核控制接口，请确认 Clash Verge 已启动。".to_string()),
+            ..Default::default()
+        };
+    };
+    let Some(proxies_root) = mihomo_get_json(&ep, &secret, "/proxies") else {
+        return crate::models::ClashDetourHealth {
+            checked: true,
+            clash_running: false,
+            ok: false,
+            detail: Some("Clash Verge 内核未响应，请确认 Clash Verge 已启动。".to_string()),
+            ..Default::default()
+        };
+    };
+    let configs = mihomo_get_json(&ep, &secret, "/configs");
+    let rules = mihomo_get_json(&ep, &secret, "/rules");
+    let mode = configs
+        .as_ref()
+        .and_then(|c| c.get("mode"))
+        .and_then(|m| m.as_str());
+    evaluate_clash_detour_health(mode, &proxies_root, rules.as_ref())
+}
+
+/// Actively force mihomo to test the currently selected detour leaf proxy (and if dead,
+/// refresh the selector group's member delays concurrently) so manual `Selector` groups
+/// never get stuck with a stale `alive: true` cache after a node drops.
+pub fn probe_clash_detour_live() -> crate::models::ClashDetourHealth {
+    let initial = inspect_clash_detour_health();
+    if !initial.clash_running {
+        return initial;
+    }
+    let dir = clash_verge_dir();
+    let runtime_yaml = fs::read_to_string(dir.join("clash-verge.yaml")).ok();
+    let (Some(ep), secret) = find_mihomo_endpoint_and_secret(&dir, runtime_yaml.as_deref()) else {
+        return initial;
+    };
+
+    if let Some(ref leaf) = initial.leaf_proxy {
+        if !is_non_relay_proxy_name(leaf) {
+            let encoded_leaf = percent_encoding::utf8_percent_encode(
+                leaf,
+                percent_encoding::NON_ALPHANUMERIC,
+            )
+            .to_string();
+            let path = format!(
+                "/proxies/{encoded_leaf}/delay?timeout=4000&url=https://www.gstatic.com/generate_204"
+            );
+            let mut cmd = Command::new("/usr/bin/curl");
+            cmd.env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("ALL_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("all_proxy")
+                .args(["-sS", "--max-time", "5"]);
+            let url = match &ep {
+                MihomoEndpoint::Unix(sock) => {
+                    cmd.args(["--unix-socket", &sock.to_string_lossy()]);
+                    format!("http://localhost{path}")
+                }
+                MihomoEndpoint::Tcp(base) => format!("{base}{path}"),
+            };
+            if !secret.is_empty() {
+                cmd.args(["-H", &format!("Authorization: Bearer {secret}")]);
+            }
+            cmd.arg(url);
+            let _ = cmd.output();
+        }
+    }
+
+    let after_leaf = inspect_clash_detour_health();
+    if !after_leaf.ok {
+        // Refresh the selector group so recommended_proxy is freshly verified alive right now!
+        if let Some(ref grp) = after_leaf.selector_group {
+            let encoded_grp = percent_encoding::utf8_percent_encode(
+                grp,
+                percent_encoding::NON_ALPHANUMERIC,
+            )
+            .to_string();
+            let path = format!(
+                "/group/{encoded_grp}/delay?timeout=3500&url=https://www.gstatic.com/generate_204"
+            );
+            let mut cmd = Command::new("/usr/bin/curl");
+            cmd.env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("ALL_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("all_proxy")
+                .args(["-sS", "--max-time", "5"]);
+            let url = match &ep {
+                MihomoEndpoint::Unix(sock) => {
+                    cmd.args(["--unix-socket", &sock.to_string_lossy()]);
+                    format!("http://localhost{path}")
+                }
+                MihomoEndpoint::Tcp(base) => format!("{base}{path}"),
+            };
+            if !secret.is_empty() {
+                cmd.args(["-H", &format!("Authorization: Bearer {secret}")]);
+            }
+            cmd.arg(url);
+            let _ = cmd.output();
+            return inspect_clash_detour_health();
+        }
+    }
+    after_leaf
+}
+
+/// Switch Clash Verge's detour selector group (e.g. `Proxies`) to a healthy alive node via mihomo API.
+pub fn switch_clash_detour_to_healthy_node(
+    preferred_proxy: Option<&str>,
+) -> Result<ActionFeedback, String> {
+    let health = inspect_clash_detour_health();
+    if !health.clash_running {
+        return Err(health
+            .detail
+            .unwrap_or_else(|| "未检测到正在运行的 Clash Verge 内核".to_string()));
+    }
+    let group = health
+        .selector_group
+        .clone()
+        .ok_or_else(|| "未能识别 Clash 可切换代理组，请在 Clash Verge 中手动切换可用节点。".to_string())?;
+    let target = preferred_proxy
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| health.recommended_proxy.clone())
+        .ok_or_else(|| {
+            format!(
+                "Clash 代理组「{group}」中暂未找到已测活的可用节点，请先在 Clash Verge 中执行延迟测试或更新订阅。"
+            )
+        })?;
+
+    let dir = clash_verge_dir();
+    let runtime_yaml = fs::read_to_string(dir.join("clash-verge.yaml")).ok();
+    let (Some(ep), secret) = find_mihomo_endpoint_and_secret(&dir, runtime_yaml.as_deref()) else {
+        return Err("未找到 Clash Verge 控制接口".to_string());
+    };
+
+    let encoded_group = percent_encoding::utf8_percent_encode(
+        &group,
+        percent_encoding::NON_ALPHANUMERIC,
+    )
+    .to_string();
+    let body = json!({ "name": target }).to_string();
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy")
+        .args(["-sS", "-X", "PUT", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "2"]);
+    let url = match ep {
+        MihomoEndpoint::Unix(sock) => {
+            cmd.args(["--unix-socket", &sock.to_string_lossy()]);
+            format!("http://localhost/proxies/{encoded_group}")
+        }
+        MihomoEndpoint::Tcp(base) => format!("{base}/proxies/{encoded_group}"),
+    };
+    cmd.args(["-H", "Content-Type: application/json"]);
+    if !secret.is_empty() {
+        cmd.args(["-H", &format!("Authorization: Bearer {secret}")]);
+    }
+    cmd.args(["-d", &body, &url]);
+    let out = cmd.output().map_err(|e| format!("调用 Clash 控制接口失败: {e}"))?;
+    let code: u16 = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    if !out.status.success() || !(200..300).contains(&code) {
+        return Err(format!(
+            "切换 Clash 代理组「{group}」到「{target}」失败（HTTP {code}）"
+        ));
+    }
+
+    let after = inspect_clash_detour_health();
+    if !after.ok {
+        return Err(after
+            .detail
+            .unwrap_or_else(|| format!("已切换为「{target}」，但跳板健康校验仍未通过")));
+    }
+
+    Ok(ActionFeedback {
+        ok: true,
+        message: format!("已将 Clash 跳板切换至健康节点「{target}」"),
+        detail: Some(format!(
+            "代理组 {}：{} → {}（当前路径：{}）",
+            group,
+            health.leaf_proxy.as_deref().unwrap_or("原节点"),
+            target,
+            after.route_chain.as_deref().unwrap_or(&target),
+        )),
+    })
+}
+
 // ============================================================================
 // Auto-Discovery of Existing Local Antigravity Logins & Legacy Clash Verge Config
 // ============================================================================
@@ -3155,5 +3629,51 @@ delete: []
                 );
             }
         }
+    }
+
+    #[test]
+    fn clash_detour_health_detects_dead_leaf_and_recommends_healthy_peer() {
+        let proxies = json!({
+            "proxies": {
+                "Final": { "type": "Selector", "now": "Proxies", "all": ["Proxies", "DIRECT"] },
+                "Proxies": {
+                    "type": "Selector",
+                    "now": "TW-07",
+                    "all": ["Traffic: 0 GB / 200 GB", "TW-07", "JP-01", "US-01", "Antigravity-Hub"]
+                },
+                "Traffic: 0 GB / 200 GB": { "type": "Trojan", "alive": true, "history": [{"delay": 10}] },
+                "TW-07": { "type": "Trojan", "alive": false, "history": [{"delay": 0}] },
+                "JP-01": { "type": "Trojan", "alive": true, "history": [{"delay": 88}] },
+                "US-01": { "type": "Trojan", "alive": true, "history": [{"delay": 181}] },
+                "Antigravity-Hub": { "type": "Http", "alive": true, "history": [{"delay": 5}] }
+            }
+        });
+        let rules = json!({
+            "rules": [
+                { "type": "GeoIP", "payload": "cn", "proxy": "DIRECT" },
+                { "type": "Match", "payload": "", "proxy": "Final" }
+            ]
+        });
+
+        let st = evaluate_clash_detour_health(Some("rule"), &proxies, Some(&rules));
+        assert!(!st.ok, "dead TW-07 leaf must be flagged unhealthy");
+        assert_eq!(st.route_chain.as_deref(), Some("Final → Proxies → TW-07"));
+        assert_eq!(st.selector_group.as_deref(), Some("Proxies"));
+        assert_eq!(st.leaf_proxy.as_deref(), Some("TW-07"));
+        assert_eq!(st.leaf_alive, Some(false));
+        assert_eq!(st.recommended_proxy.as_deref(), Some("JP-01"));
+        assert_eq!(st.recommended_delay_ms, Some(88));
+
+        // Direct mode must also fail-closed
+        let direct_st = evaluate_clash_detour_health(Some("direct"), &proxies, Some(&rules));
+        assert!(!direct_st.ok);
+
+        // When switched to healthy JP-01, health must become ok
+        let mut healthy_proxies = proxies.clone();
+        healthy_proxies["proxies"]["Proxies"]["now"] = json!("JP-01");
+        let ok_st = evaluate_clash_detour_health(Some("rule"), &healthy_proxies, Some(&rules));
+        assert!(ok_st.ok);
+        assert_eq!(ok_st.leaf_proxy.as_deref(), Some("JP-01"));
+        assert_eq!(ok_st.leaf_alive, Some(true));
     }
 }

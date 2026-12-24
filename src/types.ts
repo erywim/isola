@@ -417,6 +417,21 @@ export interface SecurityGuardReport {
   checkedAt: string;
 }
 
+export interface ClashDetourHealth {
+  checked: boolean;
+  clashRunning: boolean;
+  ok: boolean;
+  mode: string | null;
+  routeChain: string | null;
+  selectorGroup: string | null;
+  leafProxy: string | null;
+  leafAlive: boolean | null;
+  leafDelayMs: number | null;
+  recommendedProxy: string | null;
+  recommendedDelayMs: number | null;
+  detail: string | null;
+}
+
 export interface PortBinding {
   accountId: string;
   accountName: string;
@@ -424,6 +439,12 @@ export interface PortBinding {
   nodeName: string;
   port: number;
   listening: boolean;
+  health?: "healthy" | "checking" | "degraded" | "unhealthy" | string;
+  healthDetail?: string | null;
+  recentErrorCount?: number;
+  latencyMs?: number | null;
+  lastHeartbeatAt?: number | null;
+  consecutiveFailures?: number;
 }
 
 export interface EngineStatus {
@@ -440,6 +461,13 @@ export interface EngineStatus {
   autostartInstalled: boolean;
   autostartLoaded: boolean;
   autostartDisabledBySystem: boolean;
+  appManagementGranted: boolean;
+  appManagementNeedsRestart: boolean;
+  appManagementState: "granted" | "denied" | "unknown" | string;
+  appBundlePath: string | null;
+  clashDetour?: ClashDetourHealth | null;
+  monitorLastSweepAt?: number | null;
+  monitorIntervalSecs?: number;
   lastError: string | null;
   autoReassignedNotes: string[];
 }

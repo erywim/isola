@@ -1222,6 +1222,43 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
         });
     }
 
+    // 12. macOS App Management (TCC kTCCServiceSystemPolicyAppBundles — mandatory before app use)
+    let app_mgmt = inspect_app_management_status();
+    if app_mgmt.granted && !app_mgmt.needs_restart {
+        items.push(PreflightItem {
+            id: "app_management".into(),
+            title: "12. macOS「App 管理」权限 (TCC)".into(),
+            status: CheckStatus::Ok,
+            detail: "已获 macOS「App 管理」权限并生效，可安全安装和更新隔离所需的本地应用组件。".into(),
+            action_id: Some("open_app_management_settings".into()),
+            action_label: Some("查看系统权限".into()),
+            secondary_action_id: None,
+            secondary_action_label: None,
+        });
+    } else if app_mgmt.needs_restart {
+        items.push(PreflightItem {
+            id: "app_management".into(),
+            title: "12. macOS「App 管理」权限 (TCC)".into(),
+            status: CheckStatus::Missing,
+            detail: "已在系统设置开启「App 管理」权限，但 macOS 要求退出并重新打开 Isola 后才会正式生效。".into(),
+            action_id: Some("open_app_management_settings".into()),
+            action_label: Some("打开 App 管理".into()),
+            secondary_action_id: None,
+            secondary_action_label: None,
+        });
+    } else {
+        items.push(PreflightItem {
+            id: "app_management".into(),
+            title: "12. macOS「App 管理」权限 (TCC)".into(),
+            status: CheckStatus::Missing,
+            detail: "尚未授予「App 管理」权限：请在「系统设置 → 隐私与安全性 → App 管理」开启 Isola 并重启应用。".into(),
+            action_id: Some("open_app_management_settings".into()),
+            action_label: Some("前往「App 管理」授权".into()),
+            secondary_action_id: Some("reveal_app_in_finder".into()),
+            secondary_action_label: Some("在访达中显示".into()),
+        });
+    }
+
     // Extra risk detectors (warnings, never block all_critical_ready)
     items.extend(build_extra_risk_items(magpie_base_url.as_deref()));
 
@@ -1232,6 +1269,7 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
         "browser_broker",
         "claude_cli",
         "shell_path",
+        "app_management",
     ];
     let all_critical_ready = items
         .iter()
@@ -2533,6 +2571,328 @@ pub fn open_login_items_settings() -> Result<ActionFeedback, String> {
         detail: Some(
             "请在「允许在后台」列表中确认 Isola（sing-box）开关已打开，开好后返回本软件会自动识别。".into(),
         ),
+    })
+}
+
+// ============================================================================
+// macOS "App Management" (TCC kTCCServiceSystemPolicyAppBundles) Mandatory Gate
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppManagementAuthState {
+    Granted,
+    Denied,
+    Unknown,
+}
+
+impl AppManagementAuthState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Granted => "granted",
+            Self::Denied => "denied",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppManagementStatus {
+    pub granted: bool,
+    pub granted_at_launch: bool,
+    pub needs_restart: bool,
+    pub state: &'static str,
+    pub app_bundle_path: Option<String>,
+}
+
+static APP_MANAGEMENT_LAUNCH_INITIALIZED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+static APP_MANAGEMENT_EVER_DENIED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn resolve_app_bundle_from_exe(exe: &Path) -> Option<PathBuf> {
+    exe.ancestors()
+        .find(|p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("app")))
+        .map(Path::to_path_buf)
+}
+
+pub fn current_app_bundle_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    resolve_app_bundle_from_exe(&exe)
+}
+
+#[cfg(target_os = "macos")]
+mod macos_tcc {
+    use super::AppManagementAuthState;
+    use std::ffi::{c_char, c_int, c_void};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+
+    const RTLD_LAZY: c_int = 0x1;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const BLOCK_IS_GLOBAL: i32 = 1 << 28;
+
+    const TCC_FRAMEWORK_PATH: &[u8] =
+        b"/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC\0";
+    const TCC_SERVICE_APP_BUNDLES: &[u8] = b"kTCCServiceSystemPolicyAppBundles\0";
+
+    type TccPreflightFn = unsafe extern "C" fn(*const c_void, *const c_void) -> c_int;
+    type TccRequestFn = unsafe extern "C" fn(*const c_void, *const c_void, *const c_void);
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    extern "C" {
+        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        static _NSConcreteGlobalBlock: c_void;
+    }
+
+    #[repr(C)]
+    struct BlockDescriptor {
+        reserved: usize,
+        size: usize,
+    }
+
+    #[repr(C)]
+    pub(super) struct GlobalBlock {
+        isa: *const c_void,
+        flags: i32,
+        reserved: i32,
+        invoke: extern "C" fn(*const GlobalBlock, u8),
+        descriptor: *const BlockDescriptor,
+    }
+
+    // SAFETY: GlobalBlock is immutable once constructed and uses BLOCK_IS_GLOBAL
+    // so Apple's libclosure treats Block_copy / Block_release as no-ops.
+    unsafe impl Sync for GlobalBlock {}
+    unsafe impl Send for GlobalBlock {}
+
+    static BLOCK_DESCRIPTOR: BlockDescriptor = BlockDescriptor {
+        reserved: 0,
+        size: std::mem::size_of::<GlobalBlock>(),
+    };
+
+    static LAST_REQUEST_DONE: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn tcc_request_callback(_block: *const GlobalBlock, _granted: u8) {
+        LAST_REQUEST_DONE.store(true, Ordering::Release);
+    }
+
+    pub(super) fn global_request_block() -> &'static GlobalBlock {
+        static BLOCK: OnceLock<&'static GlobalBlock> = OnceLock::new();
+        *BLOCK.get_or_init(|| {
+            let b = Box::new(GlobalBlock {
+                isa: std::ptr::addr_of!(_NSConcreteGlobalBlock),
+                flags: BLOCK_IS_GLOBAL,
+                reserved: 0,
+                invoke: tcc_request_callback,
+                descriptor: &BLOCK_DESCRIPTOR,
+            });
+            Box::leak(b)
+        })
+    }
+
+    struct TccApi {
+        preflight: Option<TccPreflightFn>,
+        request: Option<TccRequestFn>,
+    }
+
+    // SAFETY: Function pointers loaded from the process-lifetime TCC framework handle.
+    unsafe impl Sync for TccApi {}
+    unsafe impl Send for TccApi {}
+
+    fn tcc_api() -> &'static TccApi {
+        static API: OnceLock<TccApi> = OnceLock::new();
+        API.get_or_init(|| unsafe {
+            let handle = dlopen(TCC_FRAMEWORK_PATH.as_ptr() as *const c_char, RTLD_LAZY);
+            if handle.is_null() {
+                return TccApi {
+                    preflight: None,
+                    request: None,
+                };
+            }
+            let preflight_sym = dlsym(handle, b"TCCAccessPreflight\0".as_ptr() as *const c_char);
+            let request_sym = dlsym(handle, b"TCCAccessRequest\0".as_ptr() as *const c_char);
+            let preflight = if preflight_sym.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut c_void, TccPreflightFn>(
+                    preflight_sym,
+                ))
+            };
+            let request = if request_sym.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut c_void, TccRequestFn>(
+                    request_sym,
+                ))
+            };
+            TccApi { preflight, request }
+        })
+    }
+
+    pub(super) fn check_app_bundles_preflight() -> AppManagementAuthState {
+        let Some(preflight) = tcc_api().preflight else {
+            return AppManagementAuthState::Unknown;
+        };
+        unsafe {
+            let svc = CFStringCreateWithCString(
+                std::ptr::null(),
+                TCC_SERVICE_APP_BUNDLES.as_ptr() as *const c_char,
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            if svc.is_null() {
+                return AppManagementAuthState::Unknown;
+            }
+            let rc = preflight(svc, std::ptr::null());
+            CFRelease(svc);
+            match rc {
+                0 => AppManagementAuthState::Granted,
+                1 => AppManagementAuthState::Denied,
+                2 => AppManagementAuthState::Unknown,
+                _ => AppManagementAuthState::Unknown,
+            }
+        }
+    }
+
+    /// Ask macOS TCC for `kTCCServiceSystemPolicyAppBundles` asynchronously on a detached thread
+    /// so macOS can register Isola in System Settings -> Privacy & Security -> App Management
+    /// (or show a native prompt if eligible) without ever blocking the GUI thread.
+    pub(super) fn trigger_app_bundles_request_nonblocking() {
+        let Some(request) = tcc_api().request else {
+            return;
+        };
+        LAST_REQUEST_DONE.store(false, Ordering::Release);
+        let block_ptr = global_request_block() as *const GlobalBlock as usize;
+        std::thread::spawn(move || unsafe {
+            let svc = CFStringCreateWithCString(
+                std::ptr::null(),
+                TCC_SERVICE_APP_BUNDLES.as_ptr() as *const c_char,
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            if svc.is_null() {
+                return;
+            }
+            request(svc, std::ptr::null(), block_ptr as *const c_void);
+            CFRelease(svc);
+        });
+        // Give macOS a brief window (~180ms) to register the app entry before opening System Settings.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(180);
+        while std::time::Instant::now() < deadline && !LAST_REQUEST_DONE.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+pub fn check_app_management_permission_live() -> AppManagementAuthState {
+    #[cfg(target_os = "macos")]
+    {
+        macos_tcc::check_app_bundles_preflight()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        AppManagementAuthState::Granted
+    }
+}
+
+/// Snapshot App Management permission once right when Isola starts.
+/// macOS requires quitting and relaunching an app before newly granted App Management
+/// permission takes effect inside the running process.
+pub fn init_app_management_launch_snapshot() -> bool {
+    APP_MANAGEMENT_LAUNCH_INITIALIZED.get_or_init(|| {
+        if check_app_management_permission_live() != AppManagementAuthState::Granted {
+            APP_MANAGEMENT_EVER_DENIED.store(true, std::sync::atomic::Ordering::Release);
+        }
+    });
+    !APP_MANAGEMENT_EVER_DENIED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn compute_app_management_status(
+    live: AppManagementAuthState,
+    ever_denied_in_process: bool,
+    app_bundle_path: Option<String>,
+) -> AppManagementStatus {
+    let granted = live == AppManagementAuthState::Granted;
+    let needs_restart = granted && ever_denied_in_process;
+    AppManagementStatus {
+        granted,
+        granted_at_launch: !ever_denied_in_process,
+        needs_restart,
+        state: live.as_str(),
+        app_bundle_path,
+    }
+}
+
+pub fn inspect_app_management_status() -> AppManagementStatus {
+    let _ = init_app_management_launch_snapshot();
+    let live = check_app_management_permission_live();
+    if live != AppManagementAuthState::Granted {
+        APP_MANAGEMENT_EVER_DENIED.store(true, std::sync::atomic::Ordering::Release);
+    }
+    let ever_denied = APP_MANAGEMENT_EVER_DENIED.load(std::sync::atomic::Ordering::Acquire);
+    let bundle = current_app_bundle_path().map(|p| p.to_string_lossy().to_string());
+    compute_app_management_status(live, ever_denied, bundle)
+}
+
+/// True ONLY when App Management permission is currently granted AND already active
+/// in this process (i.e. granted when this process launched, not pending restart).
+pub fn is_app_management_effective() -> bool {
+    let st = inspect_app_management_status();
+    st.granted && !st.needs_restart
+}
+
+pub fn open_app_management_settings() -> Result<ActionFeedback, String> {
+    #[cfg(target_os = "macos")]
+    {
+        if check_app_management_permission_live() != AppManagementAuthState::Granted {
+            macos_tcc::trigger_app_bundles_request_nonblocking();
+        }
+    }
+    let opened = Command::new("open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles")
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !opened {
+        let _ = Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy")
+            .spawn();
+    }
+    Ok(ActionFeedback {
+        ok: true,
+        message: "已打开 macOS「App 管理」权限页".into(),
+        detail: Some(
+            "请在「隐私与安全性 → App 管理」中开启 Isola（若系统提示“直至退出”，点击「退出并重新打开」即可自动生效）。".into(),
+        ),
+    })
+}
+
+pub fn reveal_current_app_in_finder() -> Result<ActionFeedback, String> {
+    let target = current_app_bundle_path()
+        .or_else(|| std::env::current_exe().ok())
+        .ok_or_else(|| "无法定位当前 Isola 应用路径".to_string())?;
+    let ok = Command::new("open")
+        .arg("-R")
+        .arg(&target)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        return Err(format!("无法在访达中显示 {}", target.display()));
+    }
+    Ok(ActionFeedback {
+        ok: true,
+        message: "已在访达中定位 Isola".into(),
+        detail: Some(format!(
+            "可直接把 {} 拖入系统设置的「App 管理」列表，或点左下角「+」选中它。",
+            target.display()
+        )),
     })
 }
 
@@ -5149,5 +5509,65 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), "orig");
         assert!(!created.exists());
         let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn app_management_status_transitions_and_bundle_resolution() {
+        // 1. Denied at launch & still denied -> not granted, no restart banner yet
+        let s1 = compute_app_management_status(AppManagementAuthState::Denied, true, None);
+        assert!(!s1.granted);
+        assert!(!s1.needs_restart);
+        assert_eq!(s1.state, "denied");
+
+        // 2. Denied earlier in process, user just toggled ON in System Settings -> needs restart!
+        let s2 = compute_app_management_status(
+            AppManagementAuthState::Granted,
+            true,
+            Some("/Applications/Isola.app".into()),
+        );
+        assert!(s2.granted);
+        assert!(s2.needs_restart);
+        assert_eq!(s2.state, "granted");
+
+        // 3. Relaunched after granting (never denied in this process) -> effective immediately!
+        let s3 = compute_app_management_status(AppManagementAuthState::Granted, false, None);
+        assert!(s3.granted);
+        assert!(!s3.needs_restart);
+
+        // 4. Bundle path resolution from MacOS executable path
+        assert_eq!(
+            resolve_app_bundle_from_exe(Path::new(
+                "/Users/demo/Isola.app/Contents/MacOS/claude-proxy-hub"
+            )),
+            Some(PathBuf::from("/Users/demo/Isola.app"))
+        );
+        assert_eq!(
+            resolve_app_bundle_from_exe(Path::new("/usr/local/bin/claude-proxy-hub")),
+            None
+        );
+
+        // 5. Verify macOS TCC preflight executes cleanly without panicking
+        let live = check_app_management_permission_live();
+        assert!(matches!(
+            live,
+            AppManagementAuthState::Granted
+                | AppManagementAuthState::Denied
+                | AppManagementAuthState::Unknown
+        ));
+
+        // 6. Verify Apple Clang global block ABI against libSystem's real _Block_copy / _Block_release
+        #[cfg(target_os = "macos")]
+        {
+            extern "C" {
+                fn _Block_copy(a_block: *const std::ffi::c_void) -> *const std::ffi::c_void;
+                fn _Block_release(a_block: *const std::ffi::c_void);
+            }
+            let blk = macos_tcc::global_request_block() as *const _ as *const std::ffi::c_void;
+            unsafe {
+                let copied = _Block_copy(blk);
+                assert_eq!(copied, blk, "BLOCK_IS_GLOBAL copy must return the same pointer");
+                _Block_release(copied);
+            }
+        }
     }
 }

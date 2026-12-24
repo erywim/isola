@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   Copy,
   FileSearch,
   FolderInput,
@@ -8,13 +9,14 @@ import {
   Loader2,
   Network,
   Plus,
+  RotateCw,
   Search,
   Settings2,
   Sparkles,
   Trash2,
   X,
 } from "lucide-react";
-import type { AppState, EngineStatus, ProxyNode } from "../types";
+import type { AppState, EngineStatus, PortBinding, ProxyNode } from "../types";
 import { NetCoffeeReportModal } from "./NetCoffeeReportModal";
 
 interface Props {
@@ -52,6 +54,8 @@ interface Props {
     customPort?: number | null
   ) => Promise<void>;
   onTestNodeLocalSocks: (nodeId: string) => Promise<void>;
+  onSwitchClashDetour?: (preferredProxy?: string | null) => Promise<void>;
+  switchingClashDetour?: boolean;
   onCopyText: (text: string, label: string) => void;
   onImportLegacy: () => Promise<void>;
   onProbeNode: (nodeId: string) => Promise<void>;
@@ -257,6 +261,8 @@ export const NodesView: React.FC<Props> = ({
   onAddResidentialNode,
   onToggleNodeLocalSocks,
   onTestNodeLocalSocks,
+  onSwitchClashDetour,
+  switchingClashDetour = false,
   onCopyText,
   onImportLegacy,
   onProbeNode,
@@ -365,16 +371,37 @@ export const NodesView: React.FC<Props> = ({
     return m;
   }, [state.accounts, state.magpieBindings, state.serviceAccounts, state.antigravity?.activeAccountId]);
 
-  // Live listening status for dedicated node SOCKS5 ports
-  const socksListeningMap = useMemo(() => {
-    const m = new Map<string, boolean>();
+  // Live health & listening status for dedicated node SOCKS5 ports and any active bindings
+  const socksBindingMap = useMemo(() => {
+    const m = new Map<string, PortBinding>();
     for (const p of engine?.activePorts ?? []) {
       if (p.accountId.startsWith("socks-")) {
-        m.set(p.nodeId, p.listening);
+        m.set(p.nodeId, p);
       }
     }
     return m;
   }, [engine?.activePorts]);
+
+  const nodeUnhealthyBindingMap = useMemo(() => {
+    const m = new Map<string, PortBinding>();
+    for (const p of engine?.activePorts ?? []) {
+      if (p.health === "unhealthy" && !m.has(p.nodeId)) {
+        m.set(p.nodeId, p);
+      }
+    }
+    return m;
+  }, [engine?.activePorts]);
+
+  const formatProbeAge = (checkedAt?: string | null): string | null => {
+    if (!checkedAt) return null;
+    const ms = Date.now() - Date.parse(checkedAt);
+    if (!Number.isFinite(ms) || ms < 30 * 60 * 1000) return null;
+    const mins = Math.floor(ms / 60000);
+    if (mins < 60) return `${mins}分钟前测速`;
+    const hours = Math.floor(mins / 60);
+    if (hours < 24) return `${hours}小时前测速`;
+    return `${Math.floor(hours / 24)}天前测速`;
+  };
 
   const filteredNodes = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -899,8 +926,32 @@ export const NodesView: React.FC<Props> = ({
             const restricted = Boolean(
               probe?.ipReport?.regionRestricted || probe?.netCoffee?.regionRestricted
             );
-            const socksLive = socksListeningMap.get(node.id) ?? false;
+            const socksBinding = socksBindingMap.get(node.id) ?? null;
+            const unhealthyBinding =
+              (socksBinding?.health === "unhealthy" ? socksBinding : null) ??
+              nodeUnhealthyBindingMap.get(node.id) ??
+              null;
+            const socksLive = socksBinding?.listening ?? false;
+            const socksUnhealthy = Boolean(
+              socksBinding && (socksBinding.health === "unhealthy" || !socksBinding.listening)
+            );
+            const socksChecking = Boolean(
+              socksBinding && socksBinding.listening && socksBinding.health === "checking"
+            );
+            const socksHeartbeatTime = socksBinding?.lastHeartbeatAt
+              ? new Date(socksBinding.lastHeartbeatAt * 1000).toLocaleTimeString([], {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                  second: "2-digit",
+                })
+              : null;
             const isHomeportProxy = node.protocol === "http" || node.protocol === "socks";
+            const clashDetourBadForNode = Boolean(
+              node.detourEnabled &&
+                engine?.clashDetour?.checked &&
+                !engine.clashDetour.ok
+            );
+            const probeAge = formatProbeAge(probe?.checkedAt);
 
             return (
               <div
@@ -912,7 +963,11 @@ export const NodesView: React.FC<Props> = ({
                   <div className="flex items-center gap-2 flex-wrap">
                     <span
                       className={`w-2 h-2 rounded-full shrink-0 ${
-                        !probe
+                        unhealthyBinding || clashDetourBadForNode
+                          ? "bg-rose-500 animate-pulse"
+                          : socksChecking
+                          ? "bg-amber-400"
+                          : !probe
                           ? "bg-slate-300"
                           : probe.ok && !restricted
                           ? "bg-emerald-500"
@@ -927,8 +982,13 @@ export const NodesView: React.FC<Props> = ({
                       {node.server}:{node.serverPort}
                     </span>
                     {node.detourEnabled && (
-                      <span className="text-[11px] text-violet-700 font-medium">
+                      <span
+                        className={`text-[11px] font-medium ${
+                          clashDetourBadForNode ? "text-rose-600" : "text-violet-700"
+                        }`}
+                      >
                         · {isHomeportProxy ? "Clash 握手" : "跳板"} :{node.detourPort}
+                        {clashDetourBadForNode ? "（异常）" : ""}
                       </span>
                     )}
                     {boundItems.map((b, idx) => (
@@ -960,15 +1020,50 @@ export const NodesView: React.FC<Props> = ({
                               "本地 SOCKS5 地址（指纹浏览器选 SOCKS5，账密留空）"
                             )
                           }
-                          className="btn-press inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-emerald-50 hover:bg-emerald-100/80 text-emerald-800 font-mono text-[11.5px]"
-                          title="点击复制 socks5://127.0.0.1:端口（兼容 SOCKS5 与 HTTP，指纹浏览器账密留空）"
+                          className={`btn-press inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md font-mono text-[11.5px] ${
+                            socksUnhealthy
+                              ? "bg-rose-50 hover:bg-rose-100/80 text-rose-800 border border-rose-200/90"
+                              : socksChecking
+                              ? "bg-amber-50 hover:bg-amber-100/80 text-amber-800 border border-amber-200/80"
+                              : "bg-emerald-50 hover:bg-emerald-100/80 text-emerald-800"
+                          }`}
+                          title={
+                            socksUnhealthy
+                              ? socksBinding?.healthDetail ?? "本地 SOCKS5 通道已掉线"
+                              : socksChecking
+                              ? "正在执行端到端心跳验证..."
+                              : `点击复制 socks5://127.0.0.1:${node.localSocksPort}${
+                                  socksHeartbeatTime
+                                    ? `（最近心跳通过：${socksHeartbeatTime}${
+                                        socksBinding?.latencyMs
+                                          ? ` · ${socksBinding.latencyMs}ms`
+                                          : ""
+                                      }）`
+                                    : ""
+                                }`
+                          }
                         >
                           <span
                             className={`w-1.5 h-1.5 rounded-full ${
-                              socksLive ? "bg-emerald-500" : "bg-amber-400"
+                              socksUnhealthy
+                                ? "bg-rose-500 animate-pulse"
+                                : socksChecking
+                                ? "bg-amber-400"
+                                : socksLive
+                                ? "bg-emerald-500"
+                                : "bg-amber-400"
                             }`}
                           />
                           SOCKS5 127.0.0.1:{node.localSocksPort}
+                          {socksUnhealthy ? (
+                            <span className="font-sans font-semibold text-[10.5px]">· 已掉线</span>
+                          ) : socksChecking ? (
+                            <span className="font-sans font-medium text-[10.5px]">· 检测中</span>
+                          ) : socksBinding?.latencyMs ? (
+                            <span className="font-sans text-[10.5px] opacity-85">
+                              · 在线 {socksBinding.latencyMs}ms
+                            </span>
+                          ) : null}
                           <Copy className="w-3 h-3 opacity-70" />
                         </button>
                         <button
@@ -1017,9 +1112,43 @@ export const NodesView: React.FC<Props> = ({
                         {probe.ipReport?.ipTypeConsensus === "datacenter" && (
                           <span className="text-amber-700">· 机房</span>
                         )}
+                        {probeAge && (
+                          <span className="text-[11px] text-[#a1a1a6]">· {probeAge}</span>
+                        )}
                       </>
                     )}
                   </div>
+
+                  {/* Live channel failure detail (never hidden behind stale probe green) */}
+                  {(unhealthyBinding || clashDetourBadForNode) && (
+                    <div className="pl-4 pt-0.5 flex items-center gap-2 flex-wrap text-[11.5px] text-rose-700">
+                      <span className="inline-flex items-center gap-1 leading-snug">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-rose-600" />
+                        {unhealthyBinding?.healthDetail ??
+                          engine?.clashDetour?.detail ??
+                          "代理通道异常，实际连接无法通过"}
+                      </span>
+                      {clashDetourBadForNode &&
+                        engine?.clashDetour?.recommendedProxy &&
+                        onSwitchClashDetour && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void onSwitchClashDetour(engine.clashDetour?.recommendedProxy)
+                            }
+                            disabled={switchingClashDetour}
+                            className="btn-press inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-medium disabled:opacity-50"
+                          >
+                            {switchingClashDetour ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <RotateCw className="w-3 h-3" />
+                            )}
+                            切换 Clash 至 {engine.clashDetour.recommendedProxy}
+                          </button>
+                        )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Right: Quiet Action Cluster */}

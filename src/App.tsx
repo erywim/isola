@@ -1,12 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
+  Activity,
   AlertTriangle,
   CheckCircle2,
   ExternalLink,
+  FolderOpen,
   Loader2,
   Network,
   Power,
   RotateCw,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Stethoscope,
@@ -65,6 +69,9 @@ export function App() {
   const [toast, setToast] = useState<Toast | null>(null);
   const [restarting, setRestarting] = useState(false);
   const [syncReloading, setSyncReloading] = useState(false);
+  const [switchingClashDetour, setSwitchingClashDetour] = useState(false);
+  const [sweepingHealth, setSweepingHealth] = useState(false);
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   const [engineChecked, setEngineChecked] = useState(false);
   const [gateBusy, setGateBusy] = useState(false);
   const [gateError, setGateError] = useState<string | null>(null);
@@ -94,6 +101,49 @@ export function App() {
       showToast(false, "同步重载引擎失败", String(err));
     } finally {
       setSyncReloading(false);
+    }
+  };
+
+  const handleSwitchClashDetour = async (preferredProxy?: string | null) => {
+    setSwitchingClashDetour(true);
+    try {
+      const res = await api.switchClashDetourNode(preferredProxy);
+      await refreshAll();
+      showToast(res.ok, res.message, res.detail);
+    } catch (err) {
+      showToast(false, "切换 Clash 跳板节点失败", String(err));
+    } finally {
+      setSwitchingClashDetour(false);
+    }
+  };
+
+  const handleSweepHealthNow = async () => {
+    setSweepingHealth(true);
+    try {
+      const eng = await api.triggerLiveHealthSweep();
+      setEngine(eng);
+      setNowSec(Math.floor(Date.now() / 1000));
+      const bad = eng.activePorts.filter((p) => p.health === "unhealthy");
+      if (bad.length > 0) {
+        showToast(
+          false,
+          `巡检发现 ${bad.length} 个代理通道掉线`,
+          bad
+            .slice(0, 2)
+            .map((p) => `${p.accountName} (:${p.port})：${p.healthDetail ?? "连接失败"}`)
+            .join("；")
+        );
+      } else {
+        showToast(
+          true,
+          `全部 ${eng.activePorts.length} 个活跃代理通道心跳正常`,
+          `后台每 ${eng.monitorIntervalSecs ?? 30} 秒自动持续巡检`
+        );
+      }
+    } catch (err) {
+      showToast(false, "实时巡检失败", String(err));
+    } finally {
+      setSweepingHealth(false);
     }
   };
 
@@ -150,13 +200,40 @@ export function App() {
     }
   }, [showToast]);
 
+  const appManagementReady = Boolean(
+    engine && engine.appManagementGranted && !engine.appManagementNeedsRestart
+  );
   const autostartReady = Boolean(
     engine &&
       engine.autostartInstalled &&
       engine.autostartLoaded &&
       !engine.autostartDisabledBySystem
   );
-  const showAutostartGate = engineChecked && !autostartReady;
+  const showPermissionGate = engineChecked && (!appManagementReady || !autostartReady);
+
+  const handleOpenAppManagementFromGate = useCallback(async () => {
+    setGateBusy(true);
+    setGateError(null);
+    try {
+      const res = await api.openMacosAppManagement();
+      showToast(res.ok, res.message, res.detail);
+      const eng = await api.getEngineStatus();
+      setEngine(eng);
+    } catch (err) {
+      setGateError(String(err));
+    } finally {
+      setGateBusy(false);
+    }
+  }, [showToast]);
+
+  const handleRevealAppFromGate = useCallback(async () => {
+    try {
+      const res = await api.revealAppInFinder();
+      showToast(res.ok, res.message, res.detail);
+    } catch (err) {
+      setGateError(String(err));
+    }
+  }, [showToast]);
 
   const handleEnableAutostartFromGate = useCallback(async () => {
     setGateBusy(true);
@@ -176,11 +253,12 @@ export function App() {
     }
   }, [refreshAll, showToast]);
 
-  // While the mandatory autostart gate is blocking the app:
+  // While the mandatory permission gate is blocking the app:
   // 1) Hide any native child checker webview so nothing sits above the mask.
-  // 2) Poll every 1.5s; if user just flipped macOS Login Items back ON, auto-register & unlock!
+  // 2) Poll every 1.5s to detect App Management toggle (prompting restart if needed)
+  //    and macOS Login Items toggle (auto-registering & unlocking once both are ready).
   useEffect(() => {
-    if (!showAutostartGate) return;
+    if (!showPermissionGate) return;
     void api.embedHideCheckerView().catch(() => {});
     const timer = setInterval(() => {
       void api
@@ -189,13 +267,19 @@ export function App() {
           const wasDisabled = prevBtmDisabledRef.current;
           prevBtmDisabledRef.current = eng.autostartDisabledBySystem;
           setEngine(eng);
-          if (eng.autostartInstalled && eng.autostartLoaded && !eng.autostartDisabledBySystem) {
+          const appMgmtOk = eng.appManagementGranted && !eng.appManagementNeedsRestart;
+          const autostartOk =
+            eng.autostartInstalled &&
+            eng.autostartLoaded &&
+            !eng.autostartDisabledBySystem;
+          if (appMgmtOk && autostartOk) {
             setGateError(null);
             await refreshAll();
             return;
           }
-          // User just turned the switch ON in macOS System Settings -> auto-bootstrap & close mask!
+          // User just turned the Login Items switch ON in macOS System Settings -> auto-bootstrap!
           if (
+            appMgmtOk &&
             wasDisabled &&
             !eng.autostartDisabledBySystem &&
             eng.autostartInstalled &&
@@ -216,7 +300,7 @@ export function App() {
         .catch(() => {});
     }, 1500);
     return () => clearInterval(timer);
-  }, [showAutostartGate, refreshAll]);
+  }, [showPermissionGate, refreshAll]);
 
   useEffect(() => {
     void (async () => {
@@ -232,6 +316,26 @@ export function App() {
       }
     })();
   }, [refreshAll]);
+
+  // Subscribe to instant push updates from the 24/7 background heartbeat monitor
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void listen<EngineStatus>("proxy-health-updated", (ev) => {
+      if (ev.payload) {
+        setEngine(ev.payload);
+        setNowSec(Math.floor(Date.now() / 1000));
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    const clock = setInterval(() => {
+      setNowSec(Math.floor(Date.now() / 1000));
+    }, 5000);
+    return () => {
+      if (unlisten) unlisten();
+      clearInterval(clock);
+    };
+  }, []);
 
   // Light polling for engine status, Magpie bridge drift/auto-bind & captured AdsPower /login URL
   useEffect(() => {
@@ -267,7 +371,7 @@ export function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
-      if (showAutostartGate || !engineChecked) return;
+      if (showPermissionGate || !engineChecked) return;
       const target = e.target as HTMLElement | null;
       const isEditing =
         target &&
@@ -296,7 +400,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [showAutostartGate, engineChecked, refreshAll]);
+  }, [showPermissionGate, engineChecked, refreshAll]);
 
   // Poll hardware slot container status gently every 8s while viewing Claude tab
   useEffect(() => {
@@ -494,6 +598,9 @@ export function App() {
       section: "公共资源",
       icon: Network,
       badge: state?.nodes.length,
+      hasAlert:
+        Boolean(engine?.clashDetour?.checked && !engine.clashDetour.ok) ||
+        (engine?.activePorts ?? []).some((p) => p.health === "unhealthy"),
     },
     {
       id: "diagnostics",
@@ -526,10 +633,10 @@ export function App() {
       {/* Left macOS Translucent Sidebar */}
       <aside
         className={`mac-sidebar w-[212px] shrink-0 border-r border-black/[0.06] flex flex-col justify-between ${
-          showAutostartGate || !engineChecked ? "pointer-events-none select-none" : ""
+          showPermissionGate || !engineChecked ? "pointer-events-none select-none" : ""
         }`}
-        aria-hidden={showAutostartGate || !engineChecked}
-        inert={showAutostartGate || !engineChecked}
+        aria-hidden={showPermissionGate || !engineChecked}
+        inert={showPermissionGate || !engineChecked}
       >
         <div>
           {/* Traffic lights safe spacing + Minimal Brand (draggable titlebar area) */}
@@ -596,61 +703,111 @@ export function App() {
           </nav>
         </div>
 
-        {/* Calm Bottom Status & In-App Restart */}
-        <div className="p-3 m-2.5 rounded-xl bg-white/75 border border-black/[0.05] space-y-2">
-          <div className="flex items-center justify-between text-[11.5px]">
-            <span
-              className={`inline-flex items-center gap-1.5 ${
-                engine?.running && !engine.configInSync
-                  ? "text-amber-700 font-medium"
-                  : "text-[#515154]"
-              }`}
-            >
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  engine?.running
-                    ? engine.configInSync
-                      ? "bg-emerald-500"
-                      : "bg-amber-500"
-                    : "bg-slate-300"
-                }`}
-              />
-              {engine?.running
-                ? engine.configInSync
-                  ? "引擎运行中"
-                  : "配置待同步"
-                : "引擎已停止"}
-            </span>
-            <span className="font-mono text-[11px] text-[#86868b] tabular-nums">
-              {engine?.activePorts.filter((p) => p.listening).length ?? 0} 端口
-            </span>
-          </div>
-          <div className="text-[11px] text-[#86868b] leading-tight">
-            {engine?.autostartDisabledBySystem
-              ? "需在系统设置允许后台自启"
-              : engine?.autostartInstalled && engine?.autostartLoaded
-              ? "开机自启 · 退出界面不断网"
-              : "退出界面不中断后台 sing-box"}
-          </div>
-          <button
-            onClick={handleRestartApp}
-            disabled={restarting}
-            className="btn-press w-full flex items-center justify-center gap-1.5 py-1.5 rounded-lg bg-black/[0.04] hover:bg-black/[0.08] text-[12px] font-medium text-[#424245] disabled:opacity-50"
-            title="重启管理界面（后台 sing-box 保持运行不中断）"
-          >
-            <RotateCw className={`w-3.5 h-3.5 ${restarting ? "animate-spin" : ""}`} />
-            {restarting ? "正在重启..." : "重启应用"}
-          </button>
-        </div>
+        {/* Calm Bottom Status & 24/7 Live Monitor */}
+        {(() => {
+          const unhealthyCount = (engine?.activePorts ?? []).filter(
+            (p) => p.health === "unhealthy"
+          ).length;
+          const checkingCount = (engine?.activePorts ?? []).filter(
+            (p) => p.health === "checking"
+          ).length;
+          const clashDetourBad = Boolean(
+            engine?.clashDetour?.checked && !engine.clashDetour.ok
+          );
+          const hasChannelIssue = Boolean(
+            engine?.running && (unhealthyCount > 0 || clashDetourBad)
+          );
+          const sweepAgo = engine?.monitorLastSweepAt
+            ? Math.max(0, nowSec - engine.monitorLastSweepAt)
+            : null;
+          const sweepText =
+            sweepAgo === null
+              ? "实时巡检启动中"
+              : sweepAgo < 10
+              ? "刚刚巡检"
+              : sweepAgo < 60
+              ? `${sweepAgo}s 前巡检`
+              : `${Math.floor(sweepAgo / 60)}m 前巡检`;
+          return (
+            <div className="p-3 m-2.5 rounded-xl bg-white/75 border border-black/[0.05] space-y-2">
+              <div className="flex items-center justify-between text-[11.5px]">
+                <span
+                  className={`inline-flex items-center gap-1.5 ${
+                    hasChannelIssue
+                      ? "text-rose-700 font-medium"
+                      : engine?.running && (!engine.configInSync || checkingCount > 0)
+                      ? "text-amber-700 font-medium"
+                      : "text-[#515154]"
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      !engine?.running
+                        ? "bg-slate-300"
+                        : hasChannelIssue
+                        ? "bg-rose-500 animate-pulse"
+                        : !engine.configInSync || checkingCount > 0
+                        ? "bg-amber-500"
+                        : "bg-emerald-500"
+                    }`}
+                  />
+                  {!engine?.running
+                    ? "引擎已停止"
+                    : hasChannelIssue
+                    ? "代理通道掉线"
+                    : !engine.configInSync
+                    ? "配置待同步"
+                    : checkingCount > 0
+                    ? "心跳检测中"
+                    : "实时监控正常"}
+                </span>
+                <span className="font-mono text-[11px] text-[#86868b] tabular-nums">
+                  {engine?.activePorts.filter((p) => p.listening).length ?? 0} 端口
+                </span>
+              </div>
+              <div className="text-[11px] text-[#86868b] leading-tight">
+                {clashDetourBad
+                  ? `Clash 节点「${engine?.clashDetour?.leafProxy ?? "当前"}」已离线`
+                  : unhealthyCount > 0
+                  ? `${unhealthyCount} 个代理端口心跳失败`
+                  : `每 ${engine?.monitorIntervalSecs ?? 30}s 巡检 · ${sweepText}`}
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  onClick={() => void handleSweepHealthNow()}
+                  disabled={sweepingHealth}
+                  className="btn-press flex items-center justify-center gap-1 py-1.5 rounded-lg bg-black/[0.04] hover:bg-black/[0.08] text-[11.5px] font-medium text-[#424245] disabled:opacity-50"
+                  title="立即向全部活跃代理端口发送端到端心跳检测（关闭界面也在后台每 30 秒持续监控）"
+                >
+                  {sweepingHealth ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Activity className="w-3 h-3 text-[#0071e3]" />
+                  )}
+                  {sweepingHealth ? "巡检中" : "立即巡检"}
+                </button>
+                <button
+                  onClick={handleRestartApp}
+                  disabled={restarting}
+                  className="btn-press flex items-center justify-center gap-1 py-1.5 rounded-lg bg-black/[0.04] hover:bg-black/[0.08] text-[11.5px] font-medium text-[#424245] disabled:opacity-50"
+                  title="重启管理界面（后台 sing-box 保持运行不中断）"
+                >
+                  <RotateCw className={`w-3 h-3 ${restarting ? "animate-spin" : ""}`} />
+                  {restarting ? "重启中" : "重启应用"}
+                </button>
+              </div>
+            </div>
+          );
+        })()}
       </aside>
 
       {/* Main Content Area */}
       <main
         className={`flex-1 flex flex-col min-w-0 overflow-hidden ${
-          showAutostartGate || !engineChecked ? "pointer-events-none select-none" : ""
+          showPermissionGate || !engineChecked ? "pointer-events-none select-none" : ""
         }`}
-        aria-hidden={showAutostartGate || !engineChecked}
-        inert={showAutostartGate || !engineChecked}
+        aria-hidden={showPermissionGate || !engineChecked}
+        inert={showPermissionGate || !engineChecked}
       >
         {/* Clean Single-Line Sticky Header (native draggable titlebar + double-click zoom) */}
         <header
@@ -707,6 +864,76 @@ export function App() {
                 className="btn-press shrink-0 inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[12px] font-medium"
               >
                 去「环境引导」修复
+              </button>
+            </div>
+          )}
+
+        {/* Global Clash Detour Health Alert (catches dead Clash node like Taiwan-07 causing SOCKS5 EOF!) */}
+        {engine?.clashDetour?.checked && !engine.clashDetour.ok && (
+          <div className="px-7 py-2.5 bg-rose-50 border-b border-rose-200/90 flex items-center justify-between gap-4 shrink-0">
+            <div className="flex items-start gap-2.5 min-w-0 text-[12.5px] text-rose-950 leading-relaxed">
+              <XCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <span className="font-semibold">Clash 跳板不可用：</span>
+                {engine.clashDetour.detail ??
+                  `当前节点「${engine.clashDetour.leafProxy ?? "未知"}」离线，所有启用 Clash 握手的住宅 IP 与本地 SOCKS5 端口将无法连通。`}
+              </div>
+            </div>
+            {engine.clashDetour.recommendedProxy ? (
+              <button
+                onClick={() =>
+                  void handleSwitchClashDetour(engine.clashDetour?.recommendedProxy)
+                }
+                disabled={switchingClashDetour}
+                className="btn-press shrink-0 inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[12px] font-medium disabled:opacity-60"
+              >
+                {switchingClashDetour ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RotateCw className="w-3.5 h-3.5" />
+                )}
+                {switchingClashDetour
+                  ? "切换中..."
+                  : `一键切换至 ${engine.clashDetour.recommendedProxy}${
+                      engine.clashDetour.recommendedDelayMs
+                        ? ` (${engine.clashDetour.recommendedDelayMs}ms)`
+                        : ""
+                    }`}
+              </button>
+            ) : (
+              <button
+                onClick={() => setTab("nodes")}
+                className="btn-press shrink-0 inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[12px] font-medium"
+              >
+                去「IP 节点池」排查
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Global Unhealthy Active Port Alert (when Clash detour is OK, e.g. upstream residential IP EOF) */}
+        {!(engine?.clashDetour?.checked && !engine.clashDetour.ok) &&
+          (engine?.activePorts ?? []).some((p) => p.health === "unhealthy") && (
+            <div className="px-7 py-2.5 bg-rose-50 border-b border-rose-200/90 flex items-center justify-between gap-4 shrink-0">
+              <div className="flex items-start gap-2.5 min-w-0 text-[12.5px] text-rose-950 leading-relaxed">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <span className="font-semibold">检测到代理通道连接失败：</span>
+                  {(engine?.activePorts ?? [])
+                    .filter((p) => p.health === "unhealthy")
+                    .slice(0, 2)
+                    .map(
+                      (p) =>
+                        `${p.accountName} (:${p.port}) — ${p.healthDetail ?? "出站连接异常"}`
+                    )
+                    .join("；")}
+                </div>
+              </div>
+              <button
+                onClick={() => setTab("nodes")}
+                className="btn-press shrink-0 inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[12px] font-medium"
+              >
+                前往节点池实测
               </button>
             </div>
           )}
@@ -1304,14 +1531,26 @@ export function App() {
                 try {
                   const next = await api.toggleNodeLocalSocks(nodeId, enabled, customPort);
                   setState(next);
-                  await refreshAll();
+                  const [eng] = await Promise.all([api.getEngineStatus(), refreshAll()]);
+                  setEngine(eng);
                   const target = next.nodes.find((n) => n.id === nodeId);
                   if (enabled && target?.localSocksPort) {
-                    showToast(
-                      true,
-                      `已开放本地 SOCKS5：127.0.0.1:${target.localSocksPort}`,
-                      "指纹浏览器选择 SOCKS5，主机 127.0.0.1，账密留空即可使用"
+                    const binding = eng.activePorts.find(
+                      (p) => p.accountId === `socks-${nodeId}`
                     );
+                    if (binding?.health === "unhealthy") {
+                      showToast(
+                        false,
+                        `本地 SOCKS5 127.0.0.1:${target.localSocksPort} 已监听，但端到端连通失败！`,
+                        binding.healthDetail ?? "请先排查上游住宅 IP 或 Clash 跳板节点后再填入指纹浏览器"
+                      );
+                    } else {
+                      showToast(
+                        true,
+                        `已开放并实测通过：127.0.0.1:${target.localSocksPort}`,
+                        "指纹浏览器选择 SOCKS5，主机 127.0.0.1，账密留空即可使用"
+                      );
+                    }
                   } else {
                     showToast(true, "已关闭该节点的本地 SOCKS5 端口");
                   }
@@ -1319,6 +1558,8 @@ export function App() {
                   showToast(false, "切换本地 SOCKS5 端口失败", String(err));
                 }
               }}
+              onSwitchClashDetour={handleSwitchClashDetour}
+              switchingClashDetour={switchingClashDetour}
               onTestNodeLocalSocks={async (nodeId) => {
                 try {
                   const res = await api.testNodeLocalSocks(nodeId);
@@ -1407,7 +1648,7 @@ export function App() {
         </div>
       </main>
 
-      {/* Initial 20ms Status Check Veil (prevents flashing unlocked UI before autostart check resolves) */}
+      {/* Initial Status Check Veil (prevents flashing unlocked UI before system permission checks resolve) */}
       {!engineChecked && (
         <div className="fixed inset-0 z-50 bg-[#f5f5f7]/90 backdrop-blur-md flex items-center justify-center">
           <div
@@ -1416,153 +1657,310 @@ export function App() {
           />
           <div className="flex items-center gap-2.5 text-[13px] text-[#6e6e73]">
             <Loader2 className="w-4 h-4 animate-spin text-[#0071e3]" />
-            正在检查开机自启与后台常驻状态...
+            正在检查系统权限与后台常驻状态...
           </div>
         </div>
       )}
 
-      {/* Mandatory Un-dismissable Autostart Permission Gate Overlay */}
-      {showAutostartGate && (
+      {/* Mandatory Un-dismissable System Permissions Gate Overlay (App Management + Autostart) */}
+      {showPermissionGate && (
         <div
-          className="fixed inset-0 z-50 bg-[#f5f5f7]/78 backdrop-blur-md flex flex-col"
+          className="fixed inset-0 z-50 bg-[#f5f5f7]/80 backdrop-blur-md flex flex-col"
           role="dialog"
           aria-modal="true"
-          aria-labelledby="autostart-gate-title"
+          aria-labelledby="permission-gate-title"
         >
           {/* Keep macOS window drag bar usable */}
           <div data-tauri-drag-region="deep" className="drag-region h-11 shrink-0" />
 
           <div className="flex-1 flex items-center justify-center p-6 -mt-6">
-            <div className="w-full max-w-[440px] bg-white rounded-2xl border border-black/[0.08] shadow-[0_24px_64px_rgba(0,0,0,0.12)] p-6 space-y-5">
-              <div className="flex items-start gap-3.5">
-                <div
-                  className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 ${
-                    engine?.autostartDisabledBySystem
-                      ? "bg-amber-50 text-amber-600"
-                      : "bg-[#0071e3]/10 text-[#0071e3]"
-                  }`}
-                >
-                  <Power className="w-5 h-5" />
-                </div>
-                <div className="space-y-1">
-                  <h2
-                    id="autostart-gate-title"
-                    className="text-[16px] font-semibold tracking-[-0.02em] text-[#1d1d1f]"
-                  >
-                    {engine?.autostartDisabledBySystem
-                      ? "请在系统设置中允许后台自启"
-                      : "开启开机自启权限以继续"}
-                  </h2>
-                  <p className="text-[12.5px] leading-relaxed text-[#6e6e73]">
-                    本软件的 <code className="font-mono text-[#1d1d1f]">sing-box</code> 承载所有 AI 代理流量。必须先开启开机自启权限，确保重启电脑自动拉起、随时关闭界面也不会中断代理连接。
-                  </p>
-                </div>
-              </div>
-
-              {/* Compact 2-item live readiness status */}
-              <div className="rounded-xl bg-[#f5f5f7]/80 border border-black/[0.05] divide-y divide-black/[0.05] text-[12.5px]">
-                <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
-                  <span className="text-[#424245]">macOS 开机自启配置</span>
-                  <span
-                    className={
-                      engine?.autostartInstalled
-                        ? "text-emerald-700 font-medium"
-                        : "text-[#86868b]"
-                    }
-                  >
-                    {engine?.autostartInstalled ? "已写入" : "待开启"}
-                  </span>
-                </div>
-                <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
-                  <span className="text-[#424245]">后台常驻权限与运行状态</span>
-                  <span
-                    className={
-                      engine?.autostartDisabledBySystem
-                        ? "text-amber-700 font-medium"
-                        : engine?.autostartLoaded
-                        ? "text-emerald-700 font-medium"
-                        : "text-[#86868b]"
-                    }
-                  >
-                    {engine?.autostartDisabledBySystem
-                      ? "系统设置中已关闭"
-                      : engine?.autostartLoaded
-                      ? "已授权生效"
-                      : "未启动"}
-                  </span>
-                </div>
-              </div>
-
-              {engine?.autostartDisabledBySystem && (
-                <div className="rounded-xl px-3.5 py-2.5 bg-amber-50/90 border border-amber-200/80 text-[12px] text-amber-900 leading-relaxed space-y-1">
-                  <div className="font-medium">开启方法（设置好后本窗口会自动解锁）：</div>
-                  <div>
-                    点击下方按钮进入 <strong>系统设置 → 通用 → 登录项与扩展</strong>，在{" "}
-                    <strong>允许在后台</strong> 中打开 <strong>Isola</strong>。
-                  </div>
-                </div>
-              )}
-
-              {gateError && (
-                <div className="rounded-xl px-3.5 py-2.5 bg-rose-50 border border-rose-200/80 text-[12px] text-rose-800 break-words">
-                  {gateError}
-                </div>
-              )}
-
-              <div className="space-y-2">
-                {engine?.autostartDisabledBySystem ? (
-                  <>
-                    <button
-                      onClick={async () => {
-                        setGateBusy(true);
-                        try {
-                          const res = await api.openMacosLoginItems();
-                          showToast(res.ok, res.message, res.detail);
-                        } catch (err) {
-                          setGateError(String(err));
-                        } finally {
-                          setGateBusy(false);
-                        }
-                      }}
-                      disabled={gateBusy}
-                      className="btn-press w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-[13.5px] font-medium disabled:opacity-50"
+            <div className="w-full max-w-[464px] bg-white rounded-2xl border border-black/[0.08] shadow-[0_24px_64px_rgba(0,0,0,0.12)] p-6 space-y-5">
+              {!appManagementReady ? (
+                <>
+                  <div className="flex items-start gap-3.5">
+                    <div
+                      className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 ${
+                        engine?.appManagementNeedsRestart
+                          ? "bg-emerald-50 text-emerald-600"
+                          : "bg-amber-50 text-amber-600"
+                      }`}
                     >
-                      <ExternalLink className="w-4 h-4" />
-                      打开系统「登录项与扩展」
-                    </button>
-                    <button
-                      onClick={() => void handleEnableAutostartFromGate()}
-                      disabled={gateBusy}
-                      className="btn-press w-full flex items-center justify-center gap-1.5 py-2 rounded-xl bg-black/[0.05] hover:bg-black/[0.09] text-[#1d1d1f] text-[12.5px] font-medium disabled:opacity-50"
-                    >
-                      {gateBusy ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      {engine?.appManagementNeedsRestart ? (
+                        <CheckCircle2 className="w-5 h-5" />
                       ) : (
-                        <RotateCw className="w-3.5 h-3.5" />
+                        <ShieldAlert className="w-5 h-5" />
                       )}
-                      {gateBusy ? "正在检测..." : "我已开启，立即检测"}
-                    </button>
-                  </>
-                ) : (
-                  <button
-                    onClick={() => void handleEnableAutostartFromGate()}
-                    disabled={gateBusy}
-                    className="btn-press w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-[13.5px] font-medium disabled:opacity-50"
-                  >
-                    {gateBusy ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <Power className="w-4 h-4" />
-                    )}
-                    {gateBusy ? "正在设置并启动后台..." : "一键开启开机自启"}
-                  </button>
-                )}
+                    </div>
+                    <div className="space-y-1">
+                      <h2
+                        id="permission-gate-title"
+                        className="text-[16px] font-semibold tracking-[-0.02em] text-[#1d1d1f]"
+                      >
+                        {engine?.appManagementNeedsRestart
+                          ? "「App 管理」权限已开启，请重启生效"
+                          : "请先授予「App 管理」权限以继续"}
+                      </h2>
+                      <p className="text-[12.5px] leading-relaxed text-[#6e6e73]">
+                        Isola 需要 macOS「App 管理」权限，才能安全安装、更新与配置本地隔离组件。未获取并生效前无法使用本软件。
+                      </p>
+                    </div>
+                  </div>
 
-                <div className="flex items-center justify-center gap-1.5 pt-1 text-[11.5px] text-[#86868b]">
-                  <Loader2 className="w-3 h-3 animate-spin" />
-                  <span>检测到开机自启生效后将自动关闭此遮罩</span>
-                </div>
-              </div>
+                  {/* Live 2-item mandatory permission checklist */}
+                  <div className="rounded-xl bg-[#f5f5f7]/80 border border-black/[0.05] divide-y divide-black/[0.05] text-[12.5px]">
+                    <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                      <span className="text-[#424245]">1. macOS「App 管理」权限</span>
+                      <span
+                        className={
+                          engine?.appManagementNeedsRestart
+                            ? "text-emerald-700 font-medium"
+                            : "text-amber-700 font-medium"
+                        }
+                      >
+                        {engine?.appManagementNeedsRestart ? "已开启 · 需重启生效" : "未授权（必需）"}
+                      </span>
+                    </div>
+                    <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                      <span className="text-[#424245]">2. macOS 开机后台自启权限</span>
+                      <span
+                        className={
+                          autostartReady
+                            ? "text-emerald-700 font-medium"
+                            : engine?.autostartDisabledBySystem
+                            ? "text-amber-700 font-medium"
+                            : "text-[#86868b]"
+                        }
+                      >
+                        {autostartReady
+                          ? "已授权生效"
+                          : engine?.autostartDisabledBySystem
+                          ? "系统设置中已关闭"
+                          : "待开启"}
+                      </span>
+                    </div>
+                  </div>
+
+                  {engine?.appManagementNeedsRestart ? (
+                    <div className="rounded-xl px-3.5 py-2.5 bg-emerald-50/90 border border-emerald-200/80 text-[12px] text-emerald-900 leading-relaxed space-y-1">
+                      <div className="font-medium">系统已记录授权，最后一步：</div>
+                      <div>
+                        按 macOS 安全策略，「App 管理」权限开启后必须退出并重新打开一次 <strong>Isola</strong> 才会生效。点击下方按钮立即重启即可进入。
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="rounded-xl px-3.5 py-2.5 bg-amber-50/90 border border-amber-200/80 text-[12px] text-amber-900 leading-relaxed space-y-1">
+                      <div className="font-medium">授权步骤：</div>
+                      <div>
+                        1. 点击下方按钮打开 <strong>系统设置 → 隐私与安全性 → App 管理</strong>；
+                      </div>
+                      <div>
+                        2. 开启 <strong>Isola</strong> 开关（若列表中暂未出现，可点左下角 <strong>「+」</strong> 添加本应用）；
+                      </div>
+                      <div>
+                        3. 当系统弹出“直至退出”提示时，点 <strong>「退出并重新打开」</strong> 即可自动解锁。
+                      </div>
+                    </div>
+                  )}
+
+                  {gateError && (
+                    <div className="rounded-xl px-3.5 py-2.5 bg-rose-50 border border-rose-200/80 text-[12px] text-rose-800 break-words">
+                      {gateError}
+                    </div>
+                  )}
+
+                  <div className="space-y-2">
+                    {engine?.appManagementNeedsRestart ? (
+                      <button
+                        onClick={() => void handleRestartApp()}
+                        disabled={restarting}
+                        className="btn-press w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[13.5px] font-medium disabled:opacity-50"
+                      >
+                        <RotateCw className={`w-4 h-4 ${restarting ? "animate-spin" : ""}`} />
+                        {restarting ? "正在重启 Isola..." : "立即重启 Isola 使权限生效"}
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          onClick={() => void handleOpenAppManagementFromGate()}
+                          disabled={gateBusy}
+                          className="btn-press w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-[13.5px] font-medium disabled:opacity-50"
+                        >
+                          {gateBusy ? (
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                          ) : (
+                            <ExternalLink className="w-4 h-4" />
+                          )}
+                          打开系统「App 管理」权限设置
+                        </button>
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            onClick={() => void handleRestartApp()}
+                            disabled={restarting}
+                            className="btn-press flex items-center justify-center gap-1.5 py-2 rounded-xl bg-black/[0.05] hover:bg-black/[0.09] text-[#1d1d1f] text-[12px] font-medium disabled:opacity-50"
+                            title="已在系统设置打开开关但点了“以后”时，点此重启 Isola 即可生效"
+                          >
+                            <RotateCw className={`w-3.5 h-3.5 ${restarting ? "animate-spin" : ""}`} />
+                            {restarting ? "正在重启..." : "已开启，重启生效"}
+                          </button>
+                          <button
+                            onClick={() => void handleRevealAppFromGate()}
+                            className="btn-press flex items-center justify-center gap-1.5 py-2 rounded-xl bg-black/[0.05] hover:bg-black/[0.09] text-[#1d1d1f] text-[12px] font-medium"
+                            title="在访达中定位 Isola.app，方便拖入或通过「+」添加到 App 管理"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5" />
+                            在访达中定位 Isola
+                          </button>
+                        </div>
+                      </>
+                    )}
+
+                    <div className="flex items-center justify-center gap-1.5 pt-1 text-[11.5px] text-[#86868b]">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      <span>
+                        {engine?.appManagementNeedsRestart
+                          ? "重启 Isola 后将自动检测权限并进入主界面"
+                          : "正在持续检测授权状态，开启并重启后自动解锁"}
+                      </span>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="flex items-start gap-3.5">
+                    <div
+                      className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 ${
+                        engine?.autostartDisabledBySystem
+                          ? "bg-amber-50 text-amber-600"
+                          : "bg-[#0071e3]/10 text-[#0071e3]"
+                      }`}
+                    >
+                      <Power className="w-5 h-5" />
+                    </div>
+                    <div className="space-y-1">
+                      <h2
+                        id="permission-gate-title"
+                        className="text-[16px] font-semibold tracking-[-0.02em] text-[#1d1d1f]"
+                      >
+                        {engine?.autostartDisabledBySystem
+                          ? "请在系统设置中允许后台自启"
+                          : "开启开机自启权限以继续"}
+                      </h2>
+                      <p className="text-[12.5px] leading-relaxed text-[#6e6e73]">
+                        本软件的 <code className="font-mono text-[#1d1d1f]">sing-box</code> 承载所有 AI 代理流量。必须先开启开机自启权限，确保重启电脑自动拉起、随时关闭界面也不会中断代理连接。
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Compact live readiness status */}
+                  <div className="rounded-xl bg-[#f5f5f7]/80 border border-black/[0.05] divide-y divide-black/[0.05] text-[12.5px]">
+                    <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                      <span className="text-[#424245]">1. macOS「App 管理」权限</span>
+                      <span className="text-emerald-700 font-medium">已授权生效</span>
+                    </div>
+                    <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                      <span className="text-[#424245]">2. macOS 开机自启配置</span>
+                      <span
+                        className={
+                          engine?.autostartInstalled
+                            ? "text-emerald-700 font-medium"
+                            : "text-[#86868b]"
+                        }
+                      >
+                        {engine?.autostartInstalled ? "已写入" : "待开启"}
+                      </span>
+                    </div>
+                    <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                      <span className="text-[#424245]">3. 后台常驻权限与运行状态</span>
+                      <span
+                        className={
+                          engine?.autostartDisabledBySystem
+                            ? "text-amber-700 font-medium"
+                            : engine?.autostartLoaded
+                            ? "text-emerald-700 font-medium"
+                            : "text-[#86868b]"
+                        }
+                      >
+                        {engine?.autostartDisabledBySystem
+                          ? "系统设置中已关闭"
+                          : engine?.autostartLoaded
+                          ? "已授权生效"
+                          : "未启动"}
+                      </span>
+                    </div>
+                  </div>
+
+                  {engine?.autostartDisabledBySystem && (
+                    <div className="rounded-xl px-3.5 py-2.5 bg-amber-50/90 border border-amber-200/80 text-[12px] text-amber-900 leading-relaxed space-y-1">
+                      <div className="font-medium">开启方法（设置好后本窗口会自动解锁）：</div>
+                      <div>
+                        点击下方按钮进入 <strong>系统设置 → 通用 → 登录项与扩展</strong>，在{" "}
+                        <strong>允许在后台</strong> 中打开 <strong>Isola</strong>。
+                      </div>
+                    </div>
+                  )}
+
+                  {gateError && (
+                    <div className="rounded-xl px-3.5 py-2.5 bg-rose-50 border border-rose-200/80 text-[12px] text-rose-800 break-words">
+                      {gateError}
+                    </div>
+                  )}
+
+                  <div className="space-y-2">
+                    {engine?.autostartDisabledBySystem ? (
+                      <>
+                        <button
+                          onClick={async () => {
+                            setGateBusy(true);
+                            try {
+                              const res = await api.openMacosLoginItems();
+                              showToast(res.ok, res.message, res.detail);
+                            } catch (err) {
+                              setGateError(String(err));
+                            } finally {
+                              setGateBusy(false);
+                            }
+                          }}
+                          disabled={gateBusy}
+                          className="btn-press w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-[13.5px] font-medium disabled:opacity-50"
+                        >
+                          <ExternalLink className="w-4 h-4" />
+                          打开系统「登录项与扩展」
+                        </button>
+                        <button
+                          onClick={() => void handleEnableAutostartFromGate()}
+                          disabled={gateBusy}
+                          className="btn-press w-full flex items-center justify-center gap-1.5 py-2 rounded-xl bg-black/[0.05] hover:bg-black/[0.09] text-[#1d1d1f] text-[12.5px] font-medium disabled:opacity-50"
+                        >
+                          {gateBusy ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <RotateCw className="w-3.5 h-3.5" />
+                          )}
+                          {gateBusy ? "正在检测..." : "我已开启，立即检测"}
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        onClick={() => void handleEnableAutostartFromGate()}
+                        disabled={gateBusy}
+                        className="btn-press w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-[13.5px] font-medium disabled:opacity-50"
+                      >
+                        {gateBusy ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Power className="w-4 h-4" />
+                        )}
+                        {gateBusy ? "正在设置并启动后台..." : "一键开启开机自启"}
+                      </button>
+                    )}
+
+                    <div className="flex items-center justify-center gap-1.5 pt-1 text-[11.5px] text-[#86868b]">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      <span>检测到开机自启生效后将自动关闭此遮罩</span>
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
           </div>
         </div>

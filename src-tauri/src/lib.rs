@@ -16,13 +16,13 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     webview::{NewWindowResponse, WebviewBuilder},
-    AppHandle, LogicalPosition, LogicalSize, Manager, Rect, State, WebviewUrl,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Rect, State, WebviewUrl,
 };
 use uuid::Uuid;
 
@@ -34,11 +34,13 @@ use crate::accounts::{
     sync_runtime_scripts, terminate_account_processes,
 };
 use crate::installer::{
-    copy_lulu_rules_path, detect_magpie, fix_shell_path, generate_lulu_rules, install_chrome_app,
-    install_claude_cli_in_terminal, install_global_shim, install_lulu_app, install_singbox_binary,
-    open_external_url, open_login_items_settings, open_lulu_and_privacy_settings,
-    restore_previous_shim, run_full_diagnostics, run_preflight, set_autostart_launch_agent,
-    stop_legacy_docker_proxy, verify_firewall_ready_for_launch,
+    copy_lulu_rules_path, detect_magpie, fix_shell_path, generate_lulu_rules,
+    init_app_management_launch_snapshot, install_chrome_app, install_claude_cli_in_terminal,
+    install_global_shim, install_lulu_app, install_singbox_binary, is_app_management_effective,
+    open_app_management_settings, open_external_url, open_login_items_settings,
+    open_lulu_and_privacy_settings, restore_previous_shim, reveal_current_app_in_finder,
+    run_full_diagnostics, run_preflight, set_autostart_launch_agent, stop_legacy_docker_proxy,
+    verify_firewall_ready_for_launch,
 };
 use crate::installer::{
     apply_and_restart_clash_guard, apply_clash_guard, install_pf_guard, run_automatic_maintenance,
@@ -56,10 +58,11 @@ use crate::antigravity::{
     adopt_existing_antigravity_into_state, apply_antigravity_clash_routing as apply_ag_clash,
     cleanup_deleted_service_account, get_service_account_chrome_pids,
     get_service_accounts_runtime_info, import_clash_antigravity_nodes_into_state,
-    inspect_antigravity_clash_status, open_service_account_browser,
-    remove_antigravity_clash_routing as remove_ag_clash, restart_clash_verge_and_verify,
-    run_antigravity_http_probe, sanitize_extra_process_names,
-    sync_antigravity_clash_scripts_if_enabled, terminate_service_account_chrome,
+    inspect_antigravity_clash_status, inspect_clash_detour_health, open_service_account_browser,
+    probe_clash_detour_live, remove_antigravity_clash_routing as remove_ag_clash,
+    restart_clash_verge_and_verify, run_antigravity_http_probe, sanitize_extra_process_names,
+    switch_clash_detour_to_healthy_node, sync_antigravity_clash_scripts_if_enabled,
+    terminate_service_account_chrome,
 };
 use crate::hardware_slots::{
     build_slot_images, cleanup_deleted_hardware_slot, download_linux_claude, download_linux_magpie,
@@ -81,8 +84,9 @@ use crate::models::{
 use crate::parser::{build_residential_proxy_node, parse_link, parse_links_batch};
 use crate::singbox::{
     auto_resolve_port_conflicts, check_url_via_local_proxy, is_live_config_in_sync,
-    probe_node_ephemeral, read_log_tail, restricted_region_name, switch_residential_protocol,
-    terminate_inspector_process, SingboxManager,
+    probe_node_ephemeral, read_log_tail, restricted_region_name,
+    run_lightweight_heartbeat_via_port, switch_residential_protocol, terminate_inspector_process,
+    SingboxManager, LIVE_MONITOR_INTERVAL_SECS,
 };
 use crate::storage::{
     allocate_port, allocate_service_port, allocate_slot_gateway_port, allocate_slot_subnet_octet,
@@ -109,6 +113,263 @@ pub struct ManagedState {
     pub last_maintenance_warnings: Mutex<Vec<String>>,
     /// Current watchdog alert (replaced every tick, so it clears once the takeover is gone).
     pub watchdog_alert: Mutex<Option<String>>,
+    /// Signal pair to wake the 24/7 live proxy health monitor thread immediately on reload/failover.
+    pub monitor_wake: Arc<(Mutex<bool>, Condvar)>,
+    /// Per-node last desktop notification state `(was_ok, sent_at)` to prevent notification spam.
+    pub monitor_last_notified: Mutex<HashMap<String, (bool, Instant)>>,
+    /// Live health summary line inside the macOS menu bar tray menu.
+    pub tray_status_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+}
+
+impl ManagedState {
+    pub fn wake_health_monitor(&self) {
+        let (lock, cv) = &*self.monitor_wake;
+        if let Ok(mut flagged) = lock.lock() {
+            *flagged = true;
+            cv.notify_one();
+        }
+    }
+}
+
+fn send_macos_health_notification(title: &str, body: &str, urgent: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let script = if urgent {
+            "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv) sound name \"Basso\"\nend run"
+        } else {
+            "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run"
+        };
+        let _ = Command::new("/usr/bin/osascript")
+            .args(["-e", script, "--", title, body])
+            .output();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (title, body, urgent);
+    }
+}
+
+fn update_tray_health_indicator(app: &AppHandle, eng: &EngineStatus) {
+    let total = eng.active_ports.len();
+    let unhealthy: Vec<&crate::models::PortBinding> = eng
+        .active_ports
+        .iter()
+        .filter(|p| p.health == "unhealthy")
+        .collect();
+    let clash_bad = eng
+        .clash_detour
+        .as_ref()
+        .is_some_and(|c| c.checked && !c.ok);
+
+    let (tooltip, menu_label) = if !eng.running {
+        (
+            "Isola · 引擎已停止".to_string(),
+            "○ 代理引擎已停止".to_string(),
+        )
+    } else if clash_bad {
+        let leaf = eng
+            .clash_detour
+            .as_ref()
+            .and_then(|c| c.leaf_proxy.as_deref())
+            .unwrap_or("当前节点");
+        (
+            format!("Isola · ⚠️ Clash 跳板离线（{leaf}）"),
+            format!("⚠️ Clash 跳板异常：{leaf} 已离线"),
+        )
+    } else if !unhealthy.is_empty() {
+        let first = unhealthy[0];
+        (
+            format!(
+                "Isola · ⚠️ {} 个代理通道已掉线（:{}）",
+                unhealthy.len(),
+                first.port
+            ),
+            format!(
+                "⚠️ {} 个通道掉线：{} (:{})",
+                unhealthy.len(),
+                first.node_name,
+                first.port
+            ),
+        )
+    } else if total == 0 {
+        (
+            "Isola · 引擎待命（0 端口）".to_string(),
+            "● 实时监控中 · 暂无活跃端口".to_string(),
+        )
+    } else if eng.active_ports.iter().all(|p| p.health == "healthy") {
+        let min_lat = eng
+            .active_ports
+            .iter()
+            .filter_map(|p| p.latency_ms)
+            .min()
+            .map(|ms| format!(" · {ms}ms"))
+            .unwrap_or_default();
+        (
+            format!("Isola · {total} 个端口在线{min_lat}"),
+            format!("● 实时监控正常 · {total} 个端口在线{min_lat}"),
+        )
+    } else {
+        (
+            format!("Isola · 正在巡检 {total} 个端口"),
+            format!("◐ 正在巡检 {total} 个代理端口..."),
+        )
+    };
+
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let _ = tray.set_tooltip(Some(&tooltip));
+    }
+    if let Ok(guard) = app.state::<ManagedState>().tray_status_item.lock() {
+        if let Some(ref item) = *guard {
+            let _ = item.set_text(&menu_label);
+        }
+    }
+}
+
+/// Active end-to-end heartbeat sweep across every distinct active node currently mapped to a
+/// live `sing-box` port. Never touches Anthropic/Claude; uses 0-byte HTTP 204 endpoints with
+/// 1 retry, refreshes Clash mihomo live delay on detour failure, updates macOS tray + fires
+/// edge-triggered desktop notifications on drop/recovery.
+fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
+    let mgr = app.state::<ManagedState>();
+    let snapshot = match mgr.app_state.lock() {
+        Ok(g) => g.clone(),
+        Err(_) => return mgr.singbox.status(&crate::storage::default_state()),
+    };
+
+    let pre_status = mgr.singbox.status(&snapshot);
+    if !pre_status.running || pre_status.active_ports.is_empty() {
+        mgr.singbox.set_monitor_last_sweep_now();
+        let eng = mgr.singbox.status(&snapshot);
+        update_tray_health_indicator(app, &eng);
+        let _ = app.emit("proxy-health-updated", &eng);
+        return eng;
+    }
+
+    // Deduplicate active ports by node_id (prioritize local SOCKS5 ports first so browser gateways check first)
+    let mut targets: Vec<(crate::models::ProxyNode, u16, String)> = Vec::new();
+    let mut seen_nodes: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut ordered_ports = pre_status.active_ports.clone();
+    ordered_ports.sort_by_key(|p| if p.account_id.starts_with("socks-") { 0 } else { 1 });
+
+    for pb in &ordered_ports {
+        if !seen_nodes.insert(pb.node_id.clone()) {
+            continue;
+        }
+        if let Some(node) = snapshot.nodes.iter().find(|n| n.id == pb.node_id) {
+            targets.push((node.clone(), pb.port, pb.account_name.clone()));
+        }
+    }
+
+    let mut clash_live_checked: Option<crate::models::ClashDetourHealth> = None;
+
+    for (idx, (node, port, label)) in targets.into_iter().enumerate() {
+        if idx > 0 {
+            // Gently stagger heartbeats across distinct nodes to avoid synchronized bursts
+            std::thread::sleep(Duration::from_millis(350));
+        }
+
+        let probe_outcome: Result<u64, String> = if !crate::singbox::hub_owns_port(port) {
+            Err(format!("本地端口 127.0.0.1:{port} 未由 Isola 内置 sing-box 监听"))
+        } else if node.detour_enabled && !is_port_listening(node.detour_port) {
+            Err(format!(
+                "本地 Clash 跳板端口 {}:{} 未监听，请先启动 Clash Verge",
+                node.detour_host, node.detour_port
+            ))
+        } else {
+            match run_lightweight_heartbeat_via_port(port) {
+                Ok(ms) => Ok(ms),
+                Err(raw_err) => {
+                    if node.detour_enabled {
+                        // Force mihomo to test its active detour leaf (and refresh alternatives if dead!)
+                        let cd = clash_live_checked
+                            .get_or_insert_with(probe_clash_detour_live)
+                            .clone();
+                        if cd.checked && !cd.ok {
+                            Err(cd.detail.unwrap_or_else(|| {
+                                format!(
+                                    "Clash 跳板节点「{}」已离线（{}）",
+                                    cd.leaf_proxy.as_deref().unwrap_or("当前节点"),
+                                    raw_err
+                                )
+                            }))
+                        } else {
+                            Err(format!(
+                                "上游节点「{}」心跳超时/断连（{}）",
+                                node.name, raw_err
+                            ))
+                        }
+                    } else {
+                        Err(format!(
+                            "节点「{}」心跳超时/断连（{}）",
+                            node.name, raw_err
+                        ))
+                    }
+                }
+            }
+        };
+
+        let (ok, latency_ms, detail) = match probe_outcome {
+            Ok(ms) => (true, Some(ms), None),
+            Err(reason) => (false, None, Some(reason)),
+        };
+
+        let (prev_ok, _fails) =
+            mgr.singbox
+                .record_node_live_heartbeat(&node.id, ok, latency_ms, detail.clone());
+
+        // Edge-triggered macOS desktop notification (zero spam: notify on drop, remind at most every 10m, notify on recovery)
+        let should_notify = if let Ok(mut n_map) = mgr.monitor_last_notified.lock() {
+            let now = Instant::now();
+            match n_map.get(&node.id).copied() {
+                None => {
+                    if !ok {
+                        n_map.insert(node.id.clone(), (false, now));
+                        true
+                    } else {
+                        n_map.insert(node.id.clone(), (true, now));
+                        false
+                    }
+                }
+                Some((last_ok, sent_at)) => {
+                    if ok && !last_ok {
+                        n_map.insert(node.id.clone(), (true, now));
+                        true
+                    } else if !ok && (last_ok || now.duration_since(sent_at) >= Duration::from_secs(600)) {
+                        n_map.insert(node.id.clone(), (false, now));
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        } else {
+            false
+        };
+
+        if should_notify {
+            if ok && prev_ok == Some(false) {
+                let lat = latency_ms.map(|m| format!(" ({m}ms)")).unwrap_or_default();
+                send_macos_health_notification(
+                    "Isola · 代理通道已恢复",
+                    &format!("{label} (127.0.0.1:{port}) 已恢复正常连通{lat}"),
+                    false,
+                );
+            } else if !ok {
+                let reason = detail.as_deref().unwrap_or("端到端连接失败");
+                send_macos_health_notification(
+                    "Isola · 代理通道掉线告警",
+                    &format!("{label} (127.0.0.1:{port}) 已掉线：{reason}"),
+                    true,
+                );
+            }
+        }
+    }
+
+    mgr.singbox.set_monitor_last_sweep_now();
+    let eng = mgr.singbox.status(&snapshot);
+    update_tray_health_indicator(app, &eng);
+    let _ = app.emit("proxy-health-updated", &eng);
+    eng
 }
 
 /// Cheap guard health for the 4 s UI poll (no canary): L2 pf guard + L3 Clash guard + maintenance warnings.
@@ -570,6 +831,7 @@ fn start_or_reload_engine(mgr: State<'_, ManagedState>) -> Result<EngineStatus, 
     }
     let mut st = mgr.singbox.start_or_reload(&snapshot)?;
     st.auto_reassigned_notes = notes;
+    mgr.wake_health_monitor();
     Ok(st)
 }
 
@@ -578,6 +840,13 @@ fn stop_engine(mgr: State<'_, ManagedState>) -> Result<EngineStatus, String> {
     mgr.singbox.stop()?;
     let snapshot = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
     Ok(mgr.singbox.status(&snapshot))
+}
+
+#[tauri::command]
+async fn trigger_live_health_sweep(app: AppHandle) -> Result<EngineStatus, String> {
+    tokio::task::spawn_blocking(move || run_live_health_monitor_sweep(&app))
+        .await
+        .map_err(|e| format!("执行实时心跳巡检异常: {e}"))
 }
 
 #[tauri::command]
@@ -687,13 +956,13 @@ fn add_residential_node(
 }
 
 #[tauri::command]
-fn toggle_node_local_socks(
+async fn toggle_node_local_socks(
     node_id: String,
     enabled: bool,
     custom_port: Option<u16>,
     mgr: State<'_, ManagedState>,
 ) -> Result<AppState, String> {
-    let snapshot = {
+    let (snapshot, bound_port, detour_enabled, detour_host, detour_port) = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
         let target_port = if enabled {
             match custom_port {
@@ -722,16 +991,85 @@ fn toggle_node_local_socks(
         if enabled {
             node.local_socks_port = target_port;
         }
+        let d_en = node.detour_enabled;
+        let d_host = node.detour_host.clone();
+        let d_port = node.detour_port;
         save_state(&guard)?;
-        guard.clone()
+        (guard.clone(), target_port, d_en, d_host, d_port)
     };
 
     if enabled {
         mgr.singbox.start_or_reload(&snapshot)?;
+        // Immediately verify end-to-end reachability so we NEVER show a false-green SOCKS5 chip!
+        if let Some(port) = bound_port {
+            if detour_enabled && !is_port_listening(detour_port) {
+                mgr.singbox.record_node_live_probe(
+                    &node_id,
+                    false,
+                    Some(format!(
+                        "本地 Clash 跳板端口 {detour_host}:{detour_port} 未监听，请先启动 Clash Verge。"
+                    )),
+                );
+            } else if detour_enabled {
+                let cd = inspect_clash_detour_health();
+                if cd.checked && !cd.ok {
+                    mgr.singbox.record_node_live_probe(&node_id, false, cd.detail);
+                } else {
+                    match run_quick_socks5_connectivity_check(port).await {
+                        Ok(_) => mgr.singbox.record_node_live_probe(&node_id, true, None),
+                        Err(e) => mgr.singbox.record_node_live_probe(&node_id, false, Some(e)),
+                    }
+                }
+            } else {
+                match run_quick_socks5_connectivity_check(port).await {
+                    Ok(_) => mgr.singbox.record_node_live_probe(&node_id, true, None),
+                    Err(e) => mgr.singbox.record_node_live_probe(&node_id, false, Some(e)),
+                }
+            }
+        }
     } else {
         auto_reload_if_running(&mgr, &snapshot)?;
     }
     Ok(snapshot.redacted_for_ui())
+}
+
+async fn run_quick_socks5_connectivity_check(port: u16) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let out = curl_via_socks5_clean(
+            port,
+            &["--connect-timeout", "5", "--max-time", "8", "https://api.ipify.org"],
+        )?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!(
+                "端口 127.0.0.1:{port} 端到端实测失败（{}）",
+                if err.is_empty() {
+                    "连接超时或上游返回 EOF"
+                } else {
+                    &err
+                }
+            ));
+        }
+        let ip = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if ip.parse::<IpAddr>().is_err() {
+            return Err(format!("端口 127.0.0.1:{port} 未返回有效出口 IP（收到: {ip}）"));
+        }
+        Ok(ip)
+    })
+    .await
+    .map_err(|e| format!("快速连通性检测线程异常: {e}"))?
+}
+
+#[tauri::command]
+fn switch_clash_detour_node(
+    preferred_proxy: Option<String>,
+    mgr: State<'_, ManagedState>,
+) -> Result<ActionFeedback, String> {
+    let res = switch_clash_detour_to_healthy_node(preferred_proxy.as_deref())?;
+    let snapshot = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
+    mgr.singbox.mark_detour_nodes_recovered(&snapshot);
+    mgr.wake_health_monitor();
+    Ok(res)
 }
 
 struct StrictSocksProbeReport {
@@ -914,9 +1252,27 @@ async fn test_node_local_socks(
     };
 
     if detour_enabled && is_proxy_proto && !is_port_listening(detour_port) {
-        return Err(format!(
+        let msg = format!(
             "未检测到本地 Clash 跳板端口 {detour_host}:{detour_port}，请先启动 Clash 后再测。"
-        ));
+        );
+        mgr.singbox
+            .record_node_live_probe(&node_id, false, Some(msg.clone()));
+        return Err(msg);
+    }
+
+    if detour_enabled {
+        let cd = inspect_clash_detour_health();
+        if cd.checked && !cd.ok {
+            mgr.singbox
+                .record_node_live_probe(&node_id, false, cd.detail.clone());
+            return Ok(ActionFeedback {
+                ok: false,
+                message: format!(
+                    "SOCKS5 127.0.0.1:{port} 无法连通：Clash 跳板当前节点异常"
+                ),
+                detail: cd.detail,
+            });
+        }
     }
 
     // Auto-reconcile first: NEVER test against a stale sing-box/config.json!
@@ -934,6 +1290,7 @@ async fn test_node_local_socks(
 
     match run_strict_socks5_live_probe(port).await {
         Ok(rep) => {
+            mgr.singbox.record_node_live_probe(&node_id, true, None);
             let anthropic_note = if rep.anthropic_status == 403 {
                 format!("Anthropic 403(⚠️风控)")
             } else {
@@ -994,6 +1351,7 @@ async fn test_node_local_socks(
                                 // Reload sing-box loudly (NEVER swallow errors!) and verify the LIVE port!
                                 mgr.singbox.start_or_reload(&updated_snapshot)?;
                                 let live_rep = run_strict_socks5_live_probe(port).await?;
+                                mgr.singbox.record_node_live_probe(&node_id, true, None);
                                 let anthropic_note = if live_rep.anthropic_status == 403 {
                                     "Anthropic 403(⚠️风控)".to_string()
                                 } else {
@@ -1016,10 +1374,26 @@ async fn test_node_local_socks(
                 }
             }
 
+            let final_detail = if detour_enabled {
+                let cd = inspect_clash_detour_health();
+                if cd.checked && !cd.ok {
+                    format!(
+                        "{}（底层报错：{}）",
+                        cd.detail.unwrap_or_default(),
+                        first_err
+                    )
+                } else {
+                    first_err
+                }
+            } else {
+                first_err
+            };
+            mgr.singbox
+                .record_node_live_probe(&node_id, false, Some(final_detail.clone()));
             Ok(ActionFeedback {
                 ok: false,
                 message: format!("SOCKS5 127.0.0.1:{port} 严格实测未通过"),
-                detail: Some(first_err),
+                detail: Some(final_detail),
             })
         }
     }
@@ -1225,6 +1599,8 @@ async fn probe_node(
     if upgraded_to_socks || !is_live_config_in_sync(&snapshot) {
         auto_reload_if_running(&mgr, &snapshot)?;
     }
+    mgr.singbox
+        .record_node_live_probe(&node_id, result.ok, result.error.clone());
     Ok(result)
 }
 
@@ -2271,6 +2647,8 @@ async fn execute_preflight_action(
         "enable_autostart" => set_autostart_launch_agent(true, &snapshot, &mgr.singbox),
         "disable_autostart" => set_autostart_launch_agent(false, &snapshot, &mgr.singbox),
         "open_login_items_settings" => open_login_items_settings(),
+        "open_app_management_settings" => open_app_management_settings(),
+        "reveal_app_in_finder" => reveal_current_app_in_finder(),
         "install_pf_guard" | "repair_pf_guard" => install_pf_guard(),
         "uninstall_pf_guard" => uninstall_pf_guard(),
         "apply_clash_guard" => apply_clash_guard(),
@@ -2729,6 +3107,16 @@ fn set_singbox_autostart(
 #[tauri::command]
 fn open_macos_login_items() -> Result<ActionFeedback, String> {
     open_login_items_settings()
+}
+
+#[tauri::command]
+fn open_macos_app_management() -> Result<ActionFeedback, String> {
+    open_app_management_settings()
+}
+
+#[tauri::command]
+fn reveal_app_in_finder() -> Result<ActionFeedback, String> {
+    reveal_current_app_in_finder()
 }
 
 #[tauri::command]
@@ -3384,7 +3772,7 @@ async fn test_antigravity_gateway(
     account_id: Option<String>,
     mgr: State<'_, ManagedState>,
 ) -> Result<ActionFeedback, String> {
-    let (snapshot, label, port, detour_enabled, detour_host, detour_port, is_proxy_proto) = {
+    let (snapshot, node_id, label, port, detour_enabled, detour_host, detour_port, is_proxy_proto) = {
         let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
         let target_acc = match account_id
             .as_deref()
@@ -3442,6 +3830,7 @@ async fn test_antigravity_gateway(
         };
         (
             guard.clone(),
+            node.id.clone(),
             lbl,
             p,
             node.detour_enabled,
@@ -3452,9 +3841,25 @@ async fn test_antigravity_gateway(
     };
 
     if detour_enabled && is_proxy_proto && !is_port_listening(detour_port) {
-        return Err(format!(
+        let msg = format!(
             "未检测到本地 Clash 跳板端口 {detour_host}:{detour_port}，请先启动 Clash 后再测。"
-        ));
+        );
+        mgr.singbox
+            .record_node_live_probe(&node_id, false, Some(msg.clone()));
+        return Err(msg);
+    }
+
+    if detour_enabled {
+        let cd = inspect_clash_detour_health();
+        if cd.checked && !cd.ok {
+            mgr.singbox
+                .record_node_live_probe(&node_id, false, cd.detail.clone());
+            return Ok(ActionFeedback {
+                ok: false,
+                message: format!("{label} 无法连通：Clash 跳板当前节点异常"),
+                detail: cd.detail,
+            });
+        }
     }
 
     let mut synced_just_now = false;
@@ -3471,6 +3876,7 @@ async fn test_antigravity_gateway(
 
     match run_antigravity_http_probe(port).await {
         Ok(rep) => {
+            mgr.singbox.record_node_live_probe(&node_id, true, None);
             let sync_note = if synced_just_now {
                 "已先自动同步重载引擎 · "
             } else {
@@ -3553,7 +3959,9 @@ fn get_hardware_slots_overview(
 #[tauri::command]
 async fn prepare_hardware_slot_component(
     component: String,
+    download_mode: Option<String>,
     download_proxy: Option<String>,
+    app: AppHandle,
     mgr: State<'_, ManagedState>,
 ) -> Result<ActionFeedback, String> {
     let snapshot = {
@@ -4275,6 +4683,10 @@ fn sync_hardware_slot_magpie(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Capture App Management TCC permission state at process launch so we know if a newly granted
+    // permission in System Settings still requires quitting & reopening Isola to take effect.
+    let _ = init_app_management_launch_snapshot();
+
     // Only sync runtime scripts if state loaded cleanly (prevents corrupted state.json from wiping profiles!)
     let initial_state = match load_state() {
         Ok(st) => {
@@ -4294,6 +4706,9 @@ pub fn run() {
         last_magpie_guard_run: Mutex::new(None),
         last_maintenance_warnings: Mutex::new(Vec::new()),
         watchdog_alert: Mutex::new(None),
+        monitor_wake: Arc::new((Mutex::new(false), Condvar::new())),
+        monitor_last_notified: Mutex::new(HashMap::new()),
+        tray_status_item: Mutex::new(None),
     };
 
     tauri::Builder::default()
@@ -4322,6 +4737,36 @@ pub fn run() {
                     }));
                 });
             }
+            // 24/7 Active End-to-End Proxy Health Monitor (runs even when GUI is closed/hidden):
+            // Sweeps 2s after launch, then every LIVE_MONITOR_INTERVAL_SECS (30s) or immediately on wake.
+            {
+                let handle = app.handle().clone();
+                let wake = app.state::<ManagedState>().monitor_wake.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(2));
+                    loop {
+                        let h = handle.clone();
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                            let _ = run_live_health_monitor_sweep(&h);
+                        }));
+                        let (lock, cv) = &*wake;
+                        if let Ok(mut flagged) = lock.lock() {
+                            if !*flagged {
+                                let (guard, _) = cv
+                                    .wait_timeout(
+                                        flagged,
+                                        Duration::from_secs(LIVE_MONITOR_INTERVAL_SECS),
+                                    )
+                                    .unwrap_or_else(|e| e.into_inner());
+                                flagged = guard;
+                            }
+                            *flagged = false;
+                        } else {
+                            std::thread::sleep(Duration::from_secs(LIVE_MONITOR_INTERVAL_SECS));
+                        }
+                    }
+                });
+            }
             // If LaunchAgent plist exists & system allows it, ensure LaunchAgent + sing-box are online on startup
             let plist_exists = crate::singbox::launch_agent_plist_path().is_file();
             if plist_exists && !crate::singbox::is_launch_agent_disabled_by_system() {
@@ -4335,7 +4780,20 @@ pub fn run() {
                 }
             }
 
+            let status_item = MenuItem::with_id(
+                app,
+                "status",
+                "◐ 实时监控初始化中...",
+                false,
+                None::<&str>,
+            )?;
+            if let Ok(mut slot) = app.state::<ManagedState>().tray_status_item.lock() {
+                *slot = Some(status_item.clone());
+            }
+            let sep_top = PredefinedMenuItem::separator(app)?;
             let show_item = MenuItem::with_id(app, "show", "打开主界面", true, None::<&str>)?;
+            let sweep_item =
+                MenuItem::with_id(app, "sweep", "立即巡检全部通道", true, None::<&str>)?;
             let reload_item = MenuItem::with_id(app, "reload", "重载代理引擎", true, None::<&str>)?;
             let restart_item =
                 MenuItem::with_id(app, "restart", "重启 Isola", true, None::<&str>)?;
@@ -4349,21 +4807,34 @@ pub fn run() {
             )?;
             let menu = Menu::with_items(
                 app,
-                &[&show_item, &reload_item, &restart_item, &sep, &quit_item],
+                &[
+                    &status_item,
+                    &sep_top,
+                    &show_item,
+                    &sweep_item,
+                    &reload_item,
+                    &restart_item,
+                    &sep,
+                    &quit_item,
+                ],
             )?;
 
-            let mut tray_builder = TrayIconBuilder::new()
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
                 .menu(&menu)
-                .tooltip("Isola")
+                .tooltip("Isola · 实时监控中")
                 .on_menu_event(|app_handle, event| match event.id.as_ref() {
                     "show" => {
                         show_and_focus_main_window(app_handle);
+                    }
+                    "sweep" => {
+                        app_handle.state::<ManagedState>().wake_health_monitor();
                     }
                     "reload" => {
                         let mgr = app_handle.state::<ManagedState>();
                         let snapshot = mgr.app_state.lock().ok().map(|g| g.clone());
                         if let Some(st) = snapshot {
                             let _ = mgr.singbox.start_or_reload(&st);
+                            mgr.wake_health_monitor();
                         }
                     }
                     "restart" => {
@@ -4413,6 +4884,7 @@ pub fn run() {
             get_preflight,
             get_engine_status,
             get_guard_health,
+            trigger_live_health_sweep,
             start_or_reload_engine,
             stop_engine,
             get_logs,
@@ -4420,6 +4892,7 @@ pub fn run() {
             add_residential_node,
             toggle_node_local_socks,
             test_node_local_socks,
+            switch_clash_detour_node,
             import_legacy_nodes,
             update_node,
             delete_node,
@@ -4460,6 +4933,8 @@ pub fn run() {
             terminate_magpie_binding_sessions,
             set_singbox_autostart,
             open_macos_login_items,
+            open_macos_app_management,
+            reveal_app_in_finder,
             restart_app,
             get_service_accounts_runtime,
             create_service_account,
@@ -4493,6 +4968,11 @@ pub fn run() {
         .expect("error while building Isola")
         .run(|app_handle, event| match event {
             tauri::RunEvent::ExitRequested { code: None, api, .. } => {
+                // While macOS App Management permission is missing or awaiting restart to take effect,
+                // allow System Settings' "退出并重新打开" (Quit & Reopen) prompt to cleanly exit & relaunch Isola.
+                if !is_app_management_effective() {
+                    return;
+                }
                 // Cmd+Q / Dock "Quit": keep running hidden (watchdog stays alive). Programmatic
                 // exits (restart, code Some) are not affected.
                 api.prevent_exit();

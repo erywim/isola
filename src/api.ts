@@ -28,6 +28,8 @@ export const api = {
   getPreflight: () => invoke<PreflightReport>("get_preflight"),
   getEngineStatus: () => invoke<EngineStatus>("get_engine_status"),
   getGuardHealth: () => invoke<GuardHealth>("get_guard_health"),
+  triggerLiveHealthSweep: () =>
+    invoke<EngineStatus>("trigger_live_health_sweep"),
   startOrReloadEngine: () => invoke<EngineStatus>("start_or_reload_engine"),
   stopEngine: () => invoke<EngineStatus>("stop_engine"),
   getLogs: (maxLines = 200) => invoke<string[]>("get_logs", { maxLines }),
@@ -71,6 +73,10 @@ export const api = {
     }),
   testNodeLocalSocks: (nodeId: string) =>
     invoke<ActionFeedback>("test_node_local_socks", { nodeId }),
+  switchClashDetourNode: (preferredProxy?: string | null) =>
+    invoke<ActionFeedback>("switch_clash_detour_node", {
+      preferredProxy: preferredProxy ?? null,
+    }),
   importLegacyNodes: () => invoke<LegacyImportResult>("import_legacy_nodes"),
   updateNode: (input: {
     id: string;
@@ -210,6 +216,9 @@ export const api = {
   setSingboxAutostart: (enabled: boolean) =>
     invoke<ActionFeedback>("set_singbox_autostart", { enabled }),
   openMacosLoginItems: () => invoke<ActionFeedback>("open_macos_login_items"),
+  openMacosAppManagement: () =>
+    invoke<ActionFeedback>("open_macos_app_management"),
+  revealAppInFinder: () => invoke<ActionFeedback>("reveal_app_in_finder"),
   restartApp: () => invoke<void>("restart_app"),
 
   // Multi-provider service accounts (Antigravity / future OpenAI) & Clash Verge Antigravity routing

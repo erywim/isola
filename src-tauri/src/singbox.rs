@@ -115,11 +115,31 @@ pub fn trust_score_label(score: u32) -> &'static str {
     }
 }
 
+pub const LIVE_MONITOR_INTERVAL_SECS: u64 = 30;
+
+#[derive(Debug, Clone)]
+pub struct NodeLiveHealthRecord {
+    pub ok: bool,
+    pub checked_at_unix: i64,
+    pub latency_ms: Option<u64>,
+    pub consecutive_failures: u32,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentOutboundErrors {
+    pub count: u32,
+    pub last_ts_unix: i64,
+    pub last_reason: String,
+}
+
 pub struct SingboxManager {
     lifecycle_lock: Mutex<()>,
     child: Mutex<Option<Child>>,
     last_error: Mutex<Option<String>>,
     inspector_procs: Arc<Mutex<Vec<(u32, PathBuf)>>>,
+    node_live_probes: Mutex<HashMap<String, NodeLiveHealthRecord>>,
+    monitor_last_sweep_at: std::sync::atomic::AtomicI64,
 }
 
 impl Default for SingboxManager {
@@ -129,8 +149,225 @@ impl Default for SingboxManager {
             child: Mutex::new(None),
             last_error: Mutex::new(None),
             inspector_procs: Arc::new(Mutex::new(Vec::new())),
+            node_live_probes: Mutex::new(HashMap::new()),
+            monitor_last_sweep_at: std::sync::atomic::AtomicI64::new(0),
         }
     }
+}
+
+impl SingboxManager {
+    pub fn record_node_live_probe(&self, node_id: &str, ok: bool, detail: Option<String>) {
+        let _ = self.record_node_live_heartbeat(node_id, ok, None, detail);
+    }
+
+    /// Record an active end-to-end heartbeat result and return `(previous_ok, consecutive_failures)`
+    /// so the background monitor can trigger edge-only drop/recovery alerts without spamming.
+    pub fn record_node_live_heartbeat(
+        &self,
+        node_id: &str,
+        ok: bool,
+        latency_ms: Option<u64>,
+        detail: Option<String>,
+    ) -> (Option<bool>, u32) {
+        if let Ok(mut map) = self.node_live_probes.lock() {
+            let prev = map.get(node_id).cloned();
+            let prev_ok = prev.as_ref().map(|r| r.ok);
+            let consecutive_failures = if ok {
+                0
+            } else {
+                prev.map(|r| r.consecutive_failures.saturating_add(1))
+                    .unwrap_or(1)
+            };
+            map.insert(
+                node_id.to_string(),
+                NodeLiveHealthRecord {
+                    ok,
+                    checked_at_unix: Utc::now().timestamp(),
+                    latency_ms: if ok { latency_ms } else { None },
+                    consecutive_failures,
+                    detail: if ok { None } else { detail },
+                },
+            );
+            return (prev_ok, consecutive_failures);
+        }
+        (None, if ok { 0 } else { 1 })
+    }
+
+    pub fn set_monitor_last_sweep_now(&self) {
+        self.monitor_last_sweep_at
+            .store(Utc::now().timestamp(), std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn monitor_last_sweep_at(&self) -> Option<i64> {
+        let ts = self
+            .monitor_last_sweep_at
+            .load(std::sync::atomic::Ordering::Acquire);
+        (ts > 0).then_some(ts)
+    }
+
+    pub fn mark_detour_nodes_recovered(&self, state: &AppState) {
+        let now = Utc::now().timestamp();
+        if let Ok(mut map) = self.node_live_probes.lock() {
+            for node in &state.nodes {
+                if node.detour_enabled {
+                    map.insert(
+                        node.id.clone(),
+                        NodeLiveHealthRecord {
+                            ok: true,
+                            checked_at_unix: now,
+                            latency_ms: None,
+                            consecutive_failures: 0,
+                            detail: None,
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Lightweight, zero-body (HTTP 204), non-Anthropic end-to-end heartbeat through a live local
+/// `sing-box` port (`127.0.0.1:{port}`). Retries once against a second neutral 204 endpoint to
+/// eliminate single-packet jitter while catching real drops (dead Clash node, expired residential
+/// IP, auth failure, TCP EOF) within seconds.
+pub fn run_lightweight_heartbeat_via_port(port: u16) -> Result<u64, String> {
+    let proxy = format!("127.0.0.1:{port}");
+    let run_once = |url: &str| -> Result<u64, String> {
+        let started = std::time::Instant::now();
+        let out = Command::new("/usr/bin/curl")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("ALL_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("all_proxy")
+            .args([
+                "--socks5-hostname",
+                &proxy,
+                "--connect-timeout",
+                "5",
+                "--max-time",
+                "8",
+                "-sS",
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{http_code}",
+                url,
+            ])
+            .output()
+            .map_err(|e| format!("心跳探针启动失败: {e}"))?;
+        let code: u16 = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        if out.status.success() && (code == 204 || code == 200) {
+            return Ok(started.elapsed().as_millis() as u64);
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if !stderr.is_empty() {
+            Err(stderr)
+        } else {
+            Err(format!("HTTP {code}"))
+        }
+    };
+
+    match run_once("https://www.gstatic.com/generate_204") {
+        Ok(ms) => Ok(ms),
+        Err(first_err) => {
+            std::thread::sleep(Duration::from_millis(900));
+            match run_once("https://cp.cloudflare.com/generate_204") {
+                Ok(ms) => Ok(ms),
+                Err(second_err) => Err(if second_err == first_err {
+                    first_err
+                } else {
+                    format!("{first_err}；重试：{second_err}")
+                }),
+            }
+        }
+    }
+}
+
+/// Parse recent `sing-box.log` `ERROR` lines for outbound failures, e.g.:
+/// `+0800 2026-12-24 13:50:56 ERROR [2296578607 5.0s] connection: open connection to ... using outbound/socks[node-<id>]: EOF`
+/// Ignores entries older than `window_secs` or older than that node's `cleared_after` unix timestamp.
+pub fn parse_recent_outbound_errors(
+    lines: &[String],
+    now_unix: i64,
+    window_secs: i64,
+    cleared_after: &HashMap<String, i64>,
+) -> HashMap<String, RecentOutboundErrors> {
+    let mut out: HashMap<String, RecentOutboundErrors> = HashMap::new();
+    let cutoff = now_unix.saturating_sub(window_secs.max(1));
+
+    for line in lines {
+        if !line.contains(" ERROR ") || !line.contains("using outbound/") {
+            continue;
+        }
+        // Prefix format: "+0800 2026-12-24 13:50:56 ERROR ..."
+        let mut parts = line.splitn(4, ' ');
+        let (Some(tz), Some(date), Some(time), Some(rest)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let ts_str = format!("{tz} {date} {time}");
+        let Ok(dt) = chrono::DateTime::parse_from_str(&ts_str, "%z %Y-%m-%d %H:%M:%S") else {
+            continue;
+        };
+        let ts = dt.timestamp();
+        if ts < cutoff {
+            continue;
+        }
+        let Some(ob_idx) = rest.find("using outbound/") else {
+            continue;
+        };
+        let after_ob = &rest[ob_idx + "using outbound/".len()..];
+        let Some(lb) = after_ob.find('[') else {
+            continue;
+        };
+        let after_lb = &after_ob[lb + 1..];
+        let Some(rb) = after_lb.find(']') else {
+            continue;
+        };
+        let raw_tag = &after_lb[..rb];
+        let Some(node_part) = raw_tag.strip_prefix("node-") else {
+            continue;
+        };
+        let node_id = node_part.strip_suffix("-jump").unwrap_or(node_part);
+        if node_id.is_empty() {
+            continue;
+        }
+        if let Some(&cleared_ts) = cleared_after.get(node_id) {
+            if ts <= cleared_ts {
+                continue;
+            }
+        }
+        let reason = after_lb[rb + 1..]
+            .trim_start_matches(':')
+            .trim()
+            .to_string();
+        let reason = if reason.is_empty() {
+            "连接失败".to_string()
+        } else {
+            reason
+        };
+
+        out.entry(node_id.to_string())
+            .and_modify(|e| {
+                e.count = e.count.saturating_add(1);
+                if ts >= e.last_ts_unix {
+                    e.last_ts_unix = ts;
+                    e.last_reason = reason.clone();
+                }
+            })
+            .or_insert(RecentOutboundErrors {
+                count: 1,
+                last_ts_unix: ts,
+                last_reason: reason,
+            });
+    }
+    out
 }
 
 pub fn find_bundled_singbox_resource() -> Option<PathBuf> {
@@ -2620,6 +2857,12 @@ impl SingboxManager {
                     node_name: node.name.clone(),
                     port,
                     listening: is_port_listening(port),
+                    health: "checking".to_string(),
+                    health_detail: None,
+                    recent_error_count: 0,
+                    latency_ms: None,
+                    last_heartbeat_at: None,
+                    consecutive_failures: 0,
                 })
             })
             .collect();
@@ -2633,6 +2876,12 @@ impl SingboxManager {
                         node_name: node.name.clone(),
                         port,
                         listening: is_port_listening(port),
+                        health: "checking".to_string(),
+                        health_detail: None,
+                        recent_error_count: 0,
+                        latency_ms: None,
+                        last_heartbeat_at: None,
+                        consecutive_failures: 0,
                     });
                 }
             }
@@ -2647,6 +2896,12 @@ impl SingboxManager {
                         node_name: node.name.clone(),
                         port: slot.local_port,
                         listening: is_port_listening(slot.local_port),
+                        health: "checking".to_string(),
+                        health_detail: None,
+                        recent_error_count: 0,
+                        latency_ms: None,
+                        last_heartbeat_at: None,
+                        consecutive_failures: 0,
                     });
                 }
             }
@@ -2672,6 +2927,12 @@ impl SingboxManager {
                         node_name: node.name.clone(),
                         port: gw_port,
                         listening: is_port_listening(gw_port),
+                        health: "checking".to_string(),
+                        health_detail: None,
+                        recent_error_count: 0,
+                        latency_ms: None,
+                        last_heartbeat_at: None,
+                        consecutive_failures: 0,
                     });
                 }
             }
@@ -2686,6 +2947,12 @@ impl SingboxManager {
                         node_name: node.name.clone(),
                         port,
                         listening: is_port_listening(port),
+                        health: "checking".to_string(),
+                        health_detail: None,
+                        recent_error_count: 0,
+                        latency_ms: None,
+                        last_heartbeat_at: None,
+                        consecutive_failures: 0,
                     });
                 }
             }
@@ -2700,6 +2967,12 @@ impl SingboxManager {
                         node_name: node.name.clone(),
                         port,
                         listening: is_port_listening(port),
+                        health: "checking".to_string(),
+                        health_detail: None,
+                        recent_error_count: 0,
+                        latency_ms: None,
+                        last_heartbeat_at: None,
+                        consecutive_failures: 0,
                     });
                 }
             }
@@ -2740,6 +3013,110 @@ impl SingboxManager {
         let autostart_installed = launch_agent_plist_path().is_file();
         let autostart_loaded = is_launch_agent_loaded();
         let autostart_disabled_by_system = is_launch_agent_disabled_by_system();
+        let app_mgmt = crate::installer::inspect_app_management_status();
+
+        // Live end-to-end health evaluation for EVERY active port (never show false green when
+        // Clash detour is dead/offline or sing-box.log is actively logging outbound EOF/timeouts!)
+        let any_active_detour = active_ports.iter().any(|b| {
+            node_map
+                .get(b.node_id.as_str())
+                .is_some_and(|n| n.detour_enabled)
+        });
+        let clash_detour = if any_active_detour {
+            Some(crate::antigravity::inspect_clash_detour_health())
+        } else {
+            None
+        };
+
+        let probe_snapshot: HashMap<String, NodeLiveHealthRecord> = self
+            .node_live_probes
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let cleared_after: HashMap<String, i64> = probe_snapshot
+            .iter()
+            .filter(|(_, rec)| rec.ok)
+            .map(|(k, rec)| (k.clone(), rec.checked_at_unix))
+            .collect();
+        let recent_errors = parse_recent_outbound_errors(
+            &read_log_tail(320),
+            Utc::now().timestamp(),
+            180,
+            &cleared_after,
+        );
+
+        let mut detour_port_alive_cache: HashMap<u16, bool> = HashMap::new();
+        for b in &mut active_ports {
+            let err_info = recent_errors.get(&b.node_id);
+            if let Some(ei) = err_info {
+                b.recent_error_count = ei.count;
+            }
+            if let Some(rec) = probe_snapshot.get(&b.node_id) {
+                b.last_heartbeat_at = Some(rec.checked_at_unix);
+                b.latency_ms = rec.latency_ms;
+                b.consecutive_failures = rec.consecutive_failures;
+            }
+            if !b.listening {
+                b.health = "unhealthy".to_string();
+                b.health_detail = Some(if foreign.contains(&b.port) {
+                    format!("本地端口 {} 被其他程序占用，未由 Isola 监听", b.port)
+                } else {
+                    format!("本地端口 {} 尚未监听，请重载代理引擎", b.port)
+                });
+                continue;
+            }
+            if let Some(node) = node_map.get(b.node_id.as_str()) {
+                if node.detour_enabled {
+                    let jump_up = *detour_port_alive_cache
+                        .entry(node.detour_port)
+                        .or_insert_with(|| is_port_listening(node.detour_port));
+                    if !jump_up {
+                        b.health = "unhealthy".to_string();
+                        b.health_detail = Some(format!(
+                            "本地 Clash 跳板端口 {}:{} 未监听，请先启动 Clash Verge",
+                            node.detour_host, node.detour_port
+                        ));
+                        continue;
+                    }
+                    if let Some(ref cd) = clash_detour {
+                        if cd.checked && !cd.ok {
+                            b.health = "unhealthy".to_string();
+                            b.health_detail = cd.detail.clone().or_else(|| {
+                                Some("Clash 跳板当前不可用，请检查 Clash 选中节点".to_string())
+                            });
+                            continue;
+                        }
+                    }
+                }
+            }
+            if let Some(rec) = probe_snapshot.get(&b.node_id) {
+                if !rec.ok {
+                    b.health = "unhealthy".to_string();
+                    b.health_detail = rec
+                        .detail
+                        .clone()
+                        .or_else(|| Some("端到端心跳检测失败，请点击「实测」或检查上游".to_string()));
+                    continue;
+                }
+            }
+            if let Some(ei) = err_info {
+                if ei.count > 0 {
+                    b.health = "unhealthy".to_string();
+                    b.health_detail = Some(format!(
+                        "最近 3 分钟内有 {} 次出站连接失败（{}），实际流量无法通过！",
+                        ei.count, ei.last_reason
+                    ));
+                    continue;
+                }
+            }
+            if probe_snapshot.get(&b.node_id).is_some_and(|r| r.ok) {
+                b.health = "healthy".to_string();
+                b.health_detail = None;
+            } else {
+                b.health = "checking".to_string();
+                b.health_detail = Some("正在执行首次端到端心跳检测...".to_string());
+            }
+        }
 
         EngineStatus {
             running,
@@ -2757,6 +3134,13 @@ impl SingboxManager {
             autostart_installed,
             autostart_loaded,
             autostart_disabled_by_system,
+            app_management_granted: app_mgmt.granted,
+            app_management_needs_restart: app_mgmt.needs_restart,
+            app_management_state: app_mgmt.state.to_string(),
+            app_bundle_path: app_mgmt.app_bundle_path,
+            clash_detour,
+            monitor_last_sweep_at: self.monitor_last_sweep_at(),
+            monitor_interval_secs: LIVE_MONITOR_INTERVAL_SECS,
         }
     }
 }
@@ -4581,5 +4965,35 @@ mod tests {
             "ALLOW"
         );
         drop((srv_direct_clash, srv_jump, srv_other));
+    }
+
+    #[test]
+    fn recent_outbound_error_scanner_tracks_eof_and_respects_clear_timestamp() {
+        let lines = vec![
+            "+0800 2026-12-24 13:50:51 INFO [2296578607 0ms] inbound/mixed[in-socks-abc]: inbound connection to accounts.google.com:443".to_string(),
+            "+0800 2026-12-24 13:50:56 ERROR [2296578607 5.0s] connection: open connection to accounts.google.com:443 using outbound/socks[node-abc-123]: EOF".to_string(),
+            "+0800 2026-12-24 13:51:02 ERROR [2296578608 5.0s] connection: open connection to check.adspower.com:443 using outbound/http[node-abc-123-jump]: connection refused".to_string(),
+            "+0800 2026-12-24 13:40:00 ERROR [1111111111 5.0s] connection: open connection to old.example:443 using outbound/socks[node-old-999]: EOF".to_string(),
+        ];
+        let now = chrono::DateTime::parse_from_str("+0800 2026-12-24 13:51:30", "%z %Y-%m-%d %H:%M:%S")
+            .unwrap()
+            .timestamp();
+
+        let errs = parse_recent_outbound_errors(&lines, now, 180, &HashMap::new());
+        assert!(!errs.contains_key("old-999"), "errors outside 180s window must expire");
+        let e = errs.get("abc-123").expect("must aggregate node-abc-123 and node-abc-123-jump");
+        assert_eq!(e.count, 2);
+        assert_eq!(e.last_reason, "connection refused");
+
+        // Once a live check succeeds at 13:51:10, earlier errors are cleared
+        let mut cleared = HashMap::new();
+        cleared.insert(
+            "abc-123".to_string(),
+            chrono::DateTime::parse_from_str("+0800 2026-12-24 13:51:10", "%z %Y-%m-%d %H:%M:%S")
+                .unwrap()
+                .timestamp(),
+        );
+        let errs_after = parse_recent_outbound_errors(&lines, now, 180, &cleared);
+        assert!(errs_after.is_empty());
     }
 }

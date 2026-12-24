@@ -4,5 +4,7 @@
 <dict>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>Isola 需要控制「终端 (Terminal)」以在独立隔离代理环境中启动 AI CLI 或安全安装命令行工具。</string>
+	<key>NSAppBundlesUsageDescription</key>
+	<string>Isola 需要「App 管理」权限以安全安装、更新或配置隔离代理所需的本地应用组件（如 LuLu 防火墙、Chrome、Docker Desktop 等）。</string>
 </dict>
 </plist>

@@ -664,6 +664,27 @@ pub struct SecurityGuardReport {
     pub checked_at: String,
 }
 
+fn default_port_health() -> String {
+    "healthy".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClashDetourHealth {
+    pub checked: bool,
+    pub clash_running: bool,
+    pub ok: bool,
+    pub mode: Option<String>,
+    pub route_chain: Option<String>,
+    pub selector_group: Option<String>,
+    pub leaf_proxy: Option<String>,
+    pub leaf_alive: Option<bool>,
+    pub leaf_delay_ms: Option<u64>,
+    pub recommended_proxy: Option<String>,
+    pub recommended_delay_ms: Option<u64>,
+    pub detail: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PortBinding {
@@ -673,6 +694,18 @@ pub struct PortBinding {
     pub node_name: String,
     pub port: u16,
     pub listening: bool,
+    #[serde(default = "default_port_health")]
+    pub health: String,
+    #[serde(default)]
+    pub health_detail: Option<String>,
+    #[serde(default)]
+    pub recent_error_count: u32,
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
+    #[serde(default)]
+    pub last_heartbeat_at: Option<i64>,
+    #[serde(default)]
+    pub consecutive_failures: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -698,6 +731,20 @@ pub struct EngineStatus {
     pub autostart_loaded: bool,
     #[serde(default)]
     pub autostart_disabled_by_system: bool,
+    #[serde(default)]
+    pub app_management_granted: bool,
+    #[serde(default)]
+    pub app_management_needs_restart: bool,
+    #[serde(default)]
+    pub app_management_state: String,
+    #[serde(default)]
+    pub app_bundle_path: Option<String>,
+    #[serde(default)]
+    pub clash_detour: Option<ClashDetourHealth>,
+    #[serde(default)]
+    pub monitor_last_sweep_at: Option<i64>,
+    #[serde(default)]
+    pub monitor_interval_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
