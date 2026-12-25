@@ -3978,12 +3978,12 @@ pub fn redirect_ide_bundled_claude() -> Vec<String> {
         notes.push(match res {
             Ok(()) => {
                 let killed = terminate_processes_running(&path);
-                let extra = if killed > 0 {
-                    format!("并结束了 {killed} 个仍在用原文件、未受保护的 Claude 进程（请在 IDE 里重新打开 Claude 面板）")
-                } else {
-                    String::new()
-                };
-                format!("{label} 扩展内置的 claude 已自动重定向到本软件垫片{extra}。原文件保留为 {}。", backup.display())
+                if killed == 0 {
+                    // Success is not a problem to fix: log it, keep it out of the warning banner.
+                    eprintln!("[Isola] {label} 扩展内置的 claude 已重定向到本软件垫片，原文件保留为 {}", backup.display());
+                    continue;
+                }
+                format!("{label} 扩展内置的 claude 已自动重定向到本软件垫片并结束了 {killed} 个仍在用原文件、未受保护的 Claude 进程（请在 IDE 里重新打开 Claude 面板）。原文件保留为 {}。", backup.display())
             }
             Err(e) => format!("{label} 扩展内置的 claude（{}）重定向失败：{e}", path.display()),
         });

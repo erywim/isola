@@ -2775,12 +2775,15 @@ export function App() {
                   ))}
                 </div>
               </div>
-              <button
-                onClick={() => setTab("preflight")}
-                className="btn-press shrink-0 inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[12px] font-medium"
-              >
-                去「环境引导」修复
-              </button>
+              {/* 环境引导 can repair the guards only; maintenance notes say themselves what to do. */}
+              {(!guardHealth.pfOk || guardHealth.clashOk === false) && (
+                <button
+                  onClick={() => setTab("preflight")}
+                  className="btn-press shrink-0 inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[12px] font-medium"
+                >
+                  去「环境引导」修复
+                </button>
+              )}
             </div>
           )}
 
