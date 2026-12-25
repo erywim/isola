@@ -3177,9 +3177,7 @@ export function App() {
               onRunPreflightAction={handlePreflightAction}
               onOpenLoginItems={handleOpenLoginItems}
               onStopEngine={handleStopEngine}
-              onStartOrReloadEngine={handleSyncReloadEngine}
               onQuitApp={handleQuitApp}
-              onRefresh={refreshPreflightDomain}
             />
           )}
           </div>
