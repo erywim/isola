@@ -1,10 +1,14 @@
 //! Keeps Antigravity (the `agy` CLI and the desktop app's language server) on its node while
 //! "Antigravity 走节点" is on, with or without Clash TUN / system proxy:
-//! - both are started through `bin/isola-ag-launch` (kernel-enforced split profile);
-//! - a managed `~/.zshrc` block gives the desktop app the proxy right after it updates itself,
-//!   before the wrapper is back;
+//! - the standalone `agy` CLI (`~/.local/bin/agy`) is started through `bin/isola-ag-launch`
+//!   (kernel-enforced split profile);
+//! - `Antigravity.app` itself is NEVER modified on disk so its Google Developer ID code signature,
+//!   macOS Gatekeeper verification, TCC/Keychain trust, and Squirrel auto-updates remain intact
+//!   (any legacy wrapper left inside the app bundle by an older Isola build is restored cleanly);
+//! - a managed shell rc block (`ANTIGRAVITY_RESOLVING_ENVIRONMENT`) gives the desktop app's
+//!   language server the local split proxy (or fail-closed sinkhole when no node is bound);
 //! - a server process that is still connecting to the web directly is ended.
-//! Turning the toggle off restores the original files.
+//! Turning the toggle off restores `agy` and removes the managed shell block.
 
 use std::fs;
 use std::io::Read;
@@ -16,6 +20,7 @@ use crate::accounts::{shell_quote, WRAPPER_MARKER};
 use crate::models::AppState;
 use crate::storage::{atomic_write, home_dir, hub_root};
 use crate::sys_fast;
+use uuid::Uuid;
 
 const APP_BIN_DIR: &str = "/Applications/Antigravity.app/Contents/Resources/bin";
 const LS_NAME: &str = "language_server";
@@ -147,11 +152,172 @@ fn agy_paths(home: &Path, hub: &Path) -> (PathBuf, PathBuf) {
     (home.join(".local/bin/agy"), hub.join("antigravity/agy"))
 }
 
-/// The managed block: only the desktop app's login-shell probe sees these variables.
+/// Never mutate files inside signed `Antigravity.app` bundles: changing any sealed resource breaks
+/// Google's Developer ID code signature, causing macOS Gatekeeper to reject the app as "damaged"
+/// (especially after fresh downloads or updates carrying `com.apple.quarantine`) and breaking
+/// Squirrel auto-updates. Self-heal any legacy wrapper/backup files left behind by older Isola
+/// versions so `codesign --verify --deep --strict` passes again.
+fn restore_app_bundle_language_server(app_bin: &Path) -> Result<bool, String> {
+    let entry = app_bin.join(LS_NAME);
+    let backup = app_bin.join(LS_ORIGINAL);
+    let prev = app_bin.join(format!("{LS_ORIGINAL}.prev"));
+    let backup_exists = fs::symlink_metadata(&backup).is_ok();
+    let prev_exists = fs::symlink_metadata(&prev).is_ok();
+    if !backup_exists && !prev_exists {
+        return Ok(false);
+    }
+    let mut changed = false;
+    if backup_exists {
+        let entry_present = fs::symlink_metadata(&entry).is_ok();
+        let entry_is_real = entry_present
+            && !is_wrapper(&entry)
+            && fs::metadata(&entry).is_ok_and(|m| m.len() > 0);
+        if entry_is_real {
+            // App was updated with a fresh real binary while a stale `.hub-original` stayed behind;
+            // remove the extra file so the bundle's sealed code signature is valid again.
+            fs::remove_file(&backup)
+                .map_err(|e| format!("清理残留 {} 失败: {e}", backup.display()))?;
+            changed = true;
+        } else {
+            move_file(&backup, &entry)?;
+            changed = true;
+        }
+    }
+    if prev_exists {
+        fs::remove_file(&prev)
+            .map_err(|e| format!("清理残留 {} 失败: {e}", prev.display()))?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// Resolve `.../<Name>.app` from `.../<Name>.app/Contents/Resources/bin`.
+fn app_bundle_from_bin_dir(app_bin: &Path) -> Option<PathBuf> {
+    let resources = app_bin.parent()?;
+    let contents = resources.parent()?;
+    let bundle = contents.parent()?;
+    if resources.file_name()?.to_str() == Some("Resources")
+        && contents.file_name()?.to_str() == Some("Contents")
+        && bundle
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+    {
+        Some(bundle.to_path_buf())
+    } else {
+        None
+    }
+}
+
+fn is_app_bundle_running(app_bundle: &Path) -> bool {
+    let prefix = format!("{}/Contents/", app_bundle.to_string_lossy().trim_end_matches('/'));
+    sys_fast::process_snapshot_fresh()
+        .into_iter()
+        .any(|(pid, _)| {
+            sys_fast::pid_exe_path(pid)
+                .is_some_and(|exe| exe.to_string_lossy().starts_with(&prefix))
+        })
+}
+
+/// After restoring a legacy wrapper inside a signed `.app` bundle, macOS `syspolicyd` may still
+/// hold a stale negative Gatekeeper cache ("software has been altered") keyed by the top-level
+/// `.app` directory inode — even though `codesign --verify --deep --strict` now passes.
+///
+/// When `/usr/bin/gktool scan` reports that stale rejection while `codesign` verifies clean (and
+/// the app is not running), give the bundle a fresh APFS copy-on-write inode via atomic swap so
+/// macOS Gatekeeper legitimately re-verifies the genuine signed bundle without touching quarantine.
+fn refresh_gatekeeper_bundle_if_cached_altered(app_bin: &Path) -> Result<bool, String> {
+    let Some(app_bundle) = app_bundle_from_bin_dir(app_bin) else {
+        return Ok(false);
+    };
+    let gktool = Path::new("/usr/bin/gktool");
+    if !gktool.is_file() || is_app_bundle_running(&app_bundle) {
+        return Ok(false);
+    }
+    let Ok(gk_out) = Command::new(gktool).arg("scan").arg(&app_bundle).output() else {
+        return Ok(false);
+    };
+    if gk_out.status.success() {
+        return Ok(false);
+    }
+    // Only clone-swap when the restored bundle genuinely passes strict code-signature verification.
+    let codesign_ok = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(&app_bundle)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !codesign_ok {
+        return Ok(false);
+    }
+    let Some(parent) = app_bundle.parent() else {
+        return Ok(false);
+    };
+    let name = app_bundle
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Antigravity.app");
+    let nonce = Uuid::new_v4();
+    let tmp = parent.join(format!(".{name}.isola-heal-new.{nonce}"));
+    let old = parent.join(format!(".{name}.isola-heal-old.{nonce}"));
+
+    let clone_status = Command::new("/bin/cp")
+        .args(["-c", "-pR"])
+        .arg(&app_bundle)
+        .arg(&tmp)
+        .status();
+    let cloned = match clone_status {
+        Ok(s) if s.success() => true,
+        _ => {
+            let _ = fs::remove_dir_all(&tmp);
+            Command::new("/bin/cp")
+                .args(["-pR"])
+                .arg(&app_bundle)
+                .arg(&tmp)
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+    };
+    if !cloned {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(format!("刷新 {} 签名缓存时克隆应用包失败", app_bundle.display()));
+    }
+    let clone_valid = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(&tmp)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !clone_valid {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(format!("刷新 {} 签名缓存后校验未通过，已保留原包", app_bundle.display()));
+    }
+    if let Err(e) = fs::rename(&app_bundle, &old) {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(format!("替换 {} 失败: {e}", app_bundle.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, &app_bundle) {
+        let _ = fs::rename(&old, &app_bundle);
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(format!("落位 {} 失败，已自动回滚: {e}", app_bundle.display()));
+    }
+    let _ = fs::remove_dir_all(&old);
+    // Warm Gatekeeper scan on the refreshed bundle so the next launch succeeds immediately.
+    let _ = Command::new(gktool).arg("scan").arg(&app_bundle).output();
+    Ok(true)
+}
+
+/// The managed POSIX shell block: only the desktop app's login-shell probe sees these variables.
 fn zshrc_block(port: u16) -> String {
     let p = format!("http://127.0.0.1:{port}");
     format!(
-        "{ZSHRC_BEGIN}\nif [ -n \"${{ANTIGRAVITY_RESOLVING_ENVIRONMENT:-}}\" ]; then\n  export HTTP_PROXY={p} HTTPS_PROXY={p} ALL_PROXY={p}\n  export http_proxy={p} https_proxy={p} all_proxy={p}\n  export NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1\nfi\n{ZSHRC_END}\n"
+        "{ZSHRC_BEGIN}\nif [ -n \"${{ANTIGRAVITY_RESOLVING_ENVIRONMENT:-}}\" ]; then\n  export HTTP_PROXY={p} HTTPS_PROXY={p} ALL_PROXY={p} GRPC_PROXY={p} AGY_PROXY_URL={p}\n  export http_proxy={p} https_proxy={p} all_proxy={p} grpc_proxy={p}\n  export NO_PROXY='localhost,127.0.0.1,::1,[::1]' no_proxy='localhost,127.0.0.1,::1,[::1]' NODE_USE_ENV_PROXY=1\n  unset NO_GRPC_PROXY no_grpc_proxy\nfi\n{ZSHRC_END}\n"
+    )
+}
+
+/// The managed fish shell block: only the desktop app's login-shell probe sees these variables.
+fn fish_block(port: u16) -> String {
+    let p = format!("http://127.0.0.1:{port}");
+    format!(
+        "{ZSHRC_BEGIN}\nif set -q ANTIGRAVITY_RESOLVING_ENVIRONMENT\n  set -gx HTTP_PROXY {p}\n  set -gx HTTPS_PROXY {p}\n  set -gx ALL_PROXY {p}\n  set -gx GRPC_PROXY {p}\n  set -gx AGY_PROXY_URL {p}\n  set -gx http_proxy {p}\n  set -gx https_proxy {p}\n  set -gx all_proxy {p}\n  set -gx grpc_proxy {p}\n  set -gx NO_PROXY 'localhost,127.0.0.1,::1,[::1]'\n  set -gx no_proxy 'localhost,127.0.0.1,::1,[::1]'\n  set -gx NODE_USE_ENV_PROXY 1\n  set -e NO_GRPC_PROXY no_grpc_proxy\nend\n{ZSHRC_END}\n"
     )
 }
 
@@ -184,13 +350,28 @@ fn without_block(content: &str) -> String {
     out
 }
 
-/// Add / refresh (`Some(port)`) or remove (`None`) the managed block. `backup` receives the file as
-/// it was before the first change.
+/// Add / refresh (`Some(port)`) or remove (`None`) the managed block in a POSIX shell rc file.
+/// `backup` receives the file as it was before the first change.
 pub fn sync_zshrc_block(zshrc: &Path, port: Option<u16>, backup: &Path) -> Result<bool, String> {
-    let target = fs::canonicalize(zshrc).unwrap_or_else(|_| zshrc.to_path_buf());
+    sync_shell_block(zshrc, port, backup, false)
+}
+
+/// Add / refresh (`Some(port)`) or remove (`None`) the managed block in a POSIX or fish shell rc.
+fn sync_shell_block(
+    rc_path: &Path,
+    port: Option<u16>,
+    backup: &Path,
+    is_fish: bool,
+) -> Result<bool, String> {
+    let target = fs::canonicalize(rc_path).unwrap_or_else(|_| rc_path.to_path_buf());
     let content = match fs::read_to_string(&target) {
         Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if port.is_none() {
+                return Ok(false);
+            }
+            String::new()
+        }
         Err(e) => return Err(format!("读取 {} 失败: {e}", target.display())),
     };
     let mut next = without_block(&content);
@@ -198,7 +379,11 @@ pub fn sync_zshrc_block(zshrc: &Path, port: Option<u16>, backup: &Path) -> Resul
         if !next.is_empty() && !next.ends_with('\n') {
             next.push('\n');
         }
-        next.push_str(&zshrc_block(port));
+        if is_fish {
+            next.push_str(&fish_block(port));
+        } else {
+            next.push_str(&zshrc_block(port));
+        }
     }
     if next == content {
         return Ok(false);
@@ -213,6 +398,11 @@ pub fn sync_zshrc_block(zshrc: &Path, port: Option<u16>, backup: &Path) -> Resul
     Ok(true)
 }
 
+fn file_has_managed_block(path: &Path) -> bool {
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    fs::read_to_string(&target).is_ok_and(|c| c.contains(ZSHRC_BEGIN))
+}
+
 /// Install, repair or undo the protection to match the current settings. Returns problems only.
 pub fn reconcile(state: &AppState) -> Vec<String> {
     // The startup thread and the watchdog may both call this; renames must not interleave.
@@ -221,43 +411,63 @@ pub fn reconcile(state: &AppState) -> Vec<String> {
     let protect = state.antigravity.clash_routing_enabled;
     let (home, hub) = (home_dir(), hub_root());
     let mut notes = Vec::new();
-    // Without the launcher script a wrapper could only fail; sync_runtime_scripts writes it first.
-    if protect && !hub.join("bin/isola-ag-launch").is_file() {
-        return notes;
-    }
 
-    let (agy, real_agy) = agy_paths(&home, &hub);
-    let mut targets = vec![("命令行 (agy)", agy, real_agy, "")];
+    // Always keep signed `Antigravity.app` bundles untouched on disk (and self-heal any legacy
+    // wrapper/backup created by an earlier Isola build so Gatekeeper / Squirrel stay healthy).
     for app in app_bin_dirs(&home) {
         if app.is_dir() {
-            targets.push((
-                "桌面版",
-                app.join(LS_NAME),
-                app.join(LS_ORIGINAL),
-                "（请确认 Isola 已获「App 管理」权限）",
-            ));
+            match restore_app_bundle_language_server(&app) {
+                Ok(true) => {
+                    eprintln!(
+                        "[Isola] 已还原 {} 中的原版 language_server，保持 Antigravity.app 代码签名完整",
+                        app.display()
+                    );
+                    match refresh_gatekeeper_bundle_if_cached_altered(&app) {
+                        Ok(true) => {
+                            eprintln!(
+                                "[Isola] 已刷新 Antigravity.app 的 macOS Gatekeeper 缓存，可直接正常打开"
+                            );
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            notes.push(format!("刷新 Antigravity.app Gatekeeper 缓存失败：{e}"));
+                        }
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    notes.push(format!(
+                        "还原 Antigravity.app 原版 language_server 失败（请确认 Isola 已获「App 管理」权限）：{e}"
+                    ));
+                }
+            }
         }
     }
-    for (what, entry, real, hint) in targets {
-        match reconcile_binary(&entry, &real, &hub, protect) {
+
+    // Wrap only the standalone `agy` CLI (never an `.app` bundle). Without the launcher script a
+    // wrapper could only fail; sync_runtime_scripts writes it first.
+    if !protect || hub.join("bin/isola-ag-launch").is_file() {
+        let (agy, real_agy) = agy_paths(&home, &hub);
+        match reconcile_binary(&agy, &real_agy, &hub, protect) {
             Ok(Change::Adopted) => {
                 // What is still running from this program started without protection.
-                terminate_running(&real);
+                terminate_running(&real_agy);
                 // Success is not a problem to fix: log it, keep it out of the warning banner.
-                eprintln!("[Isola] Antigravity {what}已改为经 Isola 启动器运行");
+                eprintln!("[Isola] Antigravity 命令行 (agy)已改为经 Isola 启动器运行");
             }
             Ok(_) => {}
             Err(e) => {
                 // Cannot protect it: no network is the only acceptable outcome, so it may not run.
                 if protect {
-                    terminate_running(&entry);
+                    terminate_running(&agy);
                 }
-                notes.push(format!("Antigravity {what}保护失败，已阻止它运行{hint}：{e}"));
+                notes.push(format!("Antigravity 命令行 (agy)保护失败，已阻止它运行：{e}"));
             }
         }
     }
 
     let port = protect.then(|| crate::singbox::antigravity_split_port(state).unwrap_or(SINKHOLE_PORT));
+    let mut shell_env_changed = false;
     let zdir = std::env::var("ZDOTDIR")
         .ok()
         .map(|s| s.trim().to_string())
@@ -265,23 +475,57 @@ pub fn reconcile(state: &AppState) -> Vec<String> {
         .map(PathBuf::from)
         .filter(|p| p.is_dir())
         .unwrap_or_else(|| home.clone());
-    if let Err(e) = sync_zshrc_block(&zdir.join(".zshrc"), port, &hub.join("backups/zshrc.before-isola")) {
-        notes.push(format!("写入 .zshrc 失败: {e}"));
+    match sync_zshrc_block(&zdir.join(".zshrc"), port, &hub.join("backups/zshrc.before-isola")) {
+        Ok(changed) => shell_env_changed |= changed,
+        Err(e) => notes.push(format!("写入 .zshrc 失败: {e}")),
     }
-    // Also sync bash profile if the user's login shell is bash (POSIX syntax is identical).
-    let is_bash_user = std::env::var("SHELL")
-        .ok()
-        .is_some_and(|s| s.ends_with("/bash") || s == "bash");
-    if is_bash_user {
-        let bash_rc = if home.join(".bash_profile").exists() {
-            home.join(".bash_profile")
-        } else if home.join(".profile").exists() {
-            home.join(".profile")
+
+    // Sync bash login rc when the user's login shell is bash (or clean up any stale block).
+    let login_shell = std::env::var("SHELL").unwrap_or_default();
+    let is_bash_user = login_shell.ends_with("/bash") || login_shell == "bash";
+    let bash_candidates = [
+        home.join(".bash_profile"),
+        home.join(".bash_login"),
+        home.join(".profile"),
+    ];
+    let active_bash_rc = bash_candidates
+        .iter()
+        .find(|p| p.exists())
+        .cloned()
+        .unwrap_or_else(|| home.join(".bash_profile"));
+    for rc in &bash_candidates {
+        let desired_port = if is_bash_user && *rc == active_bash_rc {
+            port
+        } else if file_has_managed_block(rc) {
+            if is_bash_user { None } else { port }
         } else {
-            home.join(".bash_profile")
+            continue;
         };
-        if let Err(e) = sync_zshrc_block(&bash_rc, port, &hub.join("backups/bash_profile.before-isola")) {
-            notes.push(format!("写入 {} 失败: {e}", bash_rc.display()));
+        match sync_shell_block(rc, desired_port, &hub.join("backups/bash_profile.before-isola"), false) {
+            Ok(changed) => shell_env_changed |= changed,
+            Err(e) => notes.push(format!("写入 {} 失败: {e}", rc.display())),
+        }
+    }
+
+    // Sync fish config when the user's login shell is fish (or clean up any stale block).
+    let is_fish_user = login_shell.ends_with("/fish") || login_shell == "fish";
+    let fish_rc = home.join(".config/fish/config.fish");
+    if is_fish_user || file_has_managed_block(&fish_rc) {
+        match sync_shell_block(&fish_rc, port, &hub.join("backups/config.fish.before-isola"), true) {
+            Ok(changed) => shell_env_changed |= changed,
+            Err(e) => notes.push(format!("写入 {} 失败: {e}", fish_rc.display())),
+        }
+    }
+
+    // When the desktop app's login-shell proxy block changes while protection is on, restart any
+    // already-running desktop `language_server` once so Antigravity.app immediately reloads the
+    // updated shell env (Antigravity's crash monitor auto-restarts it within ~2s).
+    if protect && shell_env_changed {
+        for app in app_bin_dirs(&home) {
+            if app.is_dir() {
+                terminate_running(&app.join(LS_NAME));
+                terminate_running(&app.join(LS_ORIGINAL));
+            }
         }
     }
     notes
@@ -423,17 +667,35 @@ mod tests {
         assert!(body.contains("22201") && !body.contains("22200"));
 
         // Only the app's probe gets the proxy; a normal shell does not.
-        let run = |probe: &str| {
-            let out = Command::new("/bin/bash")
-                .args(["-c", &format!("{probe}. {}; echo \"${{HTTPS_PROXY:-none}}\"", shell_quote(&rc.to_string_lossy()))])
-                .env_remove("HTTPS_PROXY")
-                .env_remove("ANTIGRAVITY_RESOLVING_ENVIRONMENT")
-                .output()
-                .unwrap();
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
-        assert_eq!(run(""), "none");
-        assert_eq!(run("ANTIGRAVITY_RESOLVING_ENVIRONMENT=1; "), "http://127.0.0.1:22201");
+        // Verify under both bash and zsh (ensuring `[::1]` in NO_PROXY never triggers zsh NOMATCH).
+        for shell in ["/bin/bash", "/bin/zsh"] {
+            let run = |probe: &str| {
+                let out = Command::new(shell)
+                    .args([
+                        "-c",
+                        &format!(
+                            "{probe}source {}; echo \"${{HTTPS_PROXY:-none}}|${{GRPC_PROXY:-none}}|${{AGY_PROXY_URL:-none}}|${{NO_PROXY:-none}}|${{NO_GRPC_PROXY:-unset}}\"",
+                            shell_quote(&rc.to_string_lossy())
+                        ),
+                    ])
+                    .env_remove("HTTPS_PROXY")
+                    .env_remove("GRPC_PROXY")
+                    .env_remove("AGY_PROXY_URL")
+                    .env_remove("NO_PROXY")
+                    .env("NO_GRPC_PROXY", "1")
+                    .env_remove("ANTIGRAVITY_RESOLVING_ENVIRONMENT")
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{shell} failed: {}", String::from_utf8_lossy(&out.stderr));
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            };
+            assert_eq!(run(""), "none|none|none|none|1", "{shell} normal shell");
+            assert_eq!(
+                run("ANTIGRAVITY_RESOLVING_ENVIRONMENT=1; "),
+                "http://127.0.0.1:22201|http://127.0.0.1:22201|http://127.0.0.1:22201|localhost,127.0.0.1,::1,[::1]|unset",
+                "{shell} antigravity probe"
+            );
+        }
 
         assert!(sync_zshrc_block(&rc, None, &backup).unwrap());
         assert_eq!(fs::read_to_string(&rc).unwrap(), "export PATH=a\n");
@@ -442,6 +704,76 @@ mod tests {
         assert_eq!(without_block(&dangling), format!("{ZSHRC_BEGIN}\nkeep me\n"));
         assert_eq!(fs::read_to_string(&backup).unwrap(), "export PATH=a");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_fish_block_is_idempotent_and_removable() {
+        let d = scratch();
+        let (rc, backup) = (d.join("config.fish"), d.join("backup"));
+        fs::write(&rc, "set -gx FOO bar\n").unwrap();
+        assert!(sync_shell_block(&rc, Some(22200), &backup, true).unwrap());
+        assert!(!sync_shell_block(&rc, Some(22200), &backup, true).unwrap());
+        let body = fs::read_to_string(&rc).unwrap();
+        assert!(body.contains("if set -q ANTIGRAVITY_RESOLVING_ENVIRONMENT"));
+        assert!(body.contains("set -gx HTTPS_PROXY http://127.0.0.1:22200"));
+        assert!(body.contains("set -gx AGY_PROXY_URL http://127.0.0.1:22200"));
+        assert!(sync_shell_block(&rc, None, &backup, true).unwrap());
+        assert_eq!(fs::read_to_string(&rc).unwrap(), "set -gx FOO bar\n");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_restore_app_bundle_language_server_heals_legacy_wrappers_and_stays_noop_when_clean() {
+        let d = scratch();
+        let app_bin = d.join("Antigravity.app/Contents/Resources/bin");
+        fs::create_dir_all(&app_bin).unwrap();
+        let entry = app_bin.join(LS_NAME);
+        let backup = app_bin.join(LS_ORIGINAL);
+        let prev = app_bin.join(format!("{LS_ORIGINAL}.prev"));
+
+        // 1. Clean app bundle: strict no-op.
+        fs::write(&entry, "signed-binary-v1").unwrap();
+        assert!(!restore_app_bundle_language_server(&app_bin).unwrap());
+        assert_eq!(fs::read_to_string(&entry).unwrap(), "signed-binary-v1");
+
+        // 2. Legacy wrapped app bundle + leftover .prev: restores original binary & removes .prev.
+        fs::write(&backup, "signed-binary-v1").unwrap();
+        fs::write(&prev, "signed-binary-v0").unwrap();
+        fs::write(&entry, wrapper(&d, &backup)).unwrap();
+        assert!(restore_app_bundle_language_server(&app_bin).unwrap());
+        assert_eq!(fs::read_to_string(&entry).unwrap(), "signed-binary-v1");
+        assert!(!backup.exists());
+        assert!(!prev.exists());
+
+        // 3. Updated real binary sitting next to orphaned .hub-original: removes stale backup, keeps new binary.
+        fs::write(&entry, "signed-binary-v2").unwrap();
+        fs::write(&backup, "signed-binary-v1").unwrap();
+        assert!(restore_app_bundle_language_server(&app_bin).unwrap());
+        assert_eq!(fs::read_to_string(&entry).unwrap(), "signed-binary-v2");
+        assert!(!backup.exists());
+
+        // 4. Missing entry with backup present: restores backup.
+        fs::remove_file(&entry).unwrap();
+        fs::write(&backup, "signed-binary-v2").unwrap();
+        assert!(restore_app_bundle_language_server(&app_bin).unwrap());
+        assert_eq!(fs::read_to_string(&entry).unwrap(), "signed-binary-v2");
+        assert!(!backup.exists());
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_app_bundle_from_bin_dir_resolves_only_valid_bundles() {
+        assert_eq!(
+            app_bundle_from_bin_dir(Path::new("/Applications/Antigravity.app/Contents/Resources/bin")),
+            Some(PathBuf::from("/Applications/Antigravity.app"))
+        );
+        assert_eq!(
+            app_bundle_from_bin_dir(Path::new("/Users/x/Applications/Antigravity.app/Contents/Resources/bin")),
+            Some(PathBuf::from("/Users/x/Applications/Antigravity.app"))
+        );
+        assert_eq!(app_bundle_from_bin_dir(Path::new("/tmp/not-an-app/Contents/Resources/bin")), None);
+        assert_eq!(app_bundle_from_bin_dir(Path::new("/Applications/Antigravity.app/bin")), None);
     }
 
     #[test]

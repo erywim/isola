@@ -48,7 +48,7 @@ Isola 为 **Claude Code**、**Antigravity** 及可选的 **Docker 硬件隔离�
 ### 2. 多平台账号与隔离环境
 - **一键指定 IP 启动隔离浏览器登录**：在 Antigravity（以及 Claude 独立账号、硬件隔离槽等）账号列表中，为账号选定任意独享 IP 节点后点击地球图标（`🌐`），即可一键启动严格绑定该节点出口 IP 的独立隔离 Chrome 完成网页登录，全程不触碰日常浏览器。每次启动前自动校验本地端口归属并拦截受限地区节点，自动分配独立 `--user-data-dir` Cookie 目录、按出口 IP 对齐 `TZ` 时区与 `en-US` 语言环境，并禁用本机 DNS 解析、WebRTC 非代理 UDP、QUIC、DoH 与后台同步；支持界面一键关闭浏览器，切换节点 IP 时也会自动提醒先关闭运行中的隔离浏览器（亦支持隐秘复制链接模式配合指纹浏览器使用）。
 - **Claude Code 多账号并行**：为每个账号分配独立 `CLAUDE_CONFIG_DIR`、独立 macOS Keychain 凭据槽位、独立本地代理端口与隔离浏览器 Profile（或指纹浏览器链接模式）；支持 `claude-<别名>` 多开与默认 `claude` 垫片切换。
-- **Antigravity 分流沙箱护栏**：通过 `isola-ag-launch` 与受管 `~/.zshrc` 区块把 `agy` CLI 和桌面端 Language Server 锁定到所选独享节点，支持与 Clash Verge 共存及应用自更新后的自动接管/一键还原。
+- **Antigravity 分流沙箱护栏**：通过 `isola-ag-launch` 沙箱启动器锁定 `agy` CLI，并通过受管 `~/.zshrc`（`ANTIGRAVITY_RESOLVING_ENVIRONMENT`）区块与 Clash Verge 进程规则将桌面版 `Antigravity.app` 的 Language Server 锁定到所选独享节点；全程不改动 `/Applications/Antigravity.app` 包内任何文件，完整保留应用代码签名、macOS Gatekeeper 校验与自动更新。
 - **Docker 硬件隔离槽（可选进阶）**：在独立 Linux 容器内封装独立硬件指纹、容器内 `sing-box`（严格 Fail-Closed）与隔离版 `claude`（经节点代理下载，不走本机直连），支持挂载到多账号网关。
 - **统一 IP 节点池**：支持导入/解析 `VLESS` / `VMess` / `SOCKS5` / `HTTP` 住宅代理，支持单节点开启 Clash 跳板链式转发、独立本地 SOCKS5 网关、IP 纯净度/延迟实测与内置隔离测速视图。
 
@@ -145,7 +145,7 @@ xattr -cr /Applications/Isola.app
 | 后台引擎自启 | `~/Library/LaunchAgents/local.claude-proxy-hub.singbox.plist`<br>`~/Library/LaunchAgents/local.claude-proxy-hub.browser-broker.plist` | 用户级 LaunchAgent，用于开机自启代理引擎与浏览器代理桥接 |
 | L2 `pf` 护栏（可选） | `/Library/LaunchDaemons/local.claude-proxy-hub.pfguard.plist`<br>`/Library/Application Support/ClaudeProxyHubGuard/` | 仅在用户点击安装 `pf` 护栏并输入管理员密码后创建，用于加载 `com.apple/claude-proxy-hub` 锚点规则 |
 | Claude CLI 垫片（可选） | `~/.local/bin/claude`、`~/.local/bin/claude-<alias>` | 代理入口垫片；安装前会备份原有 `claude`，可在界面一键还原 |
-| Antigravity 护栏（可选） | `~/.zshrc`（`# >>> isola antigravity >>>` 标记区块）<br>`/Applications/Antigravity.app/Contents/Resources/bin/` | 仅在开启「Antigravity 走节点」时生效；关闭开关会自动还原原始二进制（因此需要 macOS「App 管理」权限） |
+| Antigravity 护栏（可选） | `~/.local/bin/agy`、`~/.zshrc`（`# >>> isola antigravity >>>` 标记区块） | 仅在开启「Antigravity 走节点」时生效；不修改 `/Applications/Antigravity.app` 包内文件，关闭开关自动还原 `agy` 并移除受管区块 |
 | Clash Verge 护栏（可选） | Clash Verge 全局扩展 `Script.js`（`// >>> claude-proxy-hub guard` 区块） | 仅在主动应用 L3 Clash 护栏或 Antigravity 路由时注入，卸载/关闭时按标记区块完整移除 |
 
 ### 完全卸载与还原

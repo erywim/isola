@@ -149,6 +149,9 @@ pub async fn create_service_account(
         sync_runtime_scripts(&guard)?;
         (guard.clone(), next_node_id.is_some())
     };
+    if input.provider == ServiceProvider::Antigravity {
+        reconcile_ag_and_note(&mgr, &snapshot);
+    }
 
     let singbox = Arc::clone(&mgr.singbox);
     tokio::task::spawn_blocking(move || -> Result<AppState, String> {
@@ -221,7 +224,7 @@ pub async fn update_service_account(
         .map_err(|e| format!("检查隔离浏览器线程异常: {e}"))??;
     }
 
-    let snapshot = {
+    let (snapshot, is_antigravity) = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
         let clean_tz = input
             .timezone
@@ -253,6 +256,7 @@ pub async fn update_service_account(
             .iter_mut()
             .find(|a| a.id == input.id)
             .ok_or_else(|| "未找到该服务账号".to_string())?;
+        let is_antigravity = acc.provider == ServiceProvider::Antigravity;
         acc.name = name;
         acc.note = clean_note;
         acc.node_id = next_node_id;
@@ -262,8 +266,11 @@ pub async fn update_service_account(
         }
         save_state(&guard)?;
         sync_runtime_scripts(&guard)?;
-        guard.clone()
+        (guard.clone(), is_antigravity)
     };
+    if is_antigravity {
+        reconcile_ag_and_note(&mgr, &snapshot);
+    }
 
     let singbox = Arc::clone(&mgr.singbox);
     tokio::task::spawn_blocking(move || -> Result<AppState, String> {
@@ -323,6 +330,9 @@ pub async fn delete_service_account(
         sync_runtime_scripts(&guard)?;
         (guard.clone(), target)
     };
+    if removed.provider == ServiceProvider::Antigravity {
+        reconcile_ag_and_note(&mgr, &snapshot);
+    }
 
     let singbox = Arc::clone(&mgr.singbox);
     tokio::task::spawn_blocking(move || -> Result<AppState, String> {
@@ -370,6 +380,7 @@ pub async fn set_active_antigravity_account(
             .is_some();
         (guard.clone(), has_active_node)
     };
+    reconcile_ag_and_note(&mgr, &snapshot);
 
     // Hot-reload sing-box immediately so 127.0.0.1:<gateway_port> switches IP with ZERO Clash restart!
     let singbox = Arc::clone(&mgr.singbox);
