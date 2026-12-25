@@ -1760,8 +1760,15 @@ pub fn open_account_browser(acc: &AccountProfile) -> Result<(), String> {
     let browser = browser_bin_path();
     // The Hub app is not sandboxed: launch directly (the script still re-checks the pf guard and
     // that the account port is held by our sing-box before Chrome starts).
+    // Copy-link mode opens nothing here: the fingerprint browser is still handed the Claude address.
+    let urls: &[&str] = if acc.browser_mode == BrowserMode::CopyUrl {
+        &["https://claude.ai"]
+    } else {
+        ServiceProvider::Claude.default_web_urls()
+    };
     let out = Command::new(&browser)
-        .args(["--now", &acc.alias, "https://claude.ai"])
+        .args(["--now", &acc.alias])
+        .args(urls)
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("启动隔离浏览器失败: {e}"))?;

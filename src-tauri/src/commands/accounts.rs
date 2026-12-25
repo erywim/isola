@@ -313,7 +313,7 @@ pub fn launch_account_terminal(
 }
 
 #[tauri::command]
-pub fn launch_account_browser(
+pub async fn launch_account_browser(
     account_id: String,
     mgr: State<'_, ManagedState>,
 ) -> Result<ActionFeedback, String> {
@@ -333,7 +333,11 @@ pub fn launch_account_browser(
             mgr.singbox.start_or_reload(&snapshot)?;
         }
     }
-    open_account_browser(acc)?;
+    // Off the main thread: the script waits for the user to answer the risk warning.
+    let target = acc.clone();
+    tokio::task::spawn_blocking(move || open_account_browser(&target))
+        .await
+        .map_err(|e| format!("启动隔离浏览器线程异常: {e}"))??;
     Ok(ActionFeedback {
         ok: true,
         message: format!("已触发「{}」的隔离浏览器", acc.name),

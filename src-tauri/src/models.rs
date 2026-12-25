@@ -55,11 +55,14 @@ impl ServiceProvider {
         }
     }
 
-    pub fn default_web_url(self) -> &'static str {
+    /// Pages the isolated browser opens (one tab each) when no URL is given.
+    pub fn default_web_urls(self) -> &'static [&'static str] {
         match self {
-            ServiceProvider::Claude => "https://claude.ai",
-            ServiceProvider::Antigravity => "https://accounts.google.com",
-            ServiceProvider::Openai => "https://chatgpt.com",
+            ServiceProvider::Claude | ServiceProvider::Antigravity => &[
+                "https://ip.net.coffee/claude/",
+                "https://start.adspower.net/?id=k1kfdy7d&host=127.0.0.1:20725",
+            ],
+            ServiceProvider::Openai => &["https://chatgpt.com"],
         }
     }
 }

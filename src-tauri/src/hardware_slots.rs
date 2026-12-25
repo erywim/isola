@@ -49,8 +49,8 @@ use crate::singbox::{
     build_node_outbounds, restricted_region_name, SingboxManager, TELEMETRY_DOMAINS,
 };
 use crate::storage::{
-    atomic_write, atomic_write_if_changed, ensure_hub_dirs, home_dir, hub_root, hub_used_ports,
-    is_port_listening, slot_assets_dir, slot_dir,
+    atomic_write, atomic_write_if_changed, browser_bin_path, ensure_hub_dirs, home_dir, hub_root,
+    hub_used_ports, is_port_listening, slot_assets_dir, slot_dir,
 };
 use crate::sys_fast::{self, file_stamp, FileStamp};
 
@@ -3923,6 +3923,14 @@ pub fn open_hardware_slot_browser(
     singbox: &SingboxManager,
     url: &str,
 ) -> Result<ActionFeedback, String> {
+    // Same risk warning as the account browser (defined once, in the browser script).
+    let confirmed = Command::new(browser_bin_path())
+        .arg("--confirm")
+        .output()
+        .map_err(|e| format!("无法显示风险提示: {e}"))?;
+    if !confirmed.status.success() {
+        return Err("已取消打开隔离浏览器。建议把链接复制到指纹浏览器打开。".to_string());
+    }
     verify_firewall_ready_for_launch()?;
     let (port, pid, cfg_path) = singbox.spawn_inspector_proxy(node)?;
 
@@ -3967,9 +3975,9 @@ pub fn open_hardware_slot_browser(
         .env("LANGUAGE", "en_US")
         .args([
             "-AppleLanguages",
-            "(en-US)",
+            "<array><string>en-US</string></array>",
             "-AppleLocale",
-            "en_US",
+            "<string>en_US</string>",
             &format!("--user-data-dir={}", profile_dir.to_string_lossy()),
             "--lang=en-US",
             &format!("--proxy-server=http://127.0.0.1:{port}"),

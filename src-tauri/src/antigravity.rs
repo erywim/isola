@@ -3348,20 +3348,24 @@ pub fn open_service_account_browser(
         }
     }
 
-    let raw_url = custom_url
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| acc.provider.default_web_url());
-    let parsed_url =
-        url::Url::parse(raw_url).map_err(|_| format!("无效的目标网址: {raw_url}"))?;
-    if parsed_url.scheme() != "https" {
-        return Err("安全限制：仅允许打开 https:// 网页".into());
-    }
-    let host = parsed_url
-        .host_str()
-        .ok_or_else(|| "目标网址缺少有效域名".to_string())?;
-    if crate::parser::is_private_or_local_host(host) {
-        return Err("安全限制：禁止打开内网或回环地址".into());
+    let raw_urls = match custom_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(url) => vec![url],
+        None => acc.provider.default_web_urls().to_vec(),
+    };
+    let mut urls = Vec::new();
+    for raw_url in raw_urls {
+        let parsed_url =
+            url::Url::parse(raw_url).map_err(|_| format!("无效的目标网址: {raw_url}"))?;
+        if parsed_url.scheme() != "https" {
+            return Err("安全限制：仅允许打开 https:// 网页".into());
+        }
+        let host = parsed_url
+            .host_str()
+            .ok_or_else(|| "目标网址缺少有效域名".to_string())?;
+        if crate::parser::is_private_or_local_host(host) {
+            return Err("安全限制：禁止打开内网或回环地址".into());
+        }
+        urls.push(parsed_url.to_string());
     }
 
     let chrome_candidates = [
@@ -3416,10 +3420,11 @@ pub fn open_service_account_browser(
         .env("LC_ALL", "en_US.UTF-8")
         .env("LANGUAGE", "en_US")
         .args([
+            // XML values: Chrome opens a bare "(en-US)" / "en_US" as a web page.
             "-AppleLanguages",
-            "(en-US)",
+            "<array><string>en-US</string></array>",
             "-AppleLocale",
-            "en_US",
+            "<string>en_US</string>",
             &format!("--user-data-dir={}", chrome_dir.to_string_lossy()),
             "--lang=en-US",
             &format!("--proxy-server=http://127.0.0.1:{port}"),
@@ -3438,8 +3443,8 @@ pub fn open_service_account_browser(
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-features=AsyncDns,DnsOverHttps,MediaRouter,OptimizationHints,Translate,AutofillServerCommunication",
-            parsed_url.as_str(),
         ])
+        .args(&urls)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 

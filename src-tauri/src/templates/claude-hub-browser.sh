@@ -66,9 +66,22 @@ AS
   printf '\n[Isola] 已复制账号 [%s] 的登录链接到剪贴板，请粘贴到对应 IP 的 AdsPower / 指纹浏览器打开：\n%s\n\n' "$aname" "$url" >&2
 }
 
+# This Chrome changes IP, time zone and language only, not the device fingerprint: ask before a
+# Claude page opens in it. Fails (nothing opens) on cancel, after 120s, or without a GUI.
+confirm_claude_browser() {
+  /usr/bin/osascript <<'AS' >/dev/null 2>&1
+tell me to activate
+set answer to display dialog "风险提示：隔离 Chrome 只更换 IP、时区和语言，设备指纹仍是这台电脑，用它登录 Claude 可能被关联或封号。\n\n建议改用指纹浏览器。" with title "Isola" with icon caution buttons {"仍然打开", "取消"} default button "取消" giving up after 120
+if button returned of answer is not "仍然打开" then error number -128
+AS
+}
+
+CANCELLED_MSG='已取消打开隔离浏览器。建议把链接复制到指纹浏览器打开。'
+
 # Returns 2 when no Chromium-family browser is installed (caller falls back to copy mode).
-launch_chrome() { # $1 chrome profile dir, $2 port, $3 tz, $4 url
-  local cdir="$1" port="$2" tz="$3" url="$4" existing_pids first_pid existing_cmd app_bin="" candidate
+launch_chrome() { # $1 chrome profile dir, $2 port, $3 tz, $4... urls
+  local cdir="$1" port="$2" tz="$3" existing_pids first_pid existing_cmd app_bin="" candidate
+  shift 3
   [[ -n "$cdir" ]] || fail '已阻止启动浏览器：隔离浏览器目录为空。'
   [[ "$port" =~ ^[0-9]+$ ]] || fail '已阻止启动浏览器：代理端口非法。'
   mkdir -m 700 -p "$cdir"
@@ -110,8 +123,8 @@ launch_chrome() { # $1 chrome profile dir, $2 port, $3 tz, $4 url
     LC_ALL="en_US.UTF-8" \
     LANGUAGE="en_US" \
     "$app_bin" \
-    -AppleLanguages '(en-US)' \
-    -AppleLocale 'en_US' \
+    -AppleLanguages '<array><string>en-US</string></array>' \
+    -AppleLocale '<string>en_US</string>' \
     --user-data-dir="$cdir" \
     --lang=en-US \
     --proxy-server="http://127.0.0.1:$port" \
@@ -130,14 +143,17 @@ launch_chrome() { # $1 chrome profile dir, $2 port, $3 tz, $4 url
     --no-first-run \
     --no-default-browser-check \
     --disable-features=AsyncDns,DnsOverHttps,MediaRouter,OptimizationHints,Translate,AutofillServerCommunication \
-    "$url" >/dev/null 2>&1 &
+    "$@" >/dev/null 2>&1 &
   return 0
 }
 
-launch_official() { # $1 alias, $2 url
-  local alias="$1" url="$2" rc=0 pfile
+launch_official() { # $1 alias, $2... urls (copy mode takes the first)
+  local alias="$1" url="$2" rc=0 pfile u
+  shift
   [[ "$alias" =~ ^[a-zA-Z0-9_-]+$ ]] || fail "错误：无效的账号别名 \"$alias\"。"
-  valid_url "$url" || fail "已阻止打开非法 URL（仅允许 http:// 或 https://）：$url"
+  for u in "$@"; do
+    valid_url "$u" || fail "已阻止打开非法 URL（仅允许 http:// 或 https://）：$u"
+  done
   pfile="$HUB_ROOT/runtime/profiles/$alias.sh"
   [[ -f "$pfile" && ! -L "$pfile" ]] || fail "错误：未找到账号浏览器配置 \"$alias\"。"
   # shellcheck source=/dev/null
@@ -149,11 +165,17 @@ launch_official() { # $1 alias, $2 url
     copy_concealed_and_record "$PROFILE_ID" "$PROFILE_NAME" "$url"
     return 0
   fi
+  confirm_claude_browser || fail "$CANCELLED_MSG"
+  # The account may have changed while the warning was open: read its settings again.
+  # shellcheck source=/dev/null
+  source "$pfile"
   require_network_guard
   require_hub_listener "$PROFILE_PORT" || fail "已阻止启动浏览器：本地代理 (127.0.0.1:$PROFILE_PORT) 未由 Isola 内置代理引擎监听。"
-  launch_chrome "$PROFILE_CHROME_DIR" "$PROFILE_PORT" "${PROFILE_TZ:-America/Los_Angeles}" "$url" || rc=$?
+  launch_chrome "$PROFILE_CHROME_DIR" "$PROFILE_PORT" "${PROFILE_TZ:-America/Los_Angeles}" "$@" || rc=$?
   if [[ "$rc" == "2" ]]; then
     printf '未找到 Chrome / Chromium / Brave，已改用隐秘复制链接模式，请在该账号专属 IP 的指纹浏览器中打开。\n' >&2
+    # Several home pages were passed: hand over the Claude address, not the first check page.
+    (( $# > 1 )) && url="https://claude.ai"
     copy_concealed_and_record "$PROFILE_ID" "$PROFILE_NAME" "$url"
   elif [[ "$rc" != "0" ]]; then
     return "$rc"
@@ -175,6 +197,7 @@ launch_magpie_signin() { # $1 url
     copy_concealed_and_record "magpie-signin" "Magpie 安全登录 (${SIGNIN_NODE_NAME:-节点})" "$url"
     return 0
   fi
+  confirm_claude_browser || fail "$CANCELLED_MSG"
   require_network_guard
   require_hub_listener "${SIGNIN_PORT:-}" || fail "[Isola] 安全拦截：登录通道端口 127.0.0.1:${SIGNIN_PORT:-?} 未由内置代理引擎监听，已阻止打开浏览器。"
   launch_chrome "$SIGNIN_CHROME_DIR" "$SIGNIN_PORT" "${SIGNIN_TZ:-America/Los_Angeles}" "$url" || rc=$?
@@ -196,11 +219,13 @@ enqueue() { # $1 kind, $2 id, $3 url
 }
 
 run_broker() {
-  local f kind id url age now errf rc my_uid
+  local f kind id url age now errf rc my_uid batch
   my_uid="$(id -u)"
   errf="$(/usr/bin/mktemp -t cph-broker)"
   shopt -s nullglob
-  for f in "$QUEUE_DIR"/*.req; do
+  # List again until empty: requests can arrive while a risk warning waits for an answer.
+  while batch=("$QUEUE_DIR"/*.req); ((${#batch[@]})); do
+  for f in "${batch[@]}"; do
     if [[ ! -f "$f" || -L "$f" || "$(/usr/bin/stat -f '%u' "$f" 2>/dev/null || echo x)" != "$my_uid" ]]; then
       rm -f "$f"
       continue
@@ -235,6 +260,7 @@ run_broker() {
       notify_msg "$(grep -v '^[[:space:]]*$' "$errf" | /usr/bin/head -n 2 | tr '\n' ' ')"
     fi
   done
+  done
   rm -f "$errf"
 }
 
@@ -244,8 +270,13 @@ case "${1:-}" in
     exit 0
     ;;
   --now)
-    # Called by the Hub app itself (never sandboxed): --now <alias> [url]
-    launch_official "${2:-}" "${3:-https://claude.ai}"
+    # Called by the Hub app itself (never sandboxed): --now <alias> [url...]
+    launch_official "${2:-}" "${3:-https://claude.ai}" "${@:4}"
+    exit 0
+    ;;
+  --confirm)
+    # Used by the Hub app before it starts a Claude Chrome itself (hardware slot).
+    confirm_claude_browser
     exit 0
     ;;
   --enqueue-magpie-signin)
@@ -263,5 +294,5 @@ fi
 TARGET_URL="${1:-https://claude.ai}"
 valid_url "$TARGET_URL" || fail "已阻止打开非法 URL（仅允许 http:// 或 https://）：$TARGET_URL"
 enqueue "official" "$ALIAS" "$TARGET_URL"
-printf '\n[Isola] 已把登录链接交给隔离浏览器启动器（账号 %s，仅走该账号专属 IP）。\n若 10 秒内未弹出，请打开 Isola 检查「浏览器启动器」状态。\n' "$ALIAS" >&2
+printf '\n[Isola] 已把登录链接交给隔离浏览器启动器（账号 %s，仅走该账号专属 IP）。\n隔离浏览器模式会先弹风险提示，确认后才打开；复制链接模式只复制链接。\n若 10 秒内没有任何反应，请打开 Isola 检查「浏览器启动器」状态。\n' "$ALIAS" >&2
 exit 0

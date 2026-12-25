@@ -962,9 +962,7 @@ export const AntigravityView: React.FC<Props> = React.memo(({
 
                       <button
                         onClick={() =>
-                          void runAction(`browser-${acc.id}`, () =>
-                            onLaunchBrowser(acc.id, "https://accounts.google.com")
-                          )
+                          void runAction(`browser-${acc.id}`, () => onLaunchBrowser(acc.id))
                         }
                         disabled={!acc.nodeId || busyAction !== null}
                         className="btn-press p-1.5 rounded-lg hover:bg-black/[0.05] text-[#515154] disabled:opacity-35"
