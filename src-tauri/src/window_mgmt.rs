@@ -24,6 +24,14 @@ mod macos_activation {
     const NS_APPLICATION_ACTIVATE_ALL_WINDOWS: usize = 1 << 0;
     const NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS: usize = 1 << 1;
 
+    extern "C" {
+        fn pthread_main_np() -> std::ffi::c_int;
+    }
+
+    pub(super) fn is_main_thread() -> bool {
+        unsafe { pthread_main_np() != 0 }
+    }
+
     #[link(name = "objc")]
     extern "C" {
         fn objc_getClass(name: *const c_char) -> *mut c_void;
@@ -430,16 +438,21 @@ pub(crate) fn restart_app_inner(app: &AppHandle, mgr: &ManagedState) {
             let extra_args: Vec<OsString> = app.env().args_os.iter().skip(1).cloned().collect();
             if let Some(bundle_root) = resolve_macos_app_bundle_root(&exe) {
                 // 1. Yield macOS 14+ cooperative activation to our own bundle ID while still active.
+                // Must not block the main thread waiting for a closure dispatched to the main thread!
                 let bundle_id = app.config().identifier.clone();
-                let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                if app
-                    .run_on_main_thread(move || {
-                        macos_activation::yield_activation_to_bundle_id(&bundle_id);
-                        let _ = tx.send(());
-                    })
-                    .is_ok()
-                {
-                    let _ = rx.recv_timeout(Duration::from_millis(300));
+                if macos_activation::is_main_thread() {
+                    macos_activation::yield_activation_to_bundle_id(&bundle_id);
+                } else {
+                    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                    if app
+                        .run_on_main_thread(move || {
+                            macos_activation::yield_activation_to_bundle_id(&bundle_id);
+                            let _ = tx.send(());
+                        })
+                        .is_ok()
+                    {
+                        let _ = rx.recv_timeout(Duration::from_millis(300));
+                    }
                 }
 
                 // 2. Relaunch via LaunchServices in the FOREGROUND (`/usr/bin/open -n` WITHOUT `-g`).
@@ -466,24 +479,27 @@ pub(crate) fn restart_app_inner(app: &AppHandle, mgr: &ManagedState) {
                 if let Ok(child) = Command::new(&exe).args(&filtered_args).spawn() {
                     let child_pid = child.id();
                     let deadline = Instant::now() + Duration::from_millis(300);
+                    let on_main = macos_activation::is_main_thread();
                     while Instant::now() < deadline {
-                        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                        if app
-                            .run_on_main_thread(move || {
-                                let ok = macos_activation::yield_activation_and_activate_pid(
-                                    child_pid,
-                                );
-                                let _ = tx.send(ok);
-                            })
-                            .is_ok()
-                        {
-                            if rx
-                                .recv_timeout(Duration::from_millis(100))
-                                .unwrap_or(false)
+                        let handed_off = if on_main {
+                            macos_activation::yield_activation_and_activate_pid(child_pid)
+                        } else {
+                            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                            if app
+                                .run_on_main_thread(move || {
+                                    let ok = macos_activation::yield_activation_and_activate_pid(
+                                        child_pid,
+                                    );
+                                    let _ = tx.send(ok);
+                                })
+                                .is_ok()
                             {
+                                rx.recv_timeout(Duration::from_millis(100)).unwrap_or(false)
+                            } else {
                                 break;
                             }
-                        } else {
+                        };
+                        if handed_off {
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(20));

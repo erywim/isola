@@ -58,6 +58,13 @@ mod macos_ffi {
             newp: *mut c_void,
             newlen: usize,
         ) -> i32;
+        pub fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *mut c_void,
+            newlen: usize,
+        ) -> i32;
         pub fn proc_listallpids(buffer: *mut c_void, buffersize: i32) -> i32;
         pub fn proc_pidinfo(
             pid: i32,
@@ -107,6 +114,40 @@ pub fn current_uid() -> u32 {
 pub fn current_uid_str() -> &'static str {
     static UID_STR: OnceLock<String> = OnceLock::new();
     UID_STR.get_or_init(|| current_uid().to_string()).as_str()
+}
+
+/// Real host CPU architecture (`"aarch64"` on Apple Silicon even when this binary runs under
+/// Rosetta 2 translation as `x86_64`, `"x86_64"` on Intel Macs).
+pub fn host_cpu_arch() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        static HOST_ARCH: OnceLock<&'static str> = OnceLock::new();
+        *HOST_ARCH.get_or_init(|| {
+            if std::env::consts::ARCH == "aarch64" {
+                return "aarch64";
+            }
+            let mut arm64: i32 = 0;
+            let mut len = std::mem::size_of::<i32>();
+            let rc = unsafe {
+                macos_ffi::sysctlbyname(
+                    b"hw.optional.arm64\0".as_ptr() as *const std::ffi::c_char,
+                    (&mut arm64 as *mut i32).cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc == 0 && arm64 == 1 {
+                "aarch64"
+            } else {
+                std::env::consts::ARCH
+            }
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::env::consts::ARCH
+    }
 }
 
 pub fn macos_product_version() -> &'static str {
@@ -539,9 +580,24 @@ pub fn process_snapshot() -> Arc<Vec<(u32, String)>> {
 }
 
 /// Exact process basename check (equivalent to `pgrep -x <name>`, using shared snapshot).
+/// Uses `pid_exe_path()` first so macOS `.app` paths containing spaces (e.g.
+/// `/Applications/Clash Verge.app/Contents/MacOS/clash-verge`) are matched accurately.
 pub fn has_exact_process_name(name: &str) -> bool {
     let snap = process_snapshot();
-    snap.iter().any(|(_, cmd)| {
+    snap.iter().any(|(pid, cmd)| {
+        if let Some(exe_path) = pid_exe_path(*pid) {
+            if exe_path.file_name().and_then(|s| s.to_str()) == Some(name) {
+                return true;
+            }
+        }
+        // Fallback for non-macOS or short-lived processes where pid_exe_path failed:
+        // also check `.../Contents/MacOS/<name>` before falling back to whitespace split.
+        if let Some((_, tail)) = cmd.split_once("/Contents/MacOS/") {
+            let app_bin = tail.split_whitespace().next().unwrap_or("");
+            if app_bin == name {
+                return true;
+            }
+        }
         let exe = cmd.split_whitespace().next().unwrap_or("");
         let base = exe.rsplit('/').next().unwrap_or(exe);
         base == name
@@ -562,6 +618,8 @@ fn native_listening_tcp_port_owners() -> Option<HashMap<u16, HashSet<u32>>> {
     let mut fd_buf: Vec<macos_ffi::ProcFdInfo> = Vec::with_capacity(256);
     let mut sock_buf = [0u8; macos_ffi::SIZEOF_SOCKET_FDINFO];
     let fd_elem_size = std::mem::size_of::<macos_ffi::ProcFdInfo>();
+    let mut saw_socket_fd = false;
+    let mut matched_socket_abi = false;
 
     for pid in pids {
         let needed = unsafe {
@@ -597,6 +655,7 @@ fn native_listening_tcp_port_owners() -> Option<HashMap<u16, HashSet<u32>>> {
             if fd.proc_fdtype != macos_ffi::PROX_FDTYPE_SOCKET {
                 continue;
             }
+            saw_socket_fd = true;
             let sret = unsafe {
                 macos_ffi::proc_pidfdinfo(
                     pid as i32,
@@ -609,6 +668,7 @@ fn native_listening_tcp_port_owners() -> Option<HashMap<u16, HashSet<u32>>> {
             if sret as usize != sock_buf.len() {
                 continue;
             }
+            matched_socket_abi = true;
             let soi_kind = i32::from_ne_bytes(
                 sock_buf[macos_ffi::OFFSET_SOI_KIND..macos_ffi::OFFSET_SOI_KIND + 4]
                     .try_into()
@@ -643,6 +703,11 @@ fn native_listening_tcp_port_owners() -> Option<HashMap<u16, HashSet<u32>>> {
                 map.entry(port).or_default().insert(pid);
             }
         }
+    }
+    // If socket FDs were enumerated across PIDs yet none returned the expected struct size,
+    // signal ABI mismatch (`None`) so callers fall back to `/usr/sbin/lsof`.
+    if saw_socket_fd && !matched_socket_abi {
+        return None;
     }
     Some(map)
 }
@@ -804,8 +869,12 @@ pub fn is_localhost_port_listening_fast(port: u16) -> bool {
             }
         }
     }
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok()
+    let v4 = SocketAddr::from(([127, 0, 0, 1], port));
+    if TcpStream::connect_timeout(&v4, Duration::from_millis(50)).is_ok() {
+        return true;
+    }
+    let v6 = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port));
+    TcpStream::connect_timeout(&v6, Duration::from_millis(30)).is_ok()
 }
 
 // ============================================================================
@@ -937,13 +1006,32 @@ pub fn http_tcp_request(
     body: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), String> {
-    let addr = host_port
+    let addrs: Vec<SocketAddr> = host_port
         .to_socket_addrs()
         .map_err(|e| format!("resolve {host_port}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("no address for {host_port}"))?;
-    let mut stream =
-        TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("tcp connect: {e}"))?;
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("no address for {host_port}"));
+    }
+    let mut last_err = None;
+    let mut stream_opt = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(s) => {
+                stream_opt = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let mut stream = stream_opt.ok_or_else(|| {
+        format!(
+            "tcp connect: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unreachable".to_string())
+        )
+    })?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let req = build_http_request_bytes(method, path, host_port, headers, body);
@@ -1024,7 +1112,7 @@ pub fn launchctl_service_info(label: &str, force_fresh: bool) -> (bool, Option<u
     }
     let uid = current_uid_str();
     let target = format!("gui/{uid}/{label}");
-    let out = Command::new("launchctl")
+    let out = Command::new("/bin/launchctl")
         .args(["print", &target])
         .output()
         .ok();
@@ -1065,7 +1153,7 @@ pub fn launchctl_print_disabled_output(force_fresh: bool) -> Option<Arc<String>>
         }
     }
     let uid = current_uid_str();
-    let out = Command::new("launchctl")
+    let out = Command::new("/bin/launchctl")
         .args(["print-disabled", &format!("gui/{uid}")])
         .output()
         .ok()?;
@@ -1113,7 +1201,7 @@ pub fn keychain_generic_password_exists(service: &str) -> bool {
             }
         }
     }
-    let exists = Command::new("security")
+    let exists = Command::new("/usr/bin/security")
         .args(["find-generic-password", "-s", service])
         .output()
         .is_ok_and(|o| o.status.success());
@@ -1169,5 +1257,20 @@ mod tests {
         let (st2, body2) = parse_http_response(raw_ch).unwrap();
         assert_eq!(st2, 200);
         assert_eq!(body2, b"hello world");
+    }
+
+    #[test]
+    fn test_host_cpu_arch_and_exact_process_name() {
+        let arch = host_cpu_arch();
+        assert!(arch == "aarch64" || arch == "x86_64", "unexpected host arch: {arch}");
+        let me_name = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
+            .expect("test binary name");
+        invalidate_process_cache();
+        assert!(
+            has_exact_process_name(&me_name),
+            "has_exact_process_name must match current test binary {me_name}"
+        );
     }
 }
