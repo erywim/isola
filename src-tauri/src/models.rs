@@ -56,11 +56,18 @@ impl ServiceProvider {
     }
 
     /// Pages the isolated browser opens (one tab each) when no URL is given.
+    /// Antigravity inbounds intentionally reject `claude.ai` / `anthropic.com` (so nodes can be
+    /// safely shared with Claude accounts), so Antigravity opens the general `ip.net.coffee/ip/`
+    /// scorer instead of `/claude/`. `browserscan.net` replaces AdsPower's local-daemon start page.
     pub fn default_web_urls(self) -> &'static [&'static str] {
         match self {
-            ServiceProvider::Claude | ServiceProvider::Antigravity => &[
+            ServiceProvider::Claude => &[
                 "https://ip.net.coffee/claude/",
-                "https://start.adspower.net/?id=k1kfdy7d&host=127.0.0.1:20725",
+                "https://www.browserscan.net/",
+            ],
+            ServiceProvider::Antigravity => &[
+                "https://ip.net.coffee/ip/",
+                "https://www.browserscan.net/",
             ],
             ServiceProvider::Openai => &["https://chatgpt.com"],
         }
@@ -1168,4 +1175,53 @@ pub struct HardwareSlotDownloadProgress {
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
     pub speed_bytes_per_sec: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ServiceProvider;
+
+    #[test]
+    fn default_web_urls_avoid_blocked_claude_check_on_antigravity_and_local_adspower_daemon() {
+        let claude = ServiceProvider::Claude.default_web_urls();
+        assert_eq!(
+            claude,
+            &[
+                "https://ip.net.coffee/claude/",
+                "https://www.browserscan.net/",
+            ]
+        );
+
+        let ag = ServiceProvider::Antigravity.default_web_urls();
+        assert_eq!(
+            ag,
+            &[
+                "https://ip.net.coffee/ip/",
+                "https://www.browserscan.net/",
+            ]
+        );
+        assert!(
+            !ag.iter().any(|u| u.contains("/claude")),
+            "Antigravity inbounds reject claude.ai/anthropic.com, so it must not open ip.net.coffee/claude/"
+        );
+
+        for provider in [
+            ServiceProvider::Claude,
+            ServiceProvider::Antigravity,
+            ServiceProvider::Openai,
+        ] {
+            let urls = provider.default_web_urls();
+            assert!(!urls.is_empty());
+            for raw in urls {
+                assert!(
+                    !raw.contains("start.adspower.net") && !raw.contains("127.0.0.1"),
+                    "default URL must not rely on a local AdsPower daemon: {raw}"
+                );
+                let parsed = url::Url::parse(raw).expect("valid default URL");
+                assert_eq!(parsed.scheme(), "https");
+                let host = parsed.host_str().expect("URL host");
+                assert!(!crate::parser::is_private_or_local_host(host));
+            }
+        }
+    }
 }
