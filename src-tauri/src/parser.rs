@@ -206,6 +206,12 @@ fn is_clash_fake_ip_v4(v4: std::net::Ipv4Addr) -> bool {
     oct[0] == 198 && (oct[1] & 0xfe) == 18 // 198.18.0.0/15
 }
 
+fn is_clash_fake_ip_v6(v6: std::net::Ipv6Addr) -> bool {
+    let segs = v6.segments();
+    // Mihomo / Clash Verge default IPv6 fake-ip pool: fc00::/18
+    segs[0] == 0xfc00 && (segs[1] & 0xc000) == 0
+}
+
 fn is_private_ipv4(v4: std::net::Ipv4Addr) -> bool {
     let oct = v4.octets();
     v4.is_loopback()
@@ -222,15 +228,21 @@ fn is_private_ipv4(v4: std::net::Ipv4Addr) -> bool {
 }
 
 fn resolved_addr_is_private(ip: std::net::IpAddr) -> bool {
-    // System DNS under Clash/mihomo fake-ip (TUN) answers EVERY domain with 198.18.0.0/15; the
-    // real dial is mapped back to the domain inside Clash, so a fake-ip answer alone is not a
-    // local/LAN target. Literal 198.18.x.x server addresses are still rejected above.
-    let v4 = match ip {
-        std::net::IpAddr::V4(v4) => Some(v4),
-        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped(),
-    };
-    if v4.map(is_clash_fake_ip_v4).unwrap_or(false) {
-        return false;
+    // System DNS under Clash/mihomo fake-ip (TUN) answers EVERY domain with 198.18.0.0/15
+    // (IPv4) and fc00::/18 (IPv6); the real dial is mapped back to the domain inside Clash,
+    // so a fake-ip answer alone is not a local/LAN target. Literal 198.18.x.x / fc00:: server
+    // addresses are still rejected by `is_private_ip` above.
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if is_clash_fake_ip_v4(v4) {
+                return false;
+            }
+        }
+        std::net::IpAddr::V6(v6) => {
+            if v6.to_ipv4_mapped().is_some_and(is_clash_fake_ip_v4) || is_clash_fake_ip_v6(v6) {
+                return false;
+            }
+        }
     }
     is_private_ip(ip)
 }
@@ -1456,5 +1468,22 @@ mod tests {
         assert!(errs.is_empty(), "unexpected errors: {errs:?}");
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].server, "198.51.100.99");
+    }
+
+    #[test]
+    fn test_clash_fake_ip_v4_and_v6_exempt_only_on_resolved_domains() {
+        // IPv4 Clash fake-ip (198.18.0.0/15) & IPv6 Mihomo fake-ip (fc00::/18) are exempted for DNS results
+        assert!(!resolved_addr_is_private("198.18.0.42".parse().unwrap()));
+        assert!(!resolved_addr_is_private("fc00::1".parse().unwrap()));
+        assert!(!resolved_addr_is_private("fc00:3fff::abcd".parse().unwrap()));
+        // Real ULA outside fc00::/18, loopback, and LAN MUST remain rejected
+        assert!(resolved_addr_is_private("fc00:4000::1".parse().unwrap()));
+        assert!(resolved_addr_is_private("fd00::1".parse().unwrap()));
+        assert!(resolved_addr_is_private("::1".parse().unwrap()));
+        assert!(resolved_addr_is_private("127.0.0.1".parse().unwrap()));
+        assert!(resolved_addr_is_private("192.168.1.1".parse().unwrap()));
+        // Literal fc00::1 / 198.18.0.1 proxy server addresses are still rejected directly
+        assert!(is_private_ip("fc00::1".parse().unwrap()));
+        assert!(is_private_ip("198.18.0.1".parse().unwrap()));
     }
 }

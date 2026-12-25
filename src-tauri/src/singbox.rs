@@ -295,10 +295,15 @@ pub fn run_lightweight_heartbeat_via_port(port: u16) -> Result<u64, String> {
             .env_remove("HTTP_PROXY")
             .env_remove("HTTPS_PROXY")
             .env_remove("ALL_PROXY")
+            .env_remove("NO_PROXY")
             .env_remove("http_proxy")
             .env_remove("https_proxy")
             .env_remove("all_proxy")
+            .env_remove("no_proxy")
             .args([
+                "-q",
+                "--noproxy",
+                "",
                 "--socks5-hostname",
                 &proxy,
                 "--connect-timeout",
@@ -427,6 +432,90 @@ pub fn parse_recent_outbound_errors(
     out
 }
 
+/// Verify a macOS Mach-O (thin 64-bit or universal fat) binary contains a slice compatible with
+/// the host CPU architecture (`arm64` on Apple Silicon, `x86_64` on Intel).
+pub fn is_macho_compatible_with_host(path: &Path) -> bool {
+    use std::io::Read;
+    const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+    const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+    const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const FAT_MAGIC: u32 = 0xcafe_babe;
+    const FAT_MAGIC_64: u32 = 0xcafe_babf;
+
+    let want = match sys_fast::host_cpu_arch() {
+        "aarch64" => CPU_TYPE_ARM64,
+        "x86_64" => CPU_TYPE_X86_64,
+        _ => return true,
+    };
+
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 512];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    if n < 8 {
+        return false;
+    }
+    let magic_le = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+    if magic_le == MH_MAGIC_64 {
+        let cputype = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+        return cputype == want;
+    }
+    let magic_be = u32::from_be_bytes(buf[0..4].try_into().unwrap());
+    if magic_be == FAT_MAGIC || magic_be == FAT_MAGIC_64 {
+        let stride = if magic_be == FAT_MAGIC_64 { 32 } else { 20 };
+        let count = u32::from_be_bytes(buf[4..8].try_into().unwrap()).min(16) as usize;
+        for i in 0..count {
+            let off = 8 + i * stride;
+            if off + 4 > n {
+                break;
+            }
+            let cputype = u32::from_be_bytes(buf[off..off + 4].try_into().unwrap());
+            if cputype == want {
+                return true;
+            }
+        }
+        return false;
+    }
+    false
+}
+
+/// Check that a `sing-box version` header line meets the minimum required version (`>= 1.11.0`,
+/// needed for rule-action syntax `"action": "sniff"/"route"/"reject"`).
+pub fn is_singbox_version_supported(version_line: &str) -> bool {
+    let Some(raw) = version_line
+        .split_whitespace()
+        .find(|tok| tok.chars().next().is_some_and(|c| c.is_ascii_digit()))
+    else {
+        return false;
+    };
+    let mut parts = raw.split('.');
+    let major: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let minor_str = parts
+        .next()
+        .unwrap_or("0")
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>();
+    let minor: u32 = minor_str.parse().unwrap_or(0);
+    (major, minor) >= (1, 11)
+}
+
+fn is_usable_singbox_binary(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if !is_macho_compatible_with_host(path) {
+            return false;
+        }
+    }
+    get_singbox_version(path).is_some_and(|v| is_singbox_version_supported(&v))
+}
+
 pub fn find_bundled_singbox_resource() -> Option<PathBuf> {
     static CACHED: OnceLock<Option<PathBuf>> = OnceLock::new();
     CACHED
@@ -439,53 +528,64 @@ pub fn find_bundled_singbox_resource() -> Option<PathBuf> {
                         .join("Resources")
                         .join("resources")
                         .join("sing-box");
-                    if bundle_res.is_file() {
+                    if bundle_res.is_file() && is_macho_compatible_with_host(&bundle_res) {
                         return Some(bundle_res);
                     }
                     let bundle_direct = macos_dir.join("..").join("Resources").join("sing-box");
-                    if bundle_direct.is_file() {
+                    if bundle_direct.is_file() && is_macho_compatible_with_host(&bundle_direct) {
                         return Some(bundle_direct);
                     }
                 }
             }
-            // Dev mode fallback: Cargo manifest dir / resources/sing-box
-            let dev_res = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("resources")
-                .join("sing-box");
-            if dev_res.is_file() {
-                return Some(dev_res);
+            // Dev mode ONLY: never bake build-host source paths into release binaries!
+            #[cfg(debug_assertions)]
+            {
+                let dev_res = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("resources")
+                    .join("sing-box");
+                if dev_res.is_file() && is_macho_compatible_with_host(&dev_res) {
+                    return Some(dev_res);
+                }
             }
             None
         })
         .clone()
 }
 
-/// Locate sing-box binary, auto-provisioning from the bundled `.app` resource into
-/// `hub_root()/bin/sing-box` with zero internet download needed!
+/// Locate a host-compatible, `>= 1.11` sing-box binary, auto-provisioning from an optional
+/// bundled `.app` resource into `hub_root()/bin/sing-box`.
 pub fn find_singbox_binary() -> Option<PathBuf> {
     let managed = singbox_bin_path();
-    if managed.is_file() {
+    if is_usable_singbox_binary(&managed) {
         return Some(managed);
     }
     if let Some(bundled) = find_bundled_singbox_resource() {
         if ensure_hub_dirs().is_ok() {
             if let Ok(bytes) = fs::read(&bundled) {
                 if atomic_write(&managed, &bytes, 0o755).is_ok() {
-                    let _ = Command::new("xattr")
+                    let _ = Command::new("/usr/bin/xattr")
                         .args(["-d", "com.apple.quarantine"])
                         .arg(&managed)
                         .output();
-                    if managed.is_file() {
+                    if is_usable_singbox_binary(&managed) {
                         return Some(managed);
                     }
                 }
             }
         }
-        return Some(bundled);
+        if is_usable_singbox_binary(&bundled) {
+            return Some(bundled);
+        }
     }
-    for candidate in ["/opt/homebrew/bin/sing-box", "/usr/local/bin/sing-box"] {
+    // Prefer Homebrew prefix matching the host CPU architecture (arm64: /opt/homebrew, Intel: /usr/local)
+    let brew_candidates: [&str; 2] = if sys_fast::host_cpu_arch() == "x86_64" {
+        ["/usr/local/bin/sing-box", "/opt/homebrew/bin/sing-box"]
+    } else {
+        ["/opt/homebrew/bin/sing-box", "/usr/local/bin/sing-box"]
+    };
+    for candidate in brew_candidates {
         let p = PathBuf::from(candidate);
-        if p.is_file() {
+        if is_usable_singbox_binary(&p) {
             return Some(p);
         }
     }
@@ -507,6 +607,10 @@ fn is_port_held_by_external_with_owners(
                 });
             }
         }
+        // Unprivileged libproc/lsof sees all of OUR user's sockets (including our own sing-box).
+        // If `port` is absent from `map` yet actively listening on loopback, it belongs to root
+        // or another macOS user (e.g. privileged Mihomo/Docker/another logged-in user).
+        return is_port_listening(port);
     }
     if !is_port_listening(port) {
         return false;
@@ -535,25 +639,48 @@ pub fn auto_resolve_port_conflicts(state: &mut AppState) -> Result<Vec<String>, 
     let mut managed_cache: HashMap<u32, bool> = HashMap::new();
     // Ports already confirmed for an earlier binding in config order (accounts -> Magpie -> slot -> SOCKS).
     let mut claimed: HashSet<u16> = HashSet::new();
-    let pick = |used: &HashSet<u16>, ranges: &mut dyn Iterator<Item = u16>| -> Option<u16> {
-        for p in ranges {
+    let pick = |used: &HashSet<u16>,
+                need_split: bool,
+                ranges: &mut dyn Iterator<Item = u16>|
+     -> Option<u16> {
+        let is_free = |cand: u16| -> bool {
             let owned_busy = owners
                 .as_deref()
-                .and_then(|m| m.get(&p))
+                .and_then(|m| m.get(&cand))
                 .is_some_and(|s| !s.is_empty());
-            if !used.contains(&p) && !is_reserved(p) && !owned_busy && !is_port_listening(p) {
-                return Some(p);
+            !used.contains(&cand) && !is_reserved(cand) && !owned_busy && !is_port_listening(cand)
+        };
+        for p in ranges {
+            if !is_free(p) {
+                continue;
             }
+            if need_split {
+                let Some(sp) = split_port(p) else {
+                    continue;
+                };
+                if !is_free(sp) {
+                    continue;
+                }
+            }
+            return Some(p);
         }
         None
     };
-    let mut needs_new = |claimed: &HashSet<u16>, cur: Option<u16>| -> bool {
+    let mut needs_new = |claimed: &HashSet<u16>, cur: Option<u16>, check_split: bool| -> bool {
         match cur {
             None => true,
             Some(p) => {
                 claimed.contains(&p)
                     || is_reserved(p)
                     || is_port_held_by_external_with_owners(p, owners.as_deref(), &mut managed_cache)
+                    || (check_split
+                        && split_port(p).is_some_and(|sp| {
+                            is_port_held_by_external_with_owners(
+                                sp,
+                                owners.as_deref(),
+                                &mut managed_cache,
+                            )
+                        }))
             }
         }
     };
@@ -562,13 +689,9 @@ pub fn auto_resolve_port_conflicts(state: &mut AppState) -> Result<Vec<String>, 
         if acc.kind != AccountKind::Official || acc.node_id.is_none() {
             continue;
         }
-        let split_taken = acc
-            .local_port
-            .and_then(split_port)
-            .is_some_and(is_port_held_by_external_process);
-        if needs_new(&claimed, acc.local_port) || split_taken {
+        if needs_new(&claimed, acc.local_port, true) {
             let old_port = acc.local_port;
-            let new_port = pick(&used, &mut (2081u16..=2199).chain(12081u16..=12999))
+            let new_port = pick(&used, true, &mut (2081u16..=2199).chain(12081u16..=12999))
                 .ok_or_else(|| "无法找到空闲本地端口，请检查是否过多服务占用 2081-2199/12081-12999".to_string())?;
             if let Some(op) = old_port {
                 notes.push(format!(
@@ -577,6 +700,9 @@ pub fn auto_resolve_port_conflicts(state: &mut AppState) -> Result<Vec<String>, 
                 ));
             }
             used.insert(new_port);
+            if let Some(sp) = split_port(new_port) {
+                used.insert(sp);
+            }
             acc.local_port = Some(new_port);
         }
         if let Some(p) = acc.local_port {
@@ -588,9 +714,9 @@ pub fn auto_resolve_port_conflicts(state: &mut AppState) -> Result<Vec<String>, 
         if b.node_id.is_none() {
             continue;
         }
-        if needs_new(&claimed, b.local_port) {
+        if needs_new(&claimed, b.local_port, false) {
             let old_port = b.local_port;
-            let new_port = pick(&used, &mut (2081u16..=2199).chain(12081u16..=12999))
+            let new_port = pick(&used, false, &mut (2081u16..=2199).chain(12081u16..=12999))
                 .ok_or_else(|| "无法找到空闲本地端口，请检查是否过多服务占用 2081-2199/12081-12999".to_string())?;
             if let Some(op) = old_port {
                 notes.push(format!(
@@ -608,8 +734,8 @@ pub fn auto_resolve_port_conflicts(state: &mut AppState) -> Result<Vec<String>, 
 
     if let Some(ref mut slot) = state.magpie_signin_slot {
         if slot.expires_at_unix > Utc::now().timestamp() {
-            if needs_new(&claimed, Some(slot.local_port)) {
-                let new_port = pick(&used, &mut (2081u16..=2199).chain(12081u16..=12999))
+            if needs_new(&claimed, Some(slot.local_port), false) {
+                let new_port = pick(&used, false, &mut (2081u16..=2199).chain(12081u16..=12999))
                     .ok_or_else(|| "无法找到空闲本地端口供 Magpie 登录通道使用".to_string())?;
                 used.insert(new_port);
                 slot.local_port = new_port;
@@ -632,14 +758,9 @@ pub fn auto_resolve_port_conflicts(state: &mut AppState) -> Result<Vec<String>, 
         .and_then(|a| a.node_id.as_ref())
         .is_some();
     if state.antigravity.clash_routing_enabled || active_ag_has_node {
-        let split_taken = state
-            .antigravity
-            .gateway_port
-            .and_then(split_port)
-            .is_some_and(is_port_held_by_external_process);
-        if needs_new(&claimed, state.antigravity.gateway_port) || split_taken {
+        if needs_new(&claimed, state.antigravity.gateway_port, true) {
             let old_port = state.antigravity.gateway_port;
-            let new_port = pick(&used, &mut (2200u16..=2299).chain(12200u16..=12999))
+            let new_port = pick(&used, true, &mut (2200u16..=2299).chain(12200u16..=12999))
                 .ok_or_else(|| "无法找到空闲本地端口供 Antigravity 固定网关使用 (2200-2299)".to_string())?;
             if let Some(op) = old_port {
                 notes.push(format!(
@@ -648,6 +769,9 @@ pub fn auto_resolve_port_conflicts(state: &mut AppState) -> Result<Vec<String>, 
                 ));
             }
             used.insert(new_port);
+            if let Some(sp) = split_port(new_port) {
+                used.insert(sp);
+            }
             state.antigravity.gateway_port = Some(new_port);
         }
         if let Some(p) = state.antigravity.gateway_port {
@@ -660,9 +784,9 @@ pub fn auto_resolve_port_conflicts(state: &mut AppState) -> Result<Vec<String>, 
         if acc.node_id.is_none() {
             continue;
         }
-        if needs_new(&claimed, acc.local_port) {
+        if needs_new(&claimed, acc.local_port, false) {
             let old_port = acc.local_port;
-            let new_port = pick(&used, &mut (2200u16..=2299).chain(12200u16..=12999))
+            let new_port = pick(&used, false, &mut (2200u16..=2299).chain(12200u16..=12999))
                 .ok_or_else(|| {
                     format!(
                         "无法找到空闲本地端口供 {} 账号「{}」使用 (2200-2299)",
@@ -691,9 +815,9 @@ pub fn auto_resolve_port_conflicts(state: &mut AppState) -> Result<Vec<String>, 
         if !node.local_socks_enabled {
             continue;
         }
-        if needs_new(&claimed, node.local_socks_port) {
+        if needs_new(&claimed, node.local_socks_port, false) {
             let old_port = node.local_socks_port;
-            let new_port = pick(&used, &mut (10801u16..=10999).chain(13801u16..=13999))
+            let new_port = pick(&used, false, &mut (10801u16..=10999).chain(13801u16..=13999))
                 .ok_or_else(|| "无法找到空闲本地端口供 SOCKS5 节点出口使用 (10801-10999)".to_string())?;
             if let Some(op) = old_port {
                 notes.push(format!(
@@ -755,19 +879,29 @@ pub fn is_launch_agent_loaded() -> bool {
     sys_fast::launchctl_service_info(LAUNCH_AGENT_LABEL, false).0
 }
 
+/// Parse `launchctl print-disabled gui/<uid>` output for a given LaunchAgent label.
+/// Supports both modern `=> disabled` (macOS 14+) and legacy `=> true` (macOS 13 / upgraded DB).
+pub fn parse_launch_agent_disabled_output(text: &str, label: &str) -> bool {
+    let needle = format!("\"{label}\"");
+    for line in text.lines() {
+        let Some((_, rhs)) = line.split_once(&needle) else {
+            continue;
+        };
+        let status = rhs.trim().trim_start_matches("=>").trim();
+        if status.starts_with("disabled") || status.starts_with("true") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Inspect macOS `launchctl print-disabled gui/<uid>` to detect whether the user or macOS BTM
 /// (`System Settings -> General -> Login Items & Extensions`) disabled our LaunchAgent.
 pub fn is_launch_agent_disabled_by_system() -> bool {
     let Some(text) = sys_fast::launchctl_print_disabled_output(false) else {
         return false;
     };
-    let needle = format!("\"{LAUNCH_AGENT_LABEL}\"");
-    for line in text.lines() {
-        if line.contains(&needle) && line.contains("disabled") {
-            return true;
-        }
-    }
-    false
+    parse_launch_agent_disabled_output(&text, LAUNCH_AGENT_LABEL)
 }
 
 fn strip_brackets(host: &str) -> &str {
@@ -872,7 +1006,12 @@ pub(crate) fn build_node_outbounds(node: &ProxyNode, target_tag: &str) -> Result
         .get("server_port")
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as u16;
-    if resolves_to_private(&ob_server, ob_port) {
+    // When `detour_enabled` is true and `ob_server` is a domain (not an IP literal), sing-box
+    // forwards the domain string to the local jump proxy without using host DNS; skipping host
+    // DNS resolution avoids false rejects on DNS-poisoned or split-horizon networks while
+    // IP literals and reserved/local hostnames are still strictly blocked above.
+    let is_ip_literal = strip_brackets(&ob_server).parse::<IpAddr>().is_ok();
+    if (!node.detour_enabled || is_ip_literal) && resolves_to_private(&ob_server, ob_port) {
         return Err(format!(
             "安全拦截：节点「{}」的服务器域名 {} 解析到了内网/回环地址，已拒绝",
             node.name, ob_server
@@ -982,7 +1121,7 @@ const ANTIGRAVITY_SPLIT_TAG: &str = "in-split-antigravity";
 /// The user's everyday Clash proxy. Only split inbounds may route to it.
 const NORMAL_OUTBOUND_TAG: &str = "via-clash";
 
-/// Port of the user's everyday Clash proxy (running is enough; TUN / system proxy not needed).
+/// Port of the user's everyday local proxy (Clash Verge Rev, ClashX, Mihomo Party, Surge, etc.).
 pub(crate) fn normal_clash_port(state: &AppState) -> u16 {
     crate::installer::detect_clash_verge_expected_port(&crate::installer::clash_verge_dir())
         .or_else(|| {
@@ -992,6 +1131,7 @@ pub(crate) fn normal_clash_port(state: &AppState) -> u16 {
                 .find(|n| n.detour_enabled && n.detour_port != 0)
                 .map(|n| n.detour_port)
         })
+        .or_else(crate::installer::detect_clash_local)
         .unwrap_or(7897)
 }
 
@@ -1553,21 +1693,51 @@ fn build_multi_account_config_parts(
     }
 
     let stats_secret = singbox_stats_secret();
-    let cfg = json!({
+    let stats_port = choose_singbox_stats_port(&used_listen_ports);
+    let mut cfg = json!({
         "log": log_obj,
-        "experimental": {
-            "clash_api": {
-                "external_controller": format!("127.0.0.1:{SINGBOX_STATS_PORT}"),
-                "secret": stats_secret
-            }
-        },
         "inbounds": inbounds,
         "outbounds": outbounds,
         "route": {
             "rules": rules
         }
     });
+    if let Some(sp) = stats_port {
+        if let Some(obj) = cfg.as_object_mut() {
+            obj.insert(
+                "experimental".into(),
+                json!({
+                    "clash_api": {
+                        "external_controller": format!("127.0.0.1:{sp}"),
+                        "secret": stats_secret
+                    }
+                }),
+            );
+        }
+    }
     Ok((Some(cfg), refused))
+}
+
+/// Choose a conflict-free loopback port for sing-box's internal traffic stats API.
+/// Prefers `SINGBOX_STATS_PORT` (29090); if held by an external process or another macOS user,
+/// preserves any currently-active live config port in `29090..=29199` or allocates the next free
+/// port in that range so external conflicts never take down the proxy engine.
+pub(crate) fn choose_singbox_stats_port(used_listen_ports: &HashMap<u16, String>) -> Option<u16> {
+    let is_ok = |p: u16| -> bool {
+        !used_listen_ports.contains_key(&p)
+            && !KNOWN_LOCAL_PROXY_PORTS.contains(&p)
+            && !is_port_held_by_external_process(p)
+    };
+    if is_ok(SINGBOX_STATS_PORT) {
+        return Some(SINGBOX_STATS_PORT);
+    }
+    if let Some((live_port, _)) = live_singbox_stats_endpoint() {
+        if (SINGBOX_STATS_PORT..=SINGBOX_STATS_PORT + 109).contains(&live_port) && is_ok(live_port)
+        {
+            return Some(live_port);
+        }
+    }
+    ((SINGBOX_STATS_PORT + 1)..=(SINGBOX_STATS_PORT + 109)).find(|&p| is_ok(p))
 }
 
 /// Build a strictly fail-closed 0-port standby sing-box config so macOS LaunchAgent
@@ -2792,7 +2962,7 @@ fn is_pid_older_than_config(pid: u32, cfg_path: &Path) -> bool {
     let Ok(cfg_age) = mtime.elapsed() else {
         return false;
     };
-    let Ok(out) = Command::new("ps")
+    let Ok(out) = Command::new("/bin/ps")
         .args(["-ww", "-p", &pid.to_string(), "-o", "etime="])
         .output()
     else {
@@ -2978,7 +3148,7 @@ impl SingboxManager {
             })?;
         let pid = child.id();
 
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(6);
         let mut delay_ms = 15u64;
         while Instant::now() < deadline {
             if let Ok(Some(st)) = child.try_wait() {
@@ -3082,7 +3252,7 @@ impl SingboxManager {
         self.stop_in_app_unlocked()?;
         if sys_fast::launchctl_service_info(LAUNCH_AGENT_LABEL, true).0 {
             let domain = format!("gui/{}/{LAUNCH_AGENT_LABEL}", current_uid());
-            let _ = Command::new("launchctl")
+            let _ = Command::new("/bin/launchctl")
                 .args(["bootout", &domain])
                 .output();
             sys_fast::invalidate_launchctl_cache();
@@ -3184,7 +3354,7 @@ impl SingboxManager {
             let domain = format!("gui/{}", current_uid());
             let service = format!("{domain}/{LAUNCH_AGENT_LABEL}");
             if !is_launch_agent_plist_sandboxed(&bin, &live_cfg_path, &sb_path) {
-                let _ = Command::new("launchctl")
+                let _ = Command::new("/bin/launchctl")
                     .args(["bootout", &service])
                     .output();
                 if let Some(pid) = job_pid {
@@ -3198,10 +3368,10 @@ impl SingboxManager {
                 }
                 let plist_xml = build_launch_agent_plist_xml(&bin, &live_cfg_path, &sb_path);
                 atomic_write(&plist_path, plist_xml.as_bytes(), 0o644)?;
-                let _ = Command::new("launchctl")
+                let _ = Command::new("/bin/launchctl")
                     .args(["enable", &service])
                     .output();
-                let out = Command::new("launchctl")
+                let out = Command::new("/bin/launchctl")
                     .args(["bootstrap", &domain])
                     .arg(&plist_path)
                     .output()
@@ -3224,7 +3394,7 @@ impl SingboxManager {
                     *self.last_error.lock().unwrap() = None;
                 }
             } else {
-                let out = Command::new("launchctl")
+                let out = Command::new("/bin/launchctl")
                     .args(["kickstart", "-k", &service])
                     .output()
                     .map_err(|e| format!("重启 LaunchAgent sing-box 失败: {e}"))?;
@@ -3252,10 +3422,10 @@ impl SingboxManager {
             }
             let domain = format!("gui/{}", current_uid());
             let service = format!("{domain}/{LAUNCH_AGENT_LABEL}");
-            let _ = Command::new("launchctl")
+            let _ = Command::new("/bin/launchctl")
                 .args(["enable", &service])
                 .output();
-            let out = Command::new("launchctl")
+            let out = Command::new("/bin/launchctl")
                 .args(["bootstrap", &domain])
                 .arg(&plist_path)
                 .output()
@@ -3305,7 +3475,7 @@ impl SingboxManager {
             .is_ok()
         };
 
-        let deadline = Instant::now() + Duration::from_millis(4000);
+        let deadline = Instant::now() + Duration::from_millis(7000);
         let mut pid_ready = !awaited_new_pid;
         let mut all_ports_ready = false;
         let mut wait_ms = 20u64;
@@ -4765,7 +4935,7 @@ pub async fn probe_node_ephemeral(node: &ProxyNode) -> Result<NodeProbeResult, S
         .map_err(|e| format!("启动临时探测 sing-box (sandbox-exec) 失败: {e}"))?;
     guard.child = Some(child);
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(6);
     let mut delay_ms = 15u64;
     let mut ready = false;
     while Instant::now() < deadline {
@@ -5550,12 +5720,10 @@ mod tests {
     /// Runs the bundled sing-box (if installed) against a config produced by the new builder.
     #[test]
     fn test_generated_config_passes_singbox_check() {
-        let bin = crate::storage::home_dir()
-            .join("Library/Application Support/ClaudeProxyHub/bin/sing-box");
-        if !bin.is_file() {
-            eprintln!("sing-box binary not found at {}, skipping", bin.display());
+        let Some(bin) = find_singbox_binary() else {
+            eprintln!("sing-box binary not found, skipping");
             return;
-        }
+        };
         let a = test_vless_reality("203.0.113.50");
         let b = with_detour(test_vmess("203.0.113.51", "auto", true), "127.0.0.1", 7897);
         let c = with_detour(parse_link("http://u:p@203.0.113.52:8080").unwrap(), "127.0.0.1", 7897);
@@ -5621,9 +5789,7 @@ mod tests {
         // Must come before every route rule, or the traffic is already gone.
         assert!(rules.iter().position(|r| r["action"] == "route").unwrap() > block);
 
-        let bin = crate::storage::home_dir()
-            .join("Library/Application Support/ClaudeProxyHub/bin/sing-box");
-        if bin.is_file() {
+        if let Some(bin) = find_singbox_binary() {
             let tmp = std::env::temp_dir().join(format!("hub-check-svc-{}.json", Uuid::new_v4()));
             fs::write(&tmp, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
             let res = check_config_with_singbox(&bin, &tmp);
@@ -5715,7 +5881,11 @@ mod tests {
     /// unauthorized port / unix socket / bind is kernel-denied.
     #[test]
     fn test_singbox_sandbox_enforces_kernel_rules_live() {
-        if !Path::new(SANDBOX_EXEC_BIN).is_file() || !Path::new("/usr/bin/python3").is_file() {
+        let python_ok = Command::new("/usr/bin/python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !Path::new(SANDBOX_EXEC_BIN).is_file() || !python_ok {
             return;
         }
         // Skip only if test runner itself is already inside a sandbox (nested sandbox_apply fails).
@@ -5827,5 +5997,53 @@ mod tests {
         );
         let errs_after = parse_recent_outbound_errors(&lines, now, 180, &cleared);
         assert!(errs_after.is_empty());
+    }
+
+    #[test]
+    fn test_cross_machine_singbox_helpers_arch_version_disabled_and_stats_port() {
+        // 1. launchctl print-disabled parser supports both macOS 14+ (`disabled`) and macOS 13 (`true`)
+        let mac14 = r#"disabled services = {
+            "local.claude-proxy-hub.singbox" => disabled
+            "other.agent" => enabled
+        }"#;
+        let mac13 = r#"disabled services = {
+            "local.claude-proxy-hub.singbox" => true
+            "other.agent" => false
+        }"#;
+        let enabled_out = r#"disabled services = {
+            "local.claude-proxy-hub.singbox" => enabled
+        }"#;
+        assert!(parse_launch_agent_disabled_output(mac14, LAUNCH_AGENT_LABEL));
+        assert!(parse_launch_agent_disabled_output(mac13, LAUNCH_AGENT_LABEL));
+        assert!(!parse_launch_agent_disabled_output(enabled_out, LAUNCH_AGENT_LABEL));
+
+        // 2. Minimum sing-box version check (>= 1.11)
+        assert!(is_singbox_version_supported("sing-box version 1.11.0"));
+        assert!(is_singbox_version_supported("sing-box version 1.12.14"));
+        assert!(is_singbox_version_supported("sing-box version 2.0.0-beta.1"));
+        assert!(!is_singbox_version_supported("sing-box version 1.10.7"));
+        assert!(!is_singbox_version_supported("unknown output"));
+
+        // 3. Mach-O compatibility check accepts current test executable and rejects wrong-arch / junk
+        let self_exe = std::env::current_exe().unwrap();
+        assert!(is_macho_compatible_with_host(&self_exe));
+        let wrong_arch = std::env::temp_dir().join(format!("cph-bad-arch-{}", Uuid::new_v4()));
+        let wrong_cputype: u32 = if sys_fast::host_cpu_arch() == "aarch64" {
+            0x0100_0007 // x86_64 on arm64 host
+        } else {
+            0x0100_000c // arm64 on x86_64 host
+        };
+        let mut fake_macho = Vec::new();
+        fake_macho.extend_from_slice(&0xfeed_facfu32.to_le_bytes());
+        fake_macho.extend_from_slice(&wrong_cputype.to_le_bytes());
+        fs::write(&wrong_arch, &fake_macho).unwrap();
+        assert!(!is_macho_compatible_with_host(&wrong_arch));
+        let _ = fs::remove_file(&wrong_arch);
+
+        // 4. Dynamic stats port picks an alternative port when 29090 is already claimed
+        let mut used = HashMap::new();
+        used.insert(SINGBOX_STATS_PORT, "occupied".to_string());
+        let picked = choose_singbox_stats_port(&used).expect("should fall back to next port");
+        assert!(picked > SINGBOX_STATS_PORT && picked <= SINGBOX_STATS_PORT + 109);
     }
 }

@@ -249,7 +249,10 @@ pub async fn import_nodes_batch(
 ) -> Result<BatchImportResult, String> {
     let opts = options.unwrap_or_default();
     let detour_host = validate_detour_host(opts.detour_host.as_deref().unwrap_or("127.0.0.1"))?;
-    let detour_port = opts.detour_port.filter(|p| *p > 0).unwrap_or(7897);
+    let detour_port = opts
+        .detour_port
+        .filter(|p| *p > 0)
+        .unwrap_or_else(|| crate::installer::detect_clash_local().unwrap_or(7897));
 
     // Parse links + concurrent DNS validation off the UI/Tokio thread!
     let (mut imported, errors) = tokio::task::spawn_blocking(move || parse_links_batch(&raw_text))
@@ -307,7 +310,7 @@ pub async fn add_residential_node(
         &input.detour_host
     })?;
     let detour_port = if input.detour_port == 0 {
-        7897
+        crate::installer::detect_clash_local().unwrap_or(7897)
     } else {
         input.detour_port
     };
