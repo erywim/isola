@@ -651,6 +651,12 @@ async fn get_startup_permissions() -> Result<StartupPermissions, String> {
         let autostart_installed = crate::singbox::launch_agent_plist_path().is_file();
         let autostart_loaded = crate::singbox::is_launch_agent_loaded();
         let autostart_disabled_by_system = crate::singbox::is_launch_agent_disabled_by_system();
+        let singbox_installed = crate::singbox::find_singbox_binary().is_some();
+        let detected_download_proxy = if singbox_installed {
+            None
+        } else {
+            crate::installer::detect_clash_local().map(|p| format!("http://127.0.0.1:{p}"))
+        };
         StartupPermissions {
             autostart_installed,
             autostart_loaded,
@@ -659,6 +665,8 @@ async fn get_startup_permissions() -> Result<StartupPermissions, String> {
             app_management_needs_restart: app_mgmt.needs_restart,
             app_management_state: app_mgmt.state.to_string(),
             app_bundle_path: app_mgmt.app_bundle_path,
+            singbox_installed,
+            detected_download_proxy,
         }
     })
     .await

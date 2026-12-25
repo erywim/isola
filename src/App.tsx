@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   ChevronRight,
+  Download,
   ExternalLink,
   FolderOpen,
   Loader2,
@@ -54,6 +55,10 @@ function extractPermissions(src: EngineStatus | StartupPermissions): StartupPerm
     appManagementNeedsRestart: src.appManagementNeedsRestart,
     appManagementState: src.appManagementState,
     appBundlePath: src.appBundlePath,
+    singboxInstalled: src.singboxInstalled,
+    ...("detectedDownloadProxy" in src
+      ? { detectedDownloadProxy: src.detectedDownloadProxy }
+      : {}),
   };
 }
 
@@ -608,6 +613,8 @@ export function App() {
   } | null>(null);
   const [clashBannerFlash, setClashBannerFlash] = useState(false);
   const [gateError, setGateError] = useState<string | null>(null);
+  const [gateDownloadProxy, setGateDownloadProxy] = useState("");
+  const [startupError, setStartupError] = useState<string | null>(null);
   const prevSigninActiveRef = useRef(false);
   const prevBtmDisabledRef = useRef(false);
   const autoReenablingRef = useRef(false);
@@ -964,16 +971,23 @@ export function App() {
     }
   }, [commitEngine, showToast]);
 
+  const runningInAppBundle = Boolean(startupPerms?.appBundlePath);
   const appManagementGranted = Boolean(startupPerms?.appManagementGranted);
   const appManagementNeedsRestart = Boolean(startupPerms?.appManagementNeedsRestart);
+  const singboxInstalled = Boolean(startupPerms?.singboxInstalled);
   const autostartInstalled = Boolean(startupPerms?.autostartInstalled);
   const autostartLoaded = Boolean(startupPerms?.autostartLoaded);
   const autostartDisabledBySystem = Boolean(startupPerms?.autostartDisabledBySystem);
 
-  const appManagementReady = appManagementGranted && !appManagementNeedsRestart;
+  // Unbundled dev builds (`pnpm tauri dev`) cannot be granted App Management as "Isola" in macOS TCC.
+  const appManagementReady =
+    startupPerms !== null &&
+    (!runningInAppBundle || (appManagementGranted && !appManagementNeedsRestart));
   const autostartReady =
     autostartInstalled && autostartLoaded && !autostartDisabledBySystem;
-  const showPermissionGate = engineChecked && (!appManagementReady || !autostartReady);
+  const showPermissionGate =
+    engineChecked &&
+    (!startupPerms || !appManagementReady || !singboxInstalled || !autostartReady);
 
   const handleOpenAppManagementFromGate = useCallback(async () => {
     setGateBusy(true);
@@ -998,6 +1012,46 @@ export function App() {
       setGateError(String(err));
     }
   }, [showToast]);
+
+  const handleInstallSingboxFromGate = useCallback(async () => {
+    setGateBusy(true);
+    setGateError(null);
+    try {
+      const proxyArg = gateDownloadProxy.trim() || undefined;
+      const res = await api.executePreflightAction("install_singbox", proxyArg);
+      const perms = await api.getStartupPermissions();
+      commitStartupPerms(perms);
+      void refreshAll();
+      if (res.ok) {
+        showToast(true, res.message, res.detail);
+      } else {
+        setGateError(res.detail || res.message);
+      }
+    } catch (err) {
+      setGateError(String(err));
+    } finally {
+      setGateBusy(false);
+    }
+  }, [commitStartupPerms, gateDownloadProxy, refreshAll, showToast]);
+
+  const handleRetryStartupFromGate = useCallback(async () => {
+    setGateBusy(true);
+    setGateError(null);
+    setStartupError(null);
+    try {
+      const [st, perms] = await Promise.all([
+        api.getState(),
+        api.getStartupPermissions(),
+      ]);
+      commitState(st);
+      commitStartupPerms(perms);
+      prevBtmDisabledRef.current = !!perms.autostartDisabledBySystem;
+    } catch (err) {
+      setStartupError(String(err));
+    } finally {
+      setGateBusy(false);
+    }
+  }, [commitStartupPerms, commitState]);
 
   const handleEnableAutostartFromGate = useCallback(async () => {
     setGateBusy(true);
@@ -1036,12 +1090,16 @@ export function App() {
         const wasDisabled = prevBtmDisabledRef.current;
         prevBtmDisabledRef.current = perms.autostartDisabledBySystem;
         commitStartupPerms(perms);
-        const appMgmtOk = perms.appManagementGranted && !perms.appManagementNeedsRestart;
+        setStartupError(null);
+        const inAppBundle = Boolean(perms.appBundlePath);
+        const appMgmtOk =
+          !inAppBundle || (perms.appManagementGranted && !perms.appManagementNeedsRestart);
+        const singboxOk = Boolean(perms.singboxInstalled);
         const autostartOk =
           perms.autostartInstalled &&
           perms.autostartLoaded &&
           !perms.autostartDisabledBySystem;
-        if (appMgmtOk && autostartOk) {
+        if (appMgmtOk && singboxOk && autostartOk) {
           setGateError(null);
           await refreshAll();
           return;
@@ -1049,6 +1107,7 @@ export function App() {
         // User just turned the Login Items switch ON in macOS System Settings -> auto-bootstrap!
         if (
           appMgmtOk &&
+          singboxOk &&
           wasDisabled &&
           !perms.autostartDisabledBySystem &&
           perms.autostartInstalled &&
@@ -1135,9 +1194,11 @@ export function App() {
         commitState(st);
         commitStartupPerms(perms);
         prevBtmDisabledRef.current = !!perms.autostartDisabledBySystem;
+        setStartupError(null);
         setEngineChecked(true);
       })
       .catch((err) => {
+        setStartupError(String(err));
         setEngineChecked(true);
         showToast(false, "加载状态失败", String(err));
       })
@@ -1627,8 +1688,14 @@ export function App() {
 
   const handleCopyText = useCallback(
     (text: string, label: string) => {
-      void navigator.clipboard.writeText(text);
-      showToast(true, `已复制${label}`, text);
+      void navigator.clipboard
+        .writeText(text)
+        .then(() => {
+          showToast(true, `已复制${label}`, text);
+        })
+        .catch((err) => {
+          showToast(false, `复制${label}失败`, String(err));
+        });
     },
     [showToast]
   );
@@ -3067,7 +3134,39 @@ export function App() {
 
           <div className="flex-1 flex items-center justify-center p-6 -mt-6">
             <div className="w-full max-w-[464px] bg-white rounded-2xl border border-black/[0.08] shadow-[0_24px_64px_rgba(0,0,0,0.12)] p-6 space-y-5">
-              {!appManagementReady ? (
+              {!startupPerms ? (
+                <>
+                  <div className="flex items-start gap-3.5">
+                    <div className="w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 bg-rose-50 text-rose-600">
+                      <AlertTriangle className="w-5 h-5" />
+                    </div>
+                    <div className="space-y-1">
+                      <h2
+                        id="permission-gate-title"
+                        className="text-[16px] font-semibold tracking-[-0.02em] text-[#1d1d1f]"
+                      >
+                        初始化状态检查失败
+                      </h2>
+                      <p className="text-[12.5px] leading-relaxed text-[#6e6e73]">
+                        未能读取本地配置或系统权限状态，请点击下方按钮重试。
+                      </p>
+                    </div>
+                  </div>
+                  {(startupError || gateError) && (
+                    <div className="rounded-xl px-3.5 py-2.5 bg-rose-50 border border-rose-200/80 text-[12px] text-rose-800 break-words">
+                      {startupError || gateError}
+                    </div>
+                  )}
+                  <button
+                    onClick={() => void handleRetryStartupFromGate()}
+                    disabled={gateBusy}
+                    className="btn-press w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-[13.5px] font-medium disabled:opacity-50"
+                  >
+                    <RotateCw className={`w-4 h-4 ${gateBusy ? "animate-spin" : ""}`} />
+                    {gateBusy ? "正在重新检查..." : "重试初始化检查"}
+                  </button>
+                </>
+              ) : !appManagementReady ? (
                 <>
                   <div className="flex items-start gap-3.5">
                     <div
@@ -3098,7 +3197,7 @@ export function App() {
                     </div>
                   </div>
 
-                  {/* Live 2-item mandatory permission checklist */}
+                  {/* Live 3-item mandatory onboarding checklist */}
                   <div className="rounded-xl bg-[#f5f5f7]/80 border border-black/[0.05] divide-y divide-black/[0.05] text-[12.5px]">
                     <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
                       <span className="text-[#424245]">1. macOS「App 管理」权限</span>
@@ -3113,7 +3212,19 @@ export function App() {
                       </span>
                     </div>
                     <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
-                      <span className="text-[#424245]">2. macOS 开机后台自启权限</span>
+                      <span className="text-[#424245]">2. 内置 sing-box 代理内核</span>
+                      <span
+                        className={
+                          singboxInstalled
+                            ? "text-emerald-700 font-medium"
+                            : "text-[#86868b]"
+                        }
+                      >
+                        {singboxInstalled ? "已就绪" : "待下载"}
+                      </span>
+                    </div>
+                    <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                      <span className="text-[#424245]">3. macOS 开机后台自启权限</span>
                       <span
                         className={
                           autostartReady
@@ -3216,6 +3327,90 @@ export function App() {
                     </div>
                   </div>
                 </>
+              ) : !singboxInstalled ? (
+                <>
+                  <div className="flex items-start gap-3.5">
+                    <div className="w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 bg-[#0071e3]/10 text-[#0071e3]">
+                      <Download className="w-5 h-5" />
+                    </div>
+                    <div className="space-y-1">
+                      <h2
+                        id="permission-gate-title"
+                        className="text-[16px] font-semibold tracking-[-0.02em] text-[#1d1d1f]"
+                      >
+                        下载内置 sing-box 代理内核以继续
+                      </h2>
+                      <p className="text-[12.5px] leading-relaxed text-[#6e6e73]">
+                        首次在新 Mac 上运行需先从 SagerNet 官方 Release 下载匹配本机架构的{" "}
+                        <code className="font-mono text-[#1d1d1f]">sing-box</code>，完成后即可进入下一步开启开机自启。
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl bg-[#f5f5f7]/80 border border-black/[0.05] divide-y divide-black/[0.05] text-[12.5px]">
+                    <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                      <span className="text-[#424245]">1. macOS「App 管理」权限</span>
+                      <span className="text-emerald-700 font-medium">
+                        {runningInAppBundle ? "已授权生效" : "开发模式跳过"}
+                      </span>
+                    </div>
+                    <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                      <span className="text-[#424245]">2. 内置 sing-box 代理内核</span>
+                      <span className="text-amber-700 font-medium">未安装（必需）</span>
+                    </div>
+                    <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                      <span className="text-[#424245]">3. macOS 开机后台自启权限</span>
+                      <span className="text-[#86868b]">待开启</span>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="gate-download-proxy"
+                      className="block text-[11.5px] text-[#6e6e73]"
+                    >
+                      下载代理（可选，留空将自动探测本机系统代理或直连 GitHub）
+                    </label>
+                    <input
+                      id="gate-download-proxy"
+                      type="text"
+                      value={gateDownloadProxy}
+                      onChange={(e) => setGateDownloadProxy(e.target.value)}
+                      disabled={gateBusy}
+                      placeholder={
+                        startupPerms.detectedDownloadProxy
+                          ? `自动检测到 ${startupPerms.detectedDownloadProxy}（留空自动使用）`
+                          : "例如 http://127.0.0.1:7897（留空直连/自动探测）"
+                      }
+                      className="w-full px-3 py-2 rounded-xl bg-[#f5f5f7] border border-black/[0.08] text-[12.5px] text-[#1d1d1f] placeholder:text-[#86868b] focus:outline-none focus:ring-2 focus:ring-[#0071e3]/30"
+                    />
+                  </div>
+
+                  {gateError && (
+                    <div className="rounded-xl px-3.5 py-2.5 bg-rose-50 border border-rose-200/80 text-[12px] text-rose-800 break-words">
+                      {gateError}
+                    </div>
+                  )}
+
+                  <div className="space-y-2">
+                    <button
+                      onClick={() => void handleInstallSingboxFromGate()}
+                      disabled={gateBusy}
+                      className="btn-press w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-[13.5px] font-medium disabled:opacity-50"
+                    >
+                      {gateBusy ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Download className="w-4 h-4" />
+                      )}
+                      {gateBusy ? "正在下载并校验 sing-box..." : "一键下载内置 sing-box"}
+                    </button>
+                    <div className="flex items-center justify-center gap-1.5 pt-1 text-[11.5px] text-[#86868b]">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      <span>下载完成后将自动进入下一步（开启开机自启）</span>
+                    </div>
+                  </div>
+                </>
               ) : (
                 <>
                   <div className="flex items-start gap-3.5">
@@ -3247,19 +3442,13 @@ export function App() {
                   <div className="rounded-xl bg-[#f5f5f7]/80 border border-black/[0.05] divide-y divide-black/[0.05] text-[12.5px]">
                     <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
                       <span className="text-[#424245]">1. macOS「App 管理」权限</span>
-                      <span className="text-emerald-700 font-medium">已授权生效</span>
+                      <span className="text-emerald-700 font-medium">
+                        {runningInAppBundle ? "已授权生效" : "开发模式跳过"}
+                      </span>
                     </div>
                     <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
-                      <span className="text-[#424245]">2. macOS 开机自启配置</span>
-                      <span
-                        className={
-                          autostartInstalled
-                            ? "text-emerald-700 font-medium"
-                            : "text-[#86868b]"
-                        }
-                      >
-                        {autostartInstalled ? "已写入" : "待开启"}
-                      </span>
+                      <span className="text-[#424245]">2. 内置 sing-box 代理内核</span>
+                      <span className="text-emerald-700 font-medium">已就绪</span>
                     </div>
                     <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
                       <span className="text-[#424245]">3. 后台常驻权限与运行状态</span>
@@ -3276,7 +3465,9 @@ export function App() {
                           ? "系统设置中已关闭"
                           : autostartLoaded
                           ? "已授权生效"
-                          : "未启动"}
+                          : autostartInstalled
+                          ? "已写入 · 未启动"
+                          : "待开启"}
                       </span>
                     </div>
                   </div>

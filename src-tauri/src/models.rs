@@ -794,6 +794,10 @@ pub struct StartupPermissions {
     pub app_management_needs_restart: bool,
     pub app_management_state: String,
     pub app_bundle_path: Option<String>,
+    #[serde(default)]
+    pub singbox_installed: bool,
+    #[serde(default)]
+    pub detected_download_proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

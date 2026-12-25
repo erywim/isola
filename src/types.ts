@@ -480,6 +480,8 @@ export interface StartupPermissions {
   appManagementNeedsRestart: boolean;
   appManagementState: "granted" | "denied" | "unknown" | string;
   appBundlePath: string | null;
+  singboxInstalled: boolean;
+  detectedDownloadProxy?: string | null;
 }
 
 export interface GuardHealth {
