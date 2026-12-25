@@ -578,6 +578,15 @@ pub async fn apply_antigravity_clash_routing(
     extra_process_names: Option<Vec<String>>,
     mgr: State<'_, ManagedState>,
 ) -> Result<ActionFeedback, String> {
+    // Validate Clash Verge Rev config directory BEFORE mutating state.json or patching Antigravity
+    // binaries, so Macs without Clash Verge Rev are never left with stale `clash_routing_enabled = true`.
+    let verge_dir = crate::installer::clash_verge_dir();
+    if !verge_dir.join("profiles.yaml").is_file() {
+        return Err(format!(
+            "未检测到 Clash Verge Rev 配置目录（{}）。请先安装并打开一次 Clash Verge Rev，再启用 Antigravity Clash 分流。",
+            verge_dir.display()
+        ));
+    }
     let (snapshot, before) = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
         if let Some(names) = extra_process_names {

@@ -7,27 +7,49 @@
 # rewriting the scripts/config that unsandboxed launchd jobs and later launches run, no
 # LaunchServices open, no other isolated Chrome, no container sockets.
 sandbox_file_rules() {
-  local prof="" hub home home_re ext dot
-  # Trim trailing slashes: subpath/literal compare exact paths, "/x/" would silently match nothing.
-  hub="$(printf '%s' "${HUB_ROOT%/}" | /usr/bin/sed 's/[\\"]/\\&/g')"
-  home="$(printf '%s' "${HOME%/}" | /usr/bin/sed 's/[\\"]/\\&/g')"
-  if [[ "$HOME" == *'"'* ]]; then
+  local prof="" hub_raw home_raw hub_phys home_phys hub home home_re ext dot h_pair hub_v home_v
+  hub_raw="${HUB_ROOT%/}"
+  home_raw="${HOME%/}"
+  if [[ "$home_raw" == *'"'* ]]; then
     printf '已阻止启动：HOME 路径含双引号，无法生成沙箱规则。\n' >&2
     exit 1
   fi
-  home_re="$(printf '%s' "${HOME%/}" | /usr/bin/sed 's#[][\.*^$+?(){}|]#\\&#g')"
-  prof+="(deny file-write* (subpath \"$hub/bin\") (subpath \"$hub/runtime/profiles\") (subpath \"$hub/runtime/enforced\") (subpath \"$hub/runtime/magpie-bindings\") (literal \"$hub/runtime/magpie-signin.env\") (literal \"$hub/runtime/split.env\") (subpath \"$hub/sing-box\") (literal \"$hub/state.json\") (subpath \"$hub/guard-staging\") (subpath \"$home/Library/LaunchAgents\") (literal \"$home/.local/bin/claude\") (literal \"$home/.local/bin/agy\") (subpath \"$hub/backups\") (literal \"$hub/runtime/default-account\") (subpath \"$hub/runtime/open-shim\") (subpath \"$hub/runtime/magpie-open-shim\") (subpath \"$hub/runtime/magpie-signin-open-shim\"))"
-  # IDE-bundled claude redirects (any ~/.<ide>/extensions/anthropic.claude-code-*): no undoing them.
-  prof+="(deny file-write* (regex #\"^$home_re/\\.[^/]+/extensions(/anthropic\\.claude-code[^/]*(/.*)?)?\$\"))"
-  # Nor by renaming ~/.<ide> (or its extensions dir) and putting a fresh, unredirected copy there.
-  for ext in "${HOME%/}"/.*/extensions; do
-    case "$ext" in */./extensions|*/../extensions) continue ;; esac
-    compgen -G "$ext/anthropic.claude-code*" >/dev/null || continue
-    dot="$(printf '%s' "${ext%/extensions}" | /usr/bin/sed 's/[\\"]/\\&/g')"
-    prof+="(deny file-write* (literal \"$dot\") (literal \"$dot/extensions\"))"
+  # Also resolve physical canonical paths so SBPL subpath/literal rules match kernel vnode paths
+  # even when HOME or CLAUDE_HUB_HOME traverses a symlink (e.g. /tmp -> /private/tmp or external disk).
+  hub_phys="$hub_raw"
+  if [[ -d "$hub_raw" ]]; then
+    hub_phys="$(cd -P "$hub_raw" 2>/dev/null && /bin/pwd -P || printf '%s' "$hub_raw")"
+  fi
+  home_phys="$home_raw"
+  if [[ -d "$home_raw" ]]; then
+    home_phys="$(cd -P "$home_raw" 2>/dev/null && /bin/pwd -P || printf '%s' "$home_raw")"
+  fi
+  # Emit rules for the raw path first, and also for the canonical path when it differs.
+  for h_pair in "raw" "phys"; do
+    if [[ "$h_pair" == "raw" ]]; then
+      hub_v="$hub_raw"
+      home_v="$home_raw"
+    else
+      [[ "$hub_phys" == "$hub_raw" && "$home_phys" == "$home_raw" ]] && continue
+      hub_v="$hub_phys"
+      home_v="$home_phys"
+    fi
+    hub="$(printf '%s' "${hub_v%/}" | /usr/bin/sed 's/[\\"]/\\&/g')"
+    home="$(printf '%s' "${home_v%/}" | /usr/bin/sed 's/[\\"]/\\&/g')"
+    home_re="$(printf '%s' "${home_v%/}" | /usr/bin/sed 's#[][\.*^$+?(){}|]#\\&#g')"
+    prof+="(deny file-write* (subpath \"$hub/bin\") (subpath \"$hub/runtime/profiles\") (subpath \"$hub/runtime/enforced\") (subpath \"$hub/runtime/magpie-bindings\") (literal \"$hub/runtime/magpie-signin.env\") (literal \"$hub/runtime/split.env\") (subpath \"$hub/sing-box\") (literal \"$hub/state.json\") (subpath \"$hub/guard-staging\") (subpath \"$home/Library/LaunchAgents\") (literal \"$home/.local/bin/claude\") (literal \"$home/.local/bin/agy\") (subpath \"$hub/backups\") (literal \"$hub/runtime/default-account\") (subpath \"$hub/runtime/open-shim\") (subpath \"$hub/runtime/magpie-open-shim\") (subpath \"$hub/runtime/magpie-signin-open-shim\"))"
+    # IDE-bundled claude redirects (any ~/.<ide>/extensions/anthropic.claude-code-*): no undoing them.
+    prof+="(deny file-write* (regex #\"^$home_re/\\.[^/]+/extensions(/anthropic\\.claude-code[^/]*(/.*)?)?\$\"))"
+    # Nor by renaming ~/.<ide> (or its extensions dir) and putting a fresh, unredirected copy there.
+    for ext in "${home_v%/}"/.*/extensions; do
+      case "$ext" in */./extensions|*/../extensions) continue ;; esac
+      compgen -G "$ext/anthropic.claude-code*" >/dev/null || continue
+      dot="$(printf '%s' "${ext%/extensions}" | /usr/bin/sed 's/[\\"]/\\&/g')"
+      prof+="(deny file-write* (literal \"$dot\") (literal \"$dot/extensions\"))"
+    done
+    # Parents too: renaming a parent dir would otherwise let a child swap in its own bin/ or runtime/.
+    prof+="(deny file-write* (literal \"$hub\") (literal \"$hub/runtime\") (literal \"$home\") (literal \"$home/Library\") (literal \"$home/Library/Application Support\") (literal \"$home/.local\") (literal \"$home/.local/bin\"))"
   done
-  # Parents too: renaming a parent dir would otherwise let a child swap in its own bin/ or runtime/.
-  prof+="(deny file-write* (literal \"$hub\") (literal \"$hub/runtime\") (literal \"$home\") (literal \"$home/Library\") (literal \"$home/Library/Application Support\") (literal \"$home/.local\") (literal \"$home/.local/bin\"))"
   prof+='(deny lsopen)'
   prof+='(deny network-outbound (remote unix-socket (path-regex #"/SingletonSocket$")))'
   # Docker / Podman sockets (user-approved): container traffic would bypass the account port.

@@ -3368,12 +3368,16 @@ pub fn open_service_account_browser(
         urls.push(parsed_url.to_string());
     }
 
+    let home_path = home_dir();
     let chrome_candidates = [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        home_path.join("Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        PathBuf::from("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+        home_path.join("Applications/Chromium.app/Contents/MacOS/Chromium"),
+        PathBuf::from("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+        home_path.join("Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
     ];
-    let Some(app_bin) = chrome_candidates.iter().find(|p| Path::new(p).is_file()) else {
+    let Some(app_bin) = chrome_candidates.into_iter().find(|p| p.is_file()) else {
         return Err(
             "未检测到 Chrome / Chromium / Brave（严禁使用日常 Safari）。请先在「环境引导」一键安装 Chrome。"
                 .into(),

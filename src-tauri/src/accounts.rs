@@ -54,10 +54,29 @@ fn parse_semver_key(name: &str) -> Vec<u64> {
         .collect()
 }
 
+fn is_not_our_shim(path: &Path) -> bool {
+    let shim = shim_bin_path();
+    if path == shim {
+        return false;
+    }
+    if fs::read_link(path).ok().as_deref() == Some(shim.as_path()) {
+        return false;
+    }
+    if let Ok(canon) = fs::canonicalize(path) {
+        if let Ok(shim_canon) = fs::canonicalize(&shim) {
+            if canon == shim_canon {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub fn resolve_real_claude_bin() -> Option<PathBuf> {
     static CACHE: OnceLock<Mutex<Option<(PathBuf, Option<sys_fast::FileStamp>, Option<PathBuf>)>>> =
         OnceLock::new();
-    let versions_dir = home_dir()
+    let home = home_dir();
+    let versions_dir = home
         .join(".local")
         .join("share")
         .join("claude")
@@ -67,19 +86,19 @@ pub fn resolve_real_claude_bin() -> Option<PathBuf> {
     if let Ok(guard) = cache.lock() {
         if let Some((ref dir, cached_stamp, ref best)) = *guard {
             if *dir == versions_dir && cached_stamp == stamp {
-                if best.as_ref().is_none_or(|p| p.is_file()) {
+                if best.as_ref().is_some_and(|p| p.is_file() && is_not_our_shim(p)) {
                     return best.clone();
                 }
             }
         }
     }
-    let best = if let Ok(entries) = fs::read_dir(&versions_dir) {
+    let mut best = if let Ok(entries) = fs::read_dir(&versions_dir) {
         let mut candidates: Vec<(Vec<u64>, PathBuf)> = entries
             .flatten()
             .filter_map(|e| {
                 let p = e.path();
                 let meta = fs::metadata(&p).ok()?;
-                if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
+                if meta.is_file() && meta.permissions().mode() & 0o111 != 0 && is_not_our_shim(&p) {
                     let name = p.file_name()?.to_string_lossy().to_string();
                     return Some((parse_semver_key(&name), p));
                 }
@@ -91,6 +110,30 @@ pub fn resolve_real_claude_bin() -> Option<PathBuf> {
     } else {
         None
     };
+    // Fallback for Macs that installed Claude Code via Homebrew / npm / pnpm / bun / volta / asdf / mise
+    if best.is_none() {
+        let mut fallbacks = Vec::new();
+        if sys_fast::host_cpu_arch() == "x86_64" {
+            fallbacks.push(PathBuf::from("/usr/local/bin/claude"));
+            fallbacks.push(PathBuf::from("/opt/homebrew/bin/claude"));
+        } else {
+            fallbacks.push(PathBuf::from("/opt/homebrew/bin/claude"));
+            fallbacks.push(PathBuf::from("/usr/local/bin/claude"));
+        }
+        fallbacks.extend([
+            home.join(".volta").join("bin").join("claude"),
+            home.join(".asdf").join("shims").join("claude"),
+            home.join(".local").join("share").join("mise").join("shims").join("claude"),
+            home.join(".npm-global").join("bin").join("claude"),
+            home.join(".bun").join("bin").join("claude"),
+            home.join("Library").join("pnpm").join("claude"),
+            home.join(".local").join("share").join("pnpm").join("claude"),
+        ]);
+        best = fallbacks.into_iter().find(|p| {
+            fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                && is_not_our_shim(p)
+        });
+    }
     if let Ok(mut guard) = cache.lock() {
         *guard = Some((versions_dir, stamp, best.clone()));
     }
@@ -335,9 +378,17 @@ pub fn cleanup_deleted_account(acc: &AccountProfile) {
     }
     if let Some(cfg_dir) = acc.config_dir.as_deref() {
         let kc = keychain_service_for_config_dir(Some(cfg_dir));
-        let _ = Command::new("security")
-            .args(["delete-generic-password", "-s", &kc])
-            .output();
+        // Loop up to 5 times in case multiple Keychain entries share the same service name.
+        for _ in 0..5 {
+            let ok = Command::new("/usr/bin/security")
+                .args(["delete-generic-password", "-s", &kc])
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if !ok {
+                break;
+            }
+        }
+        sys_fast::invalidate_keychain_cache();
     }
     // Remove parent account folder only if strictly inside hub_root()/accounts/
     let accounts_root = hub_root().join("accounts");
@@ -879,10 +930,10 @@ pub fn ensure_browser_broker_agent() -> Result<(), String> {
     }
     if changed || !browser_broker_loaded() {
         let domain = format!("gui/{}", current_uid());
-        let _ = Command::new("launchctl")
+        let _ = Command::new("/bin/launchctl")
             .args(["bootout", &format!("{domain}/{label}")])
             .output();
-        let out = Command::new("launchctl")
+        let out = Command::new("/bin/launchctl")
             .args(["bootstrap", &domain])
             .arg(&plist_path)
             .output()
@@ -1276,7 +1327,39 @@ fn match_shell_polluting_var(line: &str) -> Option<(String, String)> {
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return None;
     }
-    let body = trimmed.strip_prefix("export ").map(|s| s.trim()).unwrap_or(trimmed);
+    // Fish shell syntax: `set -gx HTTP_PROXY http://...` or `set -x HTTP_PROXY ...`
+    if let Some(rest) = trimmed.strip_prefix("set ") {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        let mut idx = 0;
+        let mut is_exported = false;
+        while idx < tokens.len() && tokens[idx].starts_with('-') {
+            if tokens[idx].contains('x') || tokens[idx] == "--export" {
+                is_exported = true;
+            }
+            idx += 1;
+        }
+        if is_exported && idx + 1 < tokens.len() {
+            let var = tokens[idx];
+            if SHELL_POLLUTING_VARS.contains(&var) {
+                let val = tokens[idx + 1..].join(" ");
+                let preview = if var.contains("KEY") || var.contains("TOKEN") {
+                    format!("{var}=<已脱敏>")
+                } else if val.len() > 48 {
+                    format!("{var}={}...", &val[..48])
+                } else {
+                    format!("{var}={val}")
+                };
+                return Some((var.to_string(), preview));
+            }
+        }
+        return None;
+    }
+    let body = trimmed
+        .strip_prefix("export ")
+        .or_else(|| trimmed.strip_prefix("typeset -x "))
+        .or_else(|| trimmed.strip_prefix("declare -x "))
+        .map(|s| s.trim())
+        .unwrap_or(trimmed);
     let (lhs, rhs) = body.split_once('=')?;
     let var = lhs.trim();
     if !SHELL_POLLUTING_VARS.contains(&var) {
@@ -1297,8 +1380,16 @@ fn match_shell_polluting_var(line: &str) -> Option<(String, String)> {
 }
 
 pub fn scan_shell_proxy_pollution() -> Vec<ShellProxyFinding> {
-    const RC_FILES: [&str; 5] = [".zshrc", ".zshenv", ".zprofile", ".bashrc", ".bash_profile"];
-    static CACHE: OnceLock<Mutex<Option<(PathBuf, [Option<sys_fast::FileStamp>; 5], Vec<ShellProxyFinding>)>>> =
+    const RC_FILES: [&str; 7] = [
+        ".zshrc",
+        ".zshenv",
+        ".zprofile",
+        ".bashrc",
+        ".bash_profile",
+        ".profile",
+        ".config/fish/config.fish",
+    ];
+    static CACHE: OnceLock<Mutex<Option<(PathBuf, [Option<sys_fast::FileStamp>; 7], Vec<ShellProxyFinding>)>>> =
         OnceLock::new();
     let home = home_dir();
     let paths = RC_FILES.map(|rc| home.join(rc));
@@ -1316,6 +1407,7 @@ pub fn scan_shell_proxy_pollution() -> Vec<ShellProxyFinding> {
         let Ok(content) = fs::read_to_string(path) else {
             continue;
         };
+        let is_fish = path.ends_with("config.fish");
         let mut inside_guard = false;
         let mut managed = false;
         for (idx, line) in content.lines().enumerate() {
@@ -1332,7 +1424,9 @@ pub fn scan_shell_proxy_pollution() -> Vec<ShellProxyFinding> {
                 inside_guard = true;
                 continue;
             }
-            if t.contains("claude-proxy-hub-guard: end") || (inside_guard && t == "fi") {
+            if t.contains("claude-proxy-hub-guard: end")
+                || (inside_guard && ((!is_fish && t == "fi") || (is_fish && t == "end")))
+            {
                 inside_guard = false;
                 continue;
             }
@@ -1361,11 +1455,20 @@ pub fn isolate_shell_proxy_lines() -> Result<ActionFeedback, String> {
     let mut wrapped_total = 0usize;
     let mut touched_files = Vec::new();
 
-    for rc_name in [".zshrc", ".zshenv", ".zprofile", ".bashrc", ".bash_profile"] {
+    for rc_name in [
+        ".zshrc",
+        ".zshenv",
+        ".zprofile",
+        ".bashrc",
+        ".bash_profile",
+        ".profile",
+        ".config/fish/config.fish",
+    ] {
         let path = home.join(rc_name);
         if !path.exists() {
             continue;
         }
+        let is_fish = rc_name.ends_with("config.fish");
         let resolved = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         let Ok(content) = fs::read_to_string(&resolved) else {
             continue;
@@ -1391,7 +1494,9 @@ pub fn isolate_shell_proxy_lines() -> Result<ActionFeedback, String> {
                 out_lines.push(line.to_string());
                 continue;
             }
-            if t.contains("claude-proxy-hub-guard: end") || (inside_guard && t == "fi") {
+            if t.contains("claude-proxy-hub-guard: end")
+                || (inside_guard && ((!is_fish && t == "fi") || (is_fish && t == "end")))
+            {
                 inside_guard = false;
                 out_lines.push(line.to_string());
                 continue;
@@ -1400,9 +1505,15 @@ pub fn isolate_shell_proxy_lines() -> Result<ActionFeedback, String> {
                 changed = true;
                 wrapped_total += 1;
                 out_lines.push("# claude-proxy-hub-guard: start (保留日常终端代理，仅在 Claude 隔离会话内跳过)".to_string());
-                out_lines.push("if [ -z \"${CLAUDE_HUB_ACTIVE_ALIAS:-}\" ]; then".to_string());
-                out_lines.push(format!("  {line}"));
-                out_lines.push("fi".to_string());
+                if is_fish {
+                    out_lines.push("if not set -q CLAUDE_HUB_ACTIVE_ALIAS".to_string());
+                    out_lines.push(format!("  {line}"));
+                    out_lines.push("end".to_string());
+                } else {
+                    out_lines.push("if [ -z \"${CLAUDE_HUB_ACTIVE_ALIAS:-}\" ]; then".to_string());
+                    out_lines.push(format!("  {line}"));
+                    out_lines.push("fi".to_string());
+                }
                 out_lines.push("# claude-proxy-hub-guard: end".to_string());
             } else {
                 out_lines.push(line.to_string());
@@ -1411,9 +1522,10 @@ pub fn isolate_shell_proxy_lines() -> Result<ActionFeedback, String> {
 
         if changed {
             // Backup original file before modifying
+            let safe_rc = rc_name.trim_start_matches('.').replace('/', "_");
             let backup_name = format!(
                 "{}.{}.bak",
-                rc_name.trim_start_matches('.'),
+                safe_rc,
                 Utc::now().format("%Y%m%d-%H%M%S")
             );
             let backup_path = hub_root().join("backups").join(backup_name);
@@ -1840,12 +1952,16 @@ pub fn open_checkers_in_isolated_browser(
         return Err(err);
     }
 
+    let home_path = home_dir();
     let chrome_candidates = [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        home_path.join("Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        PathBuf::from("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+        home_path.join("Applications/Chromium.app/Contents/MacOS/Chromium"),
+        PathBuf::from("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+        home_path.join("Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
     ];
-    let Some(app_bin) = chrome_candidates.iter().find(|p| Path::new(p).is_file()) else {
+    let Some(app_bin) = chrome_candidates.into_iter().find(|p| p.is_file()) else {
         if let Some(cb) = on_exit {
             cb();
         }
@@ -1899,10 +2015,11 @@ pub fn open_checkers_in_isolated_browser(
         .env("LC_ALL", "en_US.UTF-8")
         .env("LANGUAGE", "en_US")
         .args([
+            // XML values: Chrome opens a bare "(en-US)" / "en_US" as a web page.
             "-AppleLanguages",
-            "(en-US)",
+            "<array><string>en-US</string></array>",
             "-AppleLocale",
-            "en_US",
+            "<string>en_US</string>",
             &format!("--user-data-dir={}", profile_dir.to_string_lossy()),
             "--incognito",
             "--lang=en-US",
@@ -2154,14 +2271,19 @@ require_network_guard() {{
 # The port must be held ONLY by OUR sing-box binary: every listener on it (127.0.0.1, ::1 or
 # wildcard) must be $HUB_ROOT/bin/sing-box (no Clash, Docker, squatter sharing the port).
 require_hub_listener() {{
-  local port="$1" pids pid exe
+  local port="$1" pids pid exe expected_bin
   [[ "$port" =~ ^[0-9]+$ ]] || return 1
+  expected_bin="$HUB_ROOT/bin/sing-box"
+  if [[ -d "$HUB_ROOT/bin" ]]; then
+    expected_bin="$(cd -P "$HUB_ROOT/bin" 2>/dev/null && /bin/pwd -P || printf '%s' "$HUB_ROOT/bin")/sing-box"
+  fi
   pids="$(/usr/sbin/lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null || true)"
   [[ -n "$pids" ]] || return 1
   for pid in $pids; do
     # lsof, not ps: ps is setuid and cannot run inside a sandbox (nested launches).
-    exe="$(/usr/sbin/lsof -a -p "$pid" -d txt -Fn 2>/dev/null | /usr/bin/awk '/^n/ && !seen {{print substr($0,2); seen=1}}' || true)"
-    [[ "$exe" == "$HUB_ROOT/bin/sing-box" ]] || return 1
+    # LC_ALL=en_US.UTF-8 prevents lsof from hex-escaping non-ASCII UTF-8 usernames/paths.
+    exe="$(LC_ALL=en_US.UTF-8 /usr/sbin/lsof -a -p "$pid" -d txt -Fn 2>/dev/null | /usr/bin/awk '/^n/ && !seen {{print substr($0,2); seen=1}}' || true)"
+    [[ "$exe" == "$expected_bin" || "$exe" == "$HUB_ROOT/bin/sing-box" ]] || return 1
   done
   return 0
 }}
@@ -2247,23 +2369,49 @@ fi
 versions_dir="$HOME/.local/share/claude/versions"
 real_claude=""
 if [[ -d "$versions_dir" ]]; then
-  latest=$(ls -1 "$versions_dir" 2>/dev/null | sort -V | tail -n 1 || true)
-  if [[ -n "$latest" && -x "$versions_dir/$latest" ]]; then
+  # Filter to executable regular files BEFORE version-sorting so stray temp files never break launch.
+  latest=""
+  while IFS= read -r ver_name; do
+    [[ -n "$ver_name" && -f "$versions_dir/$ver_name" && -x "$versions_dir/$ver_name" ]] && latest="$ver_name"
+  done < <(/bin/ls -1 "$versions_dir" 2>/dev/null | /usr/bin/sort -V || true)
+  if [[ -n "$latest" ]]; then
     real_claude="$versions_dir/$latest"
   fi
+fi
+# Fallback to Homebrew / npm / version-manager installs (never recursing back into our own shim).
+if [[ -z "$real_claude" ]]; then
+  shim_self="$HUB_ROOT/bin/claude-hub-shim"
+  for cand in \
+    "/opt/homebrew/bin/claude" \
+    "/usr/local/bin/claude" \
+    "$HOME/.volta/bin/claude" \
+    "$HOME/.asdf/shims/claude" \
+    "$HOME/.local/share/mise/shims/claude" \
+    "$HOME/.npm-global/bin/claude" \
+    "$HOME/.bun/bin/claude" \
+    "$HOME/Library/pnpm/claude" \
+    "$HOME/.local/share/pnpm/claude"; do
+    if [[ -f "$cand" && -x "$cand" ]]; then
+      link_target="$(/usr/bin/readlink "$cand" 2>/dev/null || true)"
+      if [[ "$cand" != "$shim_self" && "$link_target" != "$shim_self" ]]; then
+        real_claude="$cand"
+        break
+      fi
+    fi
+  done
 fi
 # Invoked through a redirected IDE-bundled claude (symlink to this shim): run that extension's own
 # version-matched binary. Every branch below still wraps it in sandbox-exec.
 case "$0" in
   */anthropic.claude-code-*/resources/native-binar*/claude)
-    ide_orig="$(dirname "$0")/claude.hub-original"
+    ide_orig="$(/usr/bin/dirname "$0")/claude.hub-original"
     if [[ -f "$ide_orig" && ! -L "$ide_orig" && -x "$ide_orig" ]]; then
       real_claude="$ide_orig"
     fi
     ;;
 esac
 if [[ -z "$real_claude" ]]; then
-  printf '错误：未在 %s 找到原生 claude 可执行文件。\n' "$versions_dir" >&2
+  printf '错误：未在 %s 或常见安装目录找到可用的 claude 可执行文件。\n' "$versions_dir" >&2
   exit 1
 fi
 
@@ -2511,13 +2659,13 @@ fi
 
 find_project_account() {{
   local dir="$PWD" my_uid f candidate
-  my_uid="$(id -u)"
+  my_uid="$(/usr/bin/id -u)"
   while [[ "$dir" != "/" && -n "$dir" ]]; do
     f="$dir/.claude-hub-account"
-    # Only trust regular non-symlink files owned by current user
+    # Only trust regular non-symlink files owned by current user (explicit /usr/bin/stat avoids GNU coreutils conflict)
     if [[ -f "$f" && ! -L "$f" ]]; then
-      if [[ "$(stat -f '%u' "$f" 2>/dev/null || echo -1)" == "$my_uid" ]]; then
-        candidate="$(tr -d ' \t\r\n' < "$f")"
+      if [[ "$(/usr/bin/stat -f '%u' "$f" 2>/dev/null || echo -1)" == "$my_uid" ]]; then
+        candidate="$(/usr/bin/tr -d ' \t\r\n' < "$f")"
         # Never allow a repo file to silently downgrade to magpie
         if [[ -n "$candidate" && "$candidate" != "magpie" ]]; then
           printf '%s' "$candidate"
@@ -2525,7 +2673,7 @@ find_project_account() {{
         fi
       fi
     fi
-    dir="$(dirname "$dir")"
+    dir="$(/usr/bin/dirname "$dir")"
   done
   return 1
 }}
@@ -2537,7 +2685,7 @@ if [[ -z "$ALIAS" ]]; then
   ALIAS_SOURCE="project"
 fi
 if [[ -z "$ALIAS" && -f "$DEFAULT_FILE" ]]; then
-  ALIAS="$(tr -d ' \t\r\n' < "$DEFAULT_FILE")"
+  ALIAS="$(/usr/bin/tr -d ' \t\r\n' < "$DEFAULT_FILE")"
   ALIAS_SOURCE="default"
 fi
 

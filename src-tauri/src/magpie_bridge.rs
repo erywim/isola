@@ -26,27 +26,38 @@ use crate::sys_fast::{self, file_stamp, FileStamp};
 pub const HELD_DEFAULT_KEY: &str = "held-default";
 pub const HELD_DEFAULT_EMAIL: &str = "__held__";
 
-/// Locate installed Magpie CLI executable.
+/// Locate installed Magpie CLI executable (supports `/Applications`, `~/Applications`, case-sensitive APFS,
+/// Homebrew `/opt/homebrew` & `/usr/local`, `~/.local/bin`, and `~/go/bin`).
 pub fn magpie_binary_path() -> Option<PathBuf> {
-    let candidates = [
+    let home = home_dir();
+    let mut candidates = vec![
         PathBuf::from("/Applications/magpie.app/Contents/MacOS/magpie"),
-        home_dir()
-            .join("Applications")
-            .join("magpie.app")
-            .join("Contents")
-            .join("MacOS")
-            .join("magpie"),
+        home.join("Applications/magpie.app/Contents/MacOS/magpie"),
         PathBuf::from("/Applications/Magpie.app/Contents/MacOS/magpie"),
+        home.join("Applications/Magpie.app/Contents/MacOS/magpie"),
     ];
-    for c in candidates {
-        if c.is_file() {
-            return Some(c);
-        }
+    if sys_fast::host_cpu_arch() == "x86_64" {
+        candidates.push(PathBuf::from("/usr/local/bin/magpie"));
+        candidates.push(PathBuf::from("/opt/homebrew/bin/magpie"));
+    } else {
+        candidates.push(PathBuf::from("/opt/homebrew/bin/magpie"));
+        candidates.push(PathBuf::from("/usr/local/bin/magpie"));
     }
-    None
+    candidates.push(home.join(".local/bin/magpie"));
+    candidates.push(home.join("go/bin/magpie"));
+    candidates.into_iter().find(|c| c.is_file())
 }
 
 pub fn magpie_config_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed).join("magpie");
+            if p.is_dir() {
+                return p;
+            }
+        }
+    }
     home_dir().join(".config").join("magpie")
 }
 
@@ -360,7 +371,8 @@ fn redact_proxy_url(raw: &str) -> String {
 /// Pure read-only status & drift inspector for Magpie unified `/model` bridge mode.
 pub fn inspect_magpie_bridge_status(state: &AppState) -> MagpieBridgeStatus {
     let magpie_installed = magpie_binary_path().is_some();
-    let magpie_running = is_port_listening(3425);
+    let magpie_port = crate::accounts::magpie_gateway_port().unwrap_or(3425);
+    let magpie_running = is_port_listening(magpie_port);
     let prov = read_magpie_claude_provider_config();
     let flags = read_magpie_settings_flags();
     let magpie_cached_claude_exists = has_magpie_cached_claude_binary();
@@ -1192,50 +1204,66 @@ fn build_signin_sandbox_profile(
     if let Some(gw) = gateway {
         p.push_str(&format!("(allow network-outbound (remote ip \"localhost:{gw}\"))"));
     }
-    // Shared extra L1 rules (must stay after the allows they narrow; last matching rule wins).
+    // Emit rules for both the logical path and (when symlinked) its canonical vnode path so SBPL
+    // protects both the symlink itself and its resolved target (e.g. /tmp -> /private/tmp).
     let home_raw = home.to_string_lossy().trim_end_matches('/').to_string();
+    let hub_raw = hub.to_string_lossy().trim_end_matches('/').to_string();
     if home_raw.contains('"') {
         return Err("安全拦截：HOME 路径含双引号，无法生成登录沙箱规则。".into());
     }
-    let home_re: String = home_raw
-        .chars()
-        .flat_map(|c| {
-            let special = "[]\\.*^$+?(){}|".contains(c);
-            special.then_some('\\').into_iter().chain(std::iter::once(c))
-        })
-        .collect();
-    let hub = sbpl_escape(hub.to_string_lossy().trim_end_matches('/'));
-    let home = sbpl_escape(&home_raw);
-    p.push_str(&format!(
-        "(deny file-write* (subpath \"{hub}/bin\") (subpath \"{hub}/runtime/profiles\") (subpath \"{hub}/runtime/enforced\") (subpath \"{hub}/runtime/magpie-bindings\") (literal \"{hub}/runtime/magpie-signin.env\") (subpath \"{hub}/sing-box\") (literal \"{hub}/state.json\") (subpath \"{hub}/guard-staging\") (subpath \"{home}/Library/LaunchAgents\") (literal \"{home}/.local/bin/claude\") (subpath \"{hub}/backups\") (literal \"{hub}/runtime/default-account\") (subpath \"{hub}/runtime/open-shim\") (subpath \"{hub}/runtime/magpie-open-shim\") (subpath \"{hub}/runtime/magpie-signin-open-shim\"))"
-    ));
-    p.push_str(&format!(
-        "(deny file-write* (regex #\"^{home_re}/\\.[^/]+/extensions(/anthropic\\.claude-code[^/]*(/.*)?)?$\"))"
-    ));
-    // Nor by renaming ~/.<ide> (or its extensions dir) and putting a fresh copy there.
-    for entry in fs::read_dir(&home_raw).into_iter().flatten().flatten() {
-        let has_claude = entry.file_name().to_string_lossy().starts_with('.')
-            && fs::read_dir(entry.path().join("extensions")).is_ok_and(|exts| {
-                exts.flatten().any(|x| {
-                    x.file_name()
-                        .to_string_lossy()
-                        .starts_with("anthropic.claude-code")
-                })
-            });
-        if has_claude {
-            let dot = sbpl_escape(&entry.path().to_string_lossy());
-            p.push_str(&format!(
-                "(deny file-write* (literal \"{dot}\") (literal \"{dot}/extensions\"))"
-            ));
-        }
+    let home_canon = fs::canonicalize(home)
+        .map(|x| x.to_string_lossy().trim_end_matches('/').to_string())
+        .unwrap_or_else(|_| home_raw.clone());
+    let hub_canon = fs::canonicalize(hub)
+        .map(|x| x.to_string_lossy().trim_end_matches('/').to_string())
+        .unwrap_or_else(|_| hub_raw.clone());
+
+    let mut pairs = vec![(hub_raw.clone(), home_raw.clone())];
+    if hub_canon != hub_raw || home_canon != home_raw {
+        pairs.push((hub_canon, home_canon));
     }
-    p.push_str(&format!(
-        "(deny file-write* (literal \"{hub}\") (literal \"{hub}/runtime\") (literal \"{home}\") (literal \"{home}/Library\") (literal \"{home}/Library/Application Support\") (literal \"{home}/.local\") (literal \"{home}/.local/bin\"))"
-    ));
+    for (hub_v, home_v) in pairs {
+        let home_re: String = home_v
+            .chars()
+            .flat_map(|c| {
+                let special = "[]\\.*^$+?(){}|".contains(c);
+                special.then_some('\\').into_iter().chain(std::iter::once(c))
+            })
+            .collect();
+        let hub_e = sbpl_escape(&hub_v);
+        let home_e = sbpl_escape(&home_v);
+        p.push_str(&format!(
+            "(deny file-write* (subpath \"{hub_e}/bin\") (subpath \"{hub_e}/runtime/profiles\") (subpath \"{hub_e}/runtime/enforced\") (subpath \"{hub_e}/runtime/magpie-bindings\") (literal \"{hub_e}/runtime/magpie-signin.env\") (literal \"{hub_e}/runtime/split.env\") (subpath \"{hub_e}/sing-box\") (literal \"{hub_e}/state.json\") (subpath \"{hub_e}/guard-staging\") (subpath \"{home_e}/Library/LaunchAgents\") (literal \"{home_e}/.local/bin/claude\") (literal \"{home_e}/.local/bin/agy\") (subpath \"{hub_e}/backups\") (literal \"{hub_e}/runtime/default-account\") (subpath \"{hub_e}/runtime/open-shim\") (subpath \"{hub_e}/runtime/magpie-open-shim\") (subpath \"{hub_e}/runtime/magpie-signin-open-shim\"))"
+        ));
+        p.push_str(&format!(
+            "(deny file-write* (regex #\"^{home_re}/\\.[^/]+/extensions(/anthropic\\.claude-code[^/]*(/.*)?)?$\"))"
+        ));
+        // Nor by renaming ~/.<ide> (or its extensions dir) and putting a fresh copy there.
+        for entry in fs::read_dir(&home_v).into_iter().flatten().flatten() {
+            let has_claude = entry.file_name().to_string_lossy().starts_with('.')
+                && fs::read_dir(entry.path().join("extensions")).is_ok_and(|exts| {
+                    exts.flatten().any(|x| {
+                        x.file_name()
+                            .to_string_lossy()
+                            .starts_with("anthropic.claude-code")
+                    })
+                });
+            if has_claude {
+                let dot = sbpl_escape(&entry.path().to_string_lossy());
+                p.push_str(&format!(
+                    "(deny file-write* (literal \"{dot}\") (literal \"{dot}/extensions\"))"
+                ));
+            }
+        }
+        p.push_str(&format!(
+            "(deny file-write* (literal \"{hub_e}\") (literal \"{hub_e}/runtime\") (literal \"{home_e}\") (literal \"{home_e}/Library\") (literal \"{home_e}/Library/Application Support\") (literal \"{home_e}/.local\") (literal \"{home_e}/.local/bin\"))"
+        ));
+    }
     p.push_str("(deny lsopen)");
     p.push_str("(deny network-outbound (remote unix-socket (path-regex #\"/SingletonSocket$\")))");
     p.push_str("(deny network-outbound (remote unix-socket (path-regex #\"/[^/]*(docker|podman)[^/]*\\.sock$\")))");
     p.push_str("(deny network-outbound (remote unix-socket (path-regex #\"/\\.(lima|colima|orbstack)/\")))");
+    p.push_str("(deny network-outbound (remote unix-socket (path-regex #\"/[^/]*mihomo[^/]*\\.sock$\")))");
     Ok(p)
 }
 

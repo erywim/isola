@@ -42,8 +42,44 @@ fn wrapper(hub: &Path, target: &Path) -> String {
     )
 }
 
+fn app_bin_dirs(home: &Path) -> Vec<PathBuf> {
+    vec![
+        PathBuf::from(APP_BIN_DIR),
+        home.join("Applications")
+            .join("Antigravity.app")
+            .join("Contents")
+            .join("Resources")
+            .join("bin"),
+    ]
+}
+
 fn move_file(from: &Path, to: &Path) -> Result<(), String> {
-    fs::rename(from, to).map_err(|e| format!("移动 {} 失败: {e}", from.display()))
+    // If `from` is a relative symlink, resolve to an absolute symlink target before relocating
+    // so moving it into another directory never turns it into a dangling symlink.
+    if let Ok(meta) = fs::symlink_metadata(from) {
+        if meta.file_type().is_symlink() {
+            if let Ok(target) = fs::canonicalize(from) {
+                let _ = fs::remove_file(to);
+                std::os::unix::fs::symlink(&target, to)
+                    .map_err(|e| format!("复制符号链接 {} 失败: {e}", from.display()))?;
+                fs::remove_file(from)
+                    .map_err(|e| format!("移除原符号链接 {} 失败: {e}", from.display()))?;
+                return Ok(());
+            }
+        }
+    }
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(18) => {
+            // EXDEV (cross-filesystem move, e.g. CLAUDE_HUB_HOME on another volume): copy + remove.
+            fs::copy(from, to).map_err(|ce| format!("跨卷复制 {} 失败: {ce}", from.display()))?;
+            if let Ok(meta) = fs::metadata(from) {
+                let _ = fs::set_permissions(to, meta.permissions());
+            }
+            fs::remove_file(from).map_err(|re| format!("删除源文件 {} 失败: {re}", from.display()))
+        }
+        Err(e) => Err(format!("移动 {} 失败: {e}", from.display())),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -191,15 +227,16 @@ pub fn reconcile(state: &AppState) -> Vec<String> {
     }
 
     let (agy, real_agy) = agy_paths(&home, &hub);
-    let app = Path::new(APP_BIN_DIR);
     let mut targets = vec![("命令行 (agy)", agy, real_agy, "")];
-    if app.is_dir() {
-        targets.push((
-            "桌面版",
-            app.join(LS_NAME),
-            app.join(LS_ORIGINAL),
-            "（请确认 Isola 已获「App 管理」权限）",
-        ));
+    for app in app_bin_dirs(&home) {
+        if app.is_dir() {
+            targets.push((
+                "桌面版",
+                app.join(LS_NAME),
+                app.join(LS_ORIGINAL),
+                "（请确认 Isola 已获「App 管理」权限）",
+            ));
+        }
     }
     for (what, entry, real, hint) in targets {
         match reconcile_binary(&entry, &real, &hub, protect) {
@@ -221,8 +258,31 @@ pub fn reconcile(state: &AppState) -> Vec<String> {
     }
 
     let port = protect.then(|| crate::singbox::antigravity_split_port(state).unwrap_or(SINKHOLE_PORT));
-    if let Err(e) = sync_zshrc_block(&home.join(".zshrc"), port, &hub.join("backups/zshrc.before-isola")) {
-        notes.push(format!("写入 ~/.zshrc 失败: {e}"));
+    let zdir = std::env::var("ZDOTDIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| home.clone());
+    if let Err(e) = sync_zshrc_block(&zdir.join(".zshrc"), port, &hub.join("backups/zshrc.before-isola")) {
+        notes.push(format!("写入 .zshrc 失败: {e}"));
+    }
+    // Also sync bash profile if the user's login shell is bash (POSIX syntax is identical).
+    let is_bash_user = std::env::var("SHELL")
+        .ok()
+        .is_some_and(|s| s.ends_with("/bash") || s == "bash");
+    if is_bash_user {
+        let bash_rc = if home.join(".bash_profile").exists() {
+            home.join(".bash_profile")
+        } else if home.join(".profile").exists() {
+            home.join(".profile")
+        } else {
+            home.join(".bash_profile")
+        };
+        if let Err(e) = sync_zshrc_block(&bash_rc, port, &hub.join("backups/bash_profile.before-isola")) {
+            notes.push(format!("写入 {} 失败: {e}", bash_rc.display()));
+        }
     }
     notes
 }
@@ -253,7 +313,9 @@ fn is_antigravity_server(exe: &Path, home: &Path, hub: &Path) -> bool {
     let name = exe.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let agy_home = exe.parent() == Some(&home.join(".local/bin"))
         || exe.parent() == Some(&hub.join("antigravity"));
-    let app_server = exe.parent() == Some(Path::new(APP_BIN_DIR));
+    let app_server = app_bin_dirs(home)
+        .iter()
+        .any(|d| exe.parent() == Some(d.as_path()));
     (agy_home && (name == "agy" || name.starts_with("agy."))) || (app_server && name.starts_with(LS_NAME))
 }
 

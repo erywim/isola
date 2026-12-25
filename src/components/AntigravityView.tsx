@@ -693,7 +693,7 @@ export const AntigravityView: React.FC<Props> = React.memo(({
                     type="button"
                     onClick={() =>
                       onCopyText(
-                        `HTTP_PROXY=http://127.0.0.1:${gatewayPort} HTTPS_PROXY=http://127.0.0.1:${gatewayPort} agy`,
+                        `env HTTP_PROXY=http://127.0.0.1:${gatewayPort} HTTPS_PROXY=http://127.0.0.1:${gatewayPort} agy`,
                         "agy 代理命令"
                       )
                     }

@@ -87,10 +87,13 @@ launch_chrome() { # $1 chrome profile dir, $2 port, $3 tz, $4... urls
   mkdir -m 700 -p "$cdir"
 
   # If an isolated Chrome is ALREADY running for this profile, its proxy port must still match.
-  existing_pids=$(/usr/bin/pgrep -f -- "--user-data-dir=$cdir" 2>/dev/null || true)
-  if [[ -n "$existing_pids" ]]; then
-    first_pid=$(printf '%s\n' "$existing_pids" | /usr/bin/head -n 1)
-    existing_cmd=$(/bin/ps -p "$first_pid" -o command= 2>/dev/null || true)
+  # Use fixed-string grep -F (not pgrep -f ERE) so paths with `(`, `)`, `+`, `[`, `.` work safely,
+  # and prefer the main Chrome process (without --type=) which carries --proxy-server=.
+  existing_cmd=$(/bin/ps -axo command= 2>/dev/null | /usr/bin/grep -F -- "--user-data-dir=$cdir" | /usr/bin/grep -v -- "--type=" | /usr/bin/head -n 1 || true)
+  if [[ -z "$existing_cmd" ]]; then
+    existing_cmd=$(/bin/ps -axo command= 2>/dev/null | /usr/bin/grep -F -- "--user-data-dir=$cdir" | /usr/bin/head -n 1 || true)
+  fi
+  if [[ -n "$existing_cmd" ]]; then
     if [[ "$existing_cmd" != *"--proxy-server=http://127.0.0.1:$port"* ]]; then
       fail '已阻止启动：该账号的隔离浏览器仍在运行但代理端口已变化，请先彻底退出该 Chrome 窗口后重试！'
     fi
