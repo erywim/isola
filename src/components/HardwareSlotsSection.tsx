@@ -322,8 +322,11 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = React.m
     const claudeMb = isAmd64 ? 311 : 334; // official Linux claude binary (via residential proxy)
     const imagesMb = 45; // debian:13-slim base layer + apt packages
 
+    const dockerPresent = Boolean(
+      components?.dockerRunning || components?.dockerAppInstalled
+    );
     const remainingMb = components
-      ? (components.dockerAppInstalled ? 0 : dockerMb) +
+      ? (dockerPresent ? 0 : dockerMb) +
         (components.singboxLinuxReady ? 0 : singboxMb) +
         (components.magpieLinuxReady ? 0 : magpieMb) +
         (components.claudeLinuxReady ? 0 : claudeMb) +
@@ -488,9 +491,12 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = React.m
     }
   };
 
+  const dockerInstalledOrRunning = Boolean(
+    components?.dockerRunning || components?.dockerAppInstalled
+  );
   const readyComponentCount = components
     ? [
-        components.dockerAppInstalled && components.dockerRunning,
+        components.dockerRunning,
         components.singboxLinuxReady,
         components.magpieLinuxReady,
         components.claudeLinuxReady,
@@ -656,22 +662,22 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = React.m
 
           {/* 5 Clean Component Rows with Estimated Download Size */}
           <div className="rounded-xl bg-white border border-black/[0.06] divide-y divide-black/[0.05] text-[12.5px]">
-            {/* 1. Docker Desktop */}
+            {/* 1. Docker / OrbStack */}
             <div className="px-3.5 py-2 flex items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 min-w-0">
                 <span
                   className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                    components?.dockerAppInstalled && components?.dockerRunning
+                    components?.dockerRunning
                       ? "bg-emerald-500"
                       : "bg-amber-400"
                   }`}
                 />
                 <span className="font-medium text-[#1d1d1f] shrink-0">
-                  Docker Desktop
+                  Docker / OrbStack
                 </span>
                 <span className="text-[11.5px] text-[#86868b] truncate">
                   {components?.dockerRunning
-                    ? `${components.dockerVersion ?? "运行中"} · ${components.dockerArch ?? "arm64"}`
+                    ? `${components.dockerVersion ?? "运行中"} · ${components.dockerArch ?? "未知"}`
                     : components?.dockerAppInstalled
                     ? "已安装 · 未启动"
                     : "未安装"}
@@ -679,11 +685,11 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = React.m
               </div>
               <div className="flex items-center gap-3 shrink-0">
                 <span className="text-[11.5px] font-mono text-[#86868b] tabular-nums">
-                  {components?.dockerAppInstalled
+                  {dockerInstalledOrRunning
                     ? "已安装"
                     : `≈ ${formatEstimatedSize(sizeEstimates.dockerMb)}`}
                 </span>
-                {!components?.dockerAppInstalled ? (
+                {!dockerInstalledOrRunning ? (
                   <button
                     onClick={() => triggerPrepare("prep-docker", "docker")}
                     disabled={busyKey !== null}

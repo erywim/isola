@@ -24,9 +24,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{mpsc, Mutex, OnceLock};
@@ -58,8 +58,13 @@ pub const DOCKER_TEAM_ID: &str = "9BNSXJN65R";
 pub const EGRESS_IMAGE: &str = "claude-hub-egress:latest";
 pub const SLOT_IMAGE: &str = "claude-hub-slot:latest";
 pub const DEFAULT_UNIFIED_GROUP_ID: &str = "cph-hw-claude";
-const SLOT_ENV_PATH: &str =
-    "/Applications/Docker.app/Contents/Resources/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+fn slot_env_path() -> String {
+    let home = home_dir();
+    let h = home.display();
+    format!(
+        "{h}/.orbstack/bin:{h}/.docker/bin:{h}/.rd/bin:{h}/Applications/Docker.app/Contents/Resources/bin:/Applications/Docker.app/Contents/Resources/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    )
+}
 
 struct WorkstationTemplate {
     host_prefix: &'static str,
@@ -197,7 +202,7 @@ pub fn slot_internal_ip(octet: u8) -> String {
 }
 
 pub fn normalized_host_linux_arch(docker_arch: Option<&str>) -> &'static str {
-    match docker_arch.unwrap_or(std::env::consts::ARCH) {
+    match docker_arch.unwrap_or_else(|| sys_fast::host_cpu_arch()) {
         "aarch64" | "arm64" => "arm64",
         _ => "amd64",
     }
@@ -242,33 +247,59 @@ fn is_valid_elf_binary(bytes: &[u8]) -> bool {
 // ============================================================================
 
 pub fn is_docker_app_installed() -> bool {
-    Path::new("/Applications/Docker.app").is_dir()
-        || home_dir().join("Applications").join("Docker.app").is_dir()
+    let home = home_dir();
+    let app_candidates = [
+        PathBuf::from("/Applications/Docker.app"),
+        home.join("Applications").join("Docker.app"),
+        PathBuf::from("/Applications/OrbStack.app"),
+        home.join("Applications").join("OrbStack.app"),
+        PathBuf::from("/Applications/Rancher Desktop.app"),
+        home.join("Applications").join("Rancher Desktop.app"),
+    ];
+    if app_candidates.iter().any(|p| p.is_dir()) {
+        return true;
+    }
+    // Headless Docker runtimes (Colima / Lima)
+    [
+        PathBuf::from("/opt/homebrew/bin/colima"),
+        PathBuf::from("/usr/local/bin/colima"),
+    ]
+    .iter()
+    .any(|p| p.is_file())
 }
 
 pub fn find_docker_cli() -> Option<PathBuf> {
     let home = home_dir();
-    let candidates = [
+    let mut candidates = vec![
+        home.join(".orbstack").join("bin").join("docker"),
         PathBuf::from("/Applications/Docker.app/Contents/Resources/bin/docker"),
-        PathBuf::from("/usr/local/bin/docker"),
-        PathBuf::from("/opt/homebrew/bin/docker"),
-        home.join(".docker").join("bin").join("docker"),
         home.join("Applications")
             .join("Docker.app")
             .join("Contents")
             .join("Resources")
             .join("bin")
             .join("docker"),
+        home.join(".docker").join("bin").join("docker"),
+        home.join(".rd").join("bin").join("docker"),
     ];
+    if sys_fast::host_cpu_arch() == "x86_64" {
+        candidates.push(PathBuf::from("/usr/local/bin/docker"));
+        candidates.push(PathBuf::from("/opt/homebrew/bin/docker"));
+    } else {
+        candidates.push(PathBuf::from("/opt/homebrew/bin/docker"));
+        candidates.push(PathBuf::from("/usr/local/bin/docker"));
+    }
     candidates.into_iter().find(|p| p.is_file())
 }
 
 fn docker_cmd() -> Result<Command, String> {
     let bin = find_docker_cli().ok_or_else(|| {
-        "未检测到 Docker CLI，请先在「进阶组件准备」一键安装 Docker Desktop。".to_string()
+        "未检测到 Docker CLI，请先在「进阶组件准备」一键安装 Docker Desktop（或安装 OrbStack）。"
+            .to_string()
     })?;
     let mut cmd = Command::new(bin);
-    cmd.env("PATH", SLOT_ENV_PATH);
+    cmd.env("PATH", slot_env_path())
+        .env_remove("DOCKER_DEFAULT_PLATFORM");
     Ok(cmd)
 }
 
@@ -294,24 +325,67 @@ pub fn invalidate_docker_cache() {
     }
 }
 
+fn docker_context_socket_hint() -> Option<PathBuf> {
+    let cfg_path = home_dir().join(".docker").join("config.json");
+    let raw = fs::read_to_string(cfg_path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let ctx = val.get("currentContext")?.as_str()?.trim();
+    let home = home_dir();
+    match ctx {
+        "orbstack" => Some(home.join(".orbstack").join("run").join("docker.sock")),
+        "desktop-linux" => Some(home.join(".docker").join("run").join("docker.sock")),
+        "rancher-desktop" => Some(home.join(".rd").join("docker.sock")),
+        c if c.starts_with("colima") => {
+            let profile = c.strip_prefix("colima-").unwrap_or("default");
+            let legacy = home.join(".colima").join(profile).join("docker.sock");
+            if legacy.exists() {
+                Some(legacy)
+            } else {
+                Some(
+                    home.join(".config")
+                        .join("colima")
+                        .join(profile)
+                        .join("docker.sock"),
+                )
+            }
+        }
+        _ => None,
+    }
+}
+
 fn find_docker_unix_socket() -> Option<PathBuf> {
     if let Ok(dh) = std::env::var("DOCKER_HOST") {
         let trimmed = dh.trim();
         if !trimmed.is_empty() {
             if let Some(path) = trimmed.strip_prefix("unix://") {
                 let p = PathBuf::from(path);
-                return p.exists().then_some(p);
+                return (p.exists() && std::os::unix::net::UnixStream::connect(&p).is_ok())
+                    .then_some(p);
             }
             return None;
         }
     }
-    let candidates = [
-        home_dir().join(".docker").join("run").join("docker.sock"),
+    let home = home_dir();
+    let mut candidates = Vec::new();
+    if let Some(hint) = docker_context_socket_hint() {
+        candidates.push(hint);
+    }
+    candidates.extend([
+        home.join(".docker").join("run").join("docker.sock"),
+        home.join(".orbstack").join("run").join("docker.sock"),
+        home.join(".colima").join("default").join("docker.sock"),
+        home.join(".config")
+            .join("colima")
+            .join("default")
+            .join("docker.sock"),
+        home.join(".rd").join("docker.sock"),
         PathBuf::from("/var/run/docker.sock"),
-        home_dir().join(".orbstack").join("run").join("docker.sock"),
-        home_dir().join(".colima").join("default").join("docker.sock"),
-    ];
-    candidates.into_iter().find(|p| p.exists())
+    ]);
+    // Verify connectability so a stale/dead socket file (e.g. stopped Docker Desktop) never
+    // shadows a live OrbStack/Colima/Rancher socket!
+    candidates
+        .into_iter()
+        .find(|p| p.exists() && std::os::unix::net::UnixStream::connect(p).is_ok())
 }
 
 fn fetch_docker_snapshot_via_unix_socket(sock: &Path) -> Option<DockerEngineSnapshot> {
@@ -712,13 +786,22 @@ pub fn materialize_slot_identity_files(slot: &HardwareSlot) -> Result<PathBuf, S
     let config_dir = root.join("config");
     let secrets_dir = root.join("secrets");
 
-    for dir in [&root, &identity_dir, &dmi_dir, &config_dir, &secrets_dir] {
+    for dir in [&root, &identity_dir, &dmi_dir, &secrets_dir] {
         if !dir.is_dir() {
             fs::create_dir_all(dir)
                 .map_err(|e| format!("创建硬件槽目录失败 {}: {e}", dir.display()))?;
-            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
         }
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     }
+    if !config_dir.is_dir() {
+        fs::create_dir_all(&config_dir)
+            .map_err(|e| format!("创建硬件槽目录失败 {}: {e}", config_dir.display()))?;
+    }
+    // `root` (`slots/<id>`) is 0o700 (strictly private to this macOS user on host), while
+    // `config_dir` is bind-mounted as `/config` inside the container (`devuser` with `--cap-drop=ALL`).
+    // Allowing 0o777 on the inner mount dir guarantees writeability across Docker Desktop, OrbStack,
+    // and Colima regardless of host UID (501) vs container UID (1000) VirtioFS mapping.
+    let _ = fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o777));
 
     let fp = &slot.fingerprint;
     atomic_write_if_changed(
@@ -744,10 +827,13 @@ pub fn materialize_slot_identity_files(slot: &HardwareSlot) -> Result<PathBuf, S
     }
 
     if !slot.gateway_key.trim().is_empty() {
+        // Parent `secrets_dir` is 0o700 on host (zero access for other macOS users); 0o644 on the
+        // inner file lets the container's non-root `devuser` (`--cap-drop=ALL`) read the bind mount
+        // cleanly on OrbStack / Colima where host UID 501 is preserved inside Linux.
         atomic_write_if_changed(
             &secrets_dir.join("gateway.key"),
             format!("{}\n", slot.gateway_key.trim()).as_bytes(),
-            0o600,
+            0o644,
             false,
         )?;
     }
@@ -789,7 +875,7 @@ fn inspect_slot_components_with_snap(
         && slot_image_ready;
 
     let download_proxy_hint = detect_first_local_fast_proxy(state);
-    let anthropic_proxy_ready = true;
+    let anthropic_proxy_ready = claude_node_port(state).is_some();
 
     HardwareSlotComponentStatus {
         docker_app_installed,
@@ -871,6 +957,29 @@ fn emit_progress(
     }
 }
 
+pub(crate) fn parse_top_level_clash_ports(text: &str) -> Vec<u16> {
+    let mut ports = Vec::new();
+    for line in text.lines() {
+        // Only top-level YAML keys (no leading indentation): never pick up indented remote server
+        // `port:` entries inside `proxies:` or `dns:`!
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        let trimmed = line.trim();
+        for key in ["mixed-port:", "port:"] {
+            if let Some(rest) = trimmed.strip_prefix(key) {
+                let raw = rest.split('#').next().unwrap_or("").trim();
+                if let Ok(p) = raw.parse::<u16>() {
+                    if p > 0 && !ports.contains(&p) {
+                        ports.push(p);
+                    }
+                }
+            }
+        }
+    }
+    ports
+}
+
 fn read_clash_verge_configured_ports() -> Vec<u16> {
     let cfg = home_dir()
         .join("Library")
@@ -889,21 +998,9 @@ fn read_clash_verge_configured_ports() -> Vec<u16> {
             }
         }
     }
-    let mut ports = Vec::new();
-    if let Ok(text) = fs::read_to_string(&cfg) {
-        for line in text.lines() {
-            let trimmed = line.trim();
-            for key in ["mixed-port:", "port:"] {
-                if let Some(rest) = trimmed.strip_prefix(key) {
-                    if let Ok(p) = rest.trim().parse::<u16>() {
-                        if p > 0 && !ports.contains(&p) {
-                            ports.push(p);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let ports = fs::read_to_string(&cfg)
+        .map(|text| parse_top_level_clash_ports(&text))
+        .unwrap_or_default();
     if let Ok(mut g) = lock.lock() {
         *g = Some((stamp, ports.clone()));
     }
@@ -1323,6 +1420,86 @@ async fn stream_download_bytes(
     Ok(buf)
 }
 
+async fn stream_download_to_file(
+    client: &reqwest::Client,
+    url: Url,
+    dest_path: &Path,
+    component: &str,
+    label: &str,
+    route_label: &str,
+    expected_total: Option<u64>,
+    sink: Option<ProgressSink<'_>>,
+) -> Result<u64, String> {
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("连接失败 ({route_label}): {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("HTTP 错误 ({route_label}): {e}"))?;
+
+    let total = resp.content_length().or(expected_total);
+    let _ = fs::remove_file(dest_path);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dest_path)
+        .map_err(|e| format!("创建临时下载文件失败: {e}"))?;
+
+    let started = Instant::now();
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut written: u64 = 0;
+
+    emit_progress(sink, component, label, route_label, "downloading", 0, total, 0);
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| {
+            let _ = fs::remove_file(dest_path);
+            format!("读取数据中断 ({route_label}): {e}")
+        })?
+    {
+        if let Err(e) = file.write_all(&chunk) {
+            let _ = fs::remove_file(dest_path);
+            return Err(format!("写入临时文件失败 ({route_label}): {e}"));
+        }
+        written += chunk.len() as u64;
+        if last_emit.elapsed() >= Duration::from_millis(200) {
+            let elapsed = started.elapsed().as_secs_f64().max(0.05);
+            let speed = (written as f64 / elapsed) as u64;
+            emit_progress(
+                sink,
+                component,
+                label,
+                route_label,
+                "downloading",
+                written,
+                total,
+                speed,
+            );
+            last_emit = Instant::now();
+        }
+    }
+    let _ = file.flush();
+    drop(file);
+
+    let elapsed = started.elapsed().as_secs_f64().max(0.05);
+    let speed = (written as f64 / elapsed) as u64;
+    emit_progress(
+        sink,
+        component,
+        label,
+        route_label,
+        "verifying",
+        written,
+        total.or(Some(written)),
+        speed,
+    );
+    Ok(written)
+}
+
 /// 1-click download & install official Docker Desktop DMG for Apple Silicon / Intel,
 /// strictly verifying Docker Inc.'s Apple Team ID (`9BNSXJN65R`).
 pub async fn install_docker_desktop(
@@ -1331,12 +1508,12 @@ pub async fn install_docker_desktop(
     download_proxy: Option<&str>,
     sink: Option<ProgressSink<'_>>,
 ) -> Result<ActionFeedback, String> {
-    if is_docker_app_installed() {
+    if docker_daemon_info().0 || is_docker_app_installed() {
         return start_docker_desktop().await;
     }
 
     ensure_hub_dirs()?;
-    let dmg_url = match std::env::consts::ARCH {
+    let dmg_url = match sys_fast::host_cpu_arch() {
         "aarch64" => "https://desktop.docker.com/mac/main/arm64/Docker.dmg",
         "x86_64" => "https://desktop.docker.com/mac/main/amd64/Docker.dmg",
         other => return Err(format!("不支持的 CPU 架构: {other}")),
@@ -1346,8 +1523,16 @@ pub async fn install_docker_desktop(
     emit_progress(sink, "docker", "Docker Desktop", "探测最快线路", "probing", 0, None, 0);
     let routes = resolve_download_routes(state, mode, download_proxy, dmg_url).await?;
 
+    let work_id = Uuid::new_v4().to_string();
+    let dmg_path = hub_root()
+        .join("runtime")
+        .join(format!("Docker-{work_id}.dmg"));
+    let mount_point = hub_root()
+        .join("runtime")
+        .join(format!("Docker-mnt-{work_id}"));
+
     let mut last_err = String::new();
-    let mut dmg_bytes_opt: Option<(Vec<u8>, String)> = None;
+    let mut downloaded_opt: Option<(u64, String)> = None;
     for route in &routes {
         let client = match build_streaming_client(
             route.proxy_url.as_deref(),
@@ -1361,9 +1546,10 @@ pub async fn install_docker_desktop(
                 continue;
             }
         };
-        match stream_download_bytes(
+        match stream_download_to_file(
             &client,
             parsed_dmg_url.clone(),
+            &dmg_path,
             "docker",
             "Docker Desktop",
             &route.label,
@@ -1372,8 +1558,8 @@ pub async fn install_docker_desktop(
         )
         .await
         {
-            Ok(b) => {
-                dmg_bytes_opt = Some((b, route.label.clone()));
+            Ok(sz) => {
+                downloaded_opt = Some((sz, route.label.clone()));
                 break;
             }
             Err(e) => {
@@ -1382,22 +1568,16 @@ pub async fn install_docker_desktop(
         }
     }
 
-    let (dmg_bytes, used_route) = dmg_bytes_opt.ok_or_else(|| {
+    let (dmg_size, used_route) = downloaded_opt.ok_or_else(|| {
+        let _ = fs::remove_file(&dmg_path);
         format!("下载 Docker Desktop DMG 失败（可切换「自动 / 直连 / 代理」重试）: {last_err}")
     })?;
 
-    let work_id = Uuid::new_v4().to_string();
-    let dmg_path = hub_root()
-        .join("runtime")
-        .join(format!("Docker-{work_id}.dmg"));
-    let mount_point = hub_root()
-        .join("runtime")
-        .join(format!("Docker-mnt-{work_id}"));
-    atomic_write(&dmg_path, &dmg_bytes, 0o600)?;
     fs::create_dir_all(&mount_point).map_err(|e| format!("创建挂载目录失败: {e}"))?;
     let _ = fs::set_permissions(&mount_point, fs::Permissions::from_mode(0o700));
 
-    let attach = Command::new("hdiutil")
+    let attach = Command::new("/usr/bin/hdiutil")
+        .stdin(Stdio::null())
         .args([
             "attach",
             "-readonly",
@@ -1422,7 +1602,8 @@ pub async fn install_docker_desktop(
 
     let src_app = mount_point.join("Docker.app");
     if !src_app.is_dir() {
-        let _ = Command::new("hdiutil")
+        let _ = Command::new("/usr/bin/hdiutil")
+            .stdin(Stdio::null())
             .args(["detach", "-quiet", "-force"])
             .arg(&mount_point)
             .output();
@@ -1435,12 +1616,13 @@ pub async fn install_docker_desktop(
     let requirement = format!(
         "anchor apple generic and certificate leaf[subject.OU] = \"{DOCKER_TEAM_ID}\""
     );
-    let verify = Command::new("codesign")
+    let verify = Command::new("/usr/bin/codesign")
         .args(["--verify", "--strict", "-R", &requirement])
         .arg(&src_app)
         .output();
     if !verify.map(|o| o.status.success()).unwrap_or(false) {
-        let _ = Command::new("hdiutil")
+        let _ = Command::new("/usr/bin/hdiutil")
+            .stdin(Stdio::null())
             .args(["detach", "-quiet", "-force"])
             .arg(&mount_point)
             .output();
@@ -1451,7 +1633,7 @@ pub async fn install_docker_desktop(
         ));
     }
 
-    let direct = Command::new("ditto")
+    let direct = Command::new("/usr/bin/ditto")
         .arg(&src_app)
         .arg("/Applications/Docker.app")
         .output();
@@ -1477,7 +1659,8 @@ pub async fn install_docker_desktop(
         }
     };
 
-    let _ = Command::new("hdiutil")
+    let _ = Command::new("/usr/bin/hdiutil")
+        .stdin(Stdio::null())
         .args(["detach", "-quiet", "-force"])
         .arg(&mount_point)
         .output();
@@ -1488,8 +1671,19 @@ pub async fn install_docker_desktop(
         return Err("安装 Docker Desktop 到 /Applications 未完成（可能取消了系统授权弹窗）".to_string());
     }
 
-    let _ = Command::new("open").args(["-a", "Docker"]).spawn();
-    emit_progress(sink, "docker", "Docker Desktop", &used_route, "done", dmg_bytes.len() as u64, Some(dmg_bytes.len() as u64), 0);
+    let _ = Command::new("/usr/bin/open")
+        .arg("/Applications/Docker.app")
+        .spawn();
+    emit_progress(
+        sink,
+        "docker",
+        "Docker Desktop",
+        &used_route,
+        "done",
+        dmg_size,
+        Some(dmg_size),
+        0,
+    );
 
     Ok(ActionFeedback {
         ok: true,
@@ -1498,7 +1692,7 @@ pub async fn install_docker_desktop(
     })
 }
 
-/// Launch Docker Desktop and wait up to 45s for the Docker daemon to accept connections.
+/// Launch Docker Desktop / OrbStack / Rancher Desktop and wait up to 45s for the Docker daemon.
 pub async fn start_docker_desktop() -> Result<ActionFeedback, String> {
     if docker_daemon_info().0 {
         return Ok(ActionFeedback {
@@ -1507,16 +1701,29 @@ pub async fn start_docker_desktop() -> Result<ActionFeedback, String> {
             detail: None,
         });
     }
-    if !is_docker_app_installed() {
-        return Err("尚未安装 Docker Desktop，请先点击「一键下载安装 Docker Desktop」。".to_string());
+    let home = home_dir();
+    let app_to_open = [
+        PathBuf::from("/Applications/OrbStack.app"),
+        home.join("Applications").join("OrbStack.app"),
+        PathBuf::from("/Applications/Docker.app"),
+        home.join("Applications").join("Docker.app"),
+        PathBuf::from("/Applications/Rancher Desktop.app"),
+        home.join("Applications").join("Rancher Desktop.app"),
+    ]
+    .into_iter()
+    .find(|p| p.is_dir());
+
+    if let Some(app_path) = app_to_open {
+        let _ = Command::new("/usr/bin/open").arg(&app_path).spawn();
+    } else if !is_docker_app_installed() {
+        return Err("尚未安装 Docker Desktop 或 OrbStack，请先点击「一键下载安装 Docker Desktop」。".to_string());
     }
-    let _ = Command::new("open").args(["-a", "Docker"]).spawn();
     let deadline = Instant::now() + Duration::from_secs(45);
     while Instant::now() < deadline {
         if docker_daemon_info().0 {
             return Ok(ActionFeedback {
                 ok: true,
-                message: "Docker Desktop 启动完成，引擎已就绪".to_string(),
+                message: "Docker 引擎启动完成，已就绪".to_string(),
                 detail: None,
             });
         }
@@ -1524,8 +1731,8 @@ pub async fn start_docker_desktop() -> Result<ActionFeedback, String> {
     }
     Ok(ActionFeedback {
         ok: false,
-        message: "已拉起 Docker Desktop，但守护进程尚未就绪".to_string(),
-        detail: Some("请检查菜单栏 Docker 图标是否完成初始化（或首次许可弹窗），稍候再刷新。".to_string()),
+        message: "已拉起 Docker / OrbStack，但守护进程尚未就绪".to_string(),
+        detail: Some("请检查菜单栏图标是否完成初始化（或首次许可弹窗），稍候再刷新。".to_string()),
     })
 }
 
@@ -1542,11 +1749,12 @@ pub async fn download_linux_singbox(
     let suffix = format!("linux-{arch}.tar.gz");
 
     emit_progress(sink, "singbox_linux", "Linux sing-box", "探测最快线路", "probing", 0, None, 0);
+    // Probe github.com web redirect instead of api.github.com (avoids 60/hr unauthenticated 403!)
     let routes = resolve_download_routes(
         state,
         mode,
         download_proxy,
-        "https://api.github.com/repos/SagerNet/sing-box/releases/latest",
+        "https://github.com/SagerNet/sing-box/releases/latest",
     )
     .await?;
 
@@ -1567,30 +1775,15 @@ pub async fn download_linux_singbox(
             }
         };
 
-        let release: Value = match client
-            .get("https://api.github.com/repos/SagerNet/sing-box/releases/latest")
-            .send()
+        let tag = match crate::installer::resolve_github_latest_tag(&client, "SagerNet/sing-box")
             .await
-            .and_then(|r| r.error_for_status())
         {
-            Ok(r) => match r.json().await {
-                Ok(v) => v,
-                Err(e) => {
-                    last_err = format!("解析 sing-box release JSON 失败 ({}): {e}", route.label);
-                    continue;
-                }
-            },
+            Ok(t) => t,
             Err(e) => {
                 last_err = format!("查询 Linux sing-box 失败 ({}): {e}", route.label);
                 continue;
             }
         };
-
-        let tag = release
-            .get("tag_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("latest")
-            .to_string();
 
         let target_check = singbox_linux_asset_path(arch);
         if target_check.is_file()
@@ -1604,26 +1797,10 @@ pub async fn download_linux_singbox(
             });
         }
 
-        let Some((download_url, asset_size)) = release
-            .get("assets")
-            .and_then(|a| a.as_array())
-            .and_then(|assets| {
-                assets.iter().find_map(|item| {
-                    let name = item.get("name")?.as_str()?;
-                    if name.ends_with(&suffix) && !name.contains("musl") {
-                        let url = item.get("browser_download_url")?.as_str()?.to_string();
-                        let sz = item.get("size").and_then(|v| v.as_u64());
-                        Some((url, sz))
-                    } else {
-                        None
-                    }
-                })
-            })
-        else {
-            last_err = format!("未在 sing-box {tag} Release 中找到 {suffix}");
-            continue;
-        };
-
+        let ver_clean = tag.trim_start_matches('v');
+        let download_url = format!(
+            "https://github.com/SagerNet/sing-box/releases/download/{tag}/sing-box-{ver_clean}-{suffix}"
+        );
         let safe_url = validate_github_asset_url(&download_url)?;
         match stream_download_bytes(
             &client,
@@ -1631,7 +1808,7 @@ pub async fn download_linux_singbox(
             "singbox_linux",
             "Linux sing-box",
             &route.label,
-            asset_size,
+            None,
             sink,
         )
         .await
@@ -1737,7 +1914,7 @@ pub async fn download_linux_magpie(
         state,
         mode,
         download_proxy,
-        "https://api.github.com/repos/yetone/magpie/releases/latest",
+        "https://github.com/yetone/magpie/releases/latest",
     )
     .await?;
 
@@ -1758,30 +1935,14 @@ pub async fn download_linux_magpie(
             }
         };
 
-        let release: Value = match client
-            .get("https://api.github.com/repos/yetone/magpie/releases/latest")
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
+        let tag = match crate::installer::resolve_github_latest_tag(&client, "yetone/magpie").await
         {
-            Ok(r) => match r.json().await {
-                Ok(v) => v,
-                Err(e) => {
-                    last_err = format!("解析 Magpie release JSON 失败 ({}): {e}", route.label);
-                    continue;
-                }
-            },
+            Ok(t) => t,
             Err(e) => {
                 last_err = format!("查询 Magpie 最新版本失败 ({}): {e}", route.label);
                 continue;
             }
         };
-
-        let tag = release
-            .get("tag_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("latest")
-            .to_string();
 
         let target_check = magpie_linux_asset_path(arch);
         if target_check.is_file()
@@ -1795,31 +1956,13 @@ pub async fn download_linux_magpie(
             });
         }
 
-        let Some(assets) = release.get("assets").and_then(|a| a.as_array()) else {
-            last_err = format!("Magpie {tag} Release 缺少资产列表");
-            continue;
-        };
-
-        let find_asset = |wanted: &str| -> Option<(String, Option<u64>)> {
-            assets.iter().find_map(|item| {
-                if item.get("name")?.as_str()? == wanted {
-                    let url = item.get("browser_download_url")?.as_str()?.to_string();
-                    let sz = item.get("size").and_then(|v| v.as_u64());
-                    Some((url, sz))
-                } else {
-                    None
-                }
-            })
-        };
-
-        let Some((bin_url, bin_size)) = find_asset(&asset_name) else {
-            last_err = format!("未在 Magpie {tag} Release 找到 {asset_name}");
-            continue;
-        };
-        let Some((sums_url, _)) = find_asset("SHA256SUMS") else {
-            last_err = format!("未在 Magpie {tag} Release 找到 SHA256SUMS 校验文件");
-            continue;
-        };
+        let bin_url = format!(
+            "https://github.com/yetone/magpie/releases/download/{tag}/{asset_name}"
+        );
+        let sums_url = format!(
+            "https://github.com/yetone/magpie/releases/download/{tag}/SHA256SUMS"
+        );
+        let bin_size: Option<u64> = None;
 
         let safe_sums_url = validate_github_asset_url(&sums_url)?;
         let sums_text = match client
@@ -2223,14 +2366,17 @@ RUN chmod 0755 /usr/local/bin/sing-box
 ENTRYPOINT ["/usr/local/bin/sing-box"]
 "#;
 
+    let host_uid = sys_fast::current_uid();
     let dockerfile_slot = r#"FROM debian:13-slim
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
+ARG HOST_UID=1000
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl iproute2 tzdata \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd -g 1000 devuser \
-    && useradd -u 1000 -g 1000 -m -d /config/home -s /bin/bash devuser
+    && groupadd -g ${HOST_UID} devuser 2>/dev/null || true \
+    && useradd -u ${HOST_UID} -g ${HOST_UID} -m -d /config/home -s /bin/bash devuser 2>/dev/null \
+       || useradd -u 1000 -m -d /config/home -s /bin/bash devuser
 COPY magpie /usr/local/bin/magpie
 COPY claude /usr/local/bin/claude
 COPY entrypoint.sh /usr/local/bin/cph-slot-entrypoint.sh
@@ -2242,8 +2388,8 @@ ENV HOME=/config/home \
     XDG_DATA_HOME=/config/data \
     XDG_STATE_HOME=/config/state \
     MAGPIE_ADDR=0.0.0.0:3425 \
-    LANG=en_US.UTF-8 \
-    LC_ALL=en_US.UTF-8 \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
     DISABLE_TELEMETRY=1 \
     DISABLE_ERROR_REPORTING=1 \
     DISABLE_AUTOUPDATER=1 \
@@ -2268,15 +2414,21 @@ ENTRYPOINT ["/usr/local/bin/cph-slot-entrypoint.sh"]
         0o600,
     )?;
 
+    let target_platform = format!("linux/{arch}");
     let run_one = |dockerfile: &'static str, tag: &'static str| {
         let ctx = ctx_dir.clone();
         let px = container_proxy.clone();
+        let platform = target_platform.clone();
         async move {
             tokio::task::spawn_blocking(move || -> Result<(), String> {
                 let mut cmd = docker_cmd()?;
                 cmd.args([
                     "build",
+                    "--platform",
+                    &platform,
                     "--add-host=host.docker.internal:host-gateway",
+                    "--build-arg",
+                    &format!("HOST_UID={host_uid}"),
                     "-f",
                     &ctx.join(dockerfile).to_string_lossy(),
                     "-t",
@@ -2340,7 +2492,7 @@ pub async fn prepare_all_slot_components(
     let mut done = Vec::new();
     let st = inspect_slot_components(state);
 
-    if !st.docker_app_installed {
+    if !st.docker_running && !st.docker_app_installed {
         let fb = install_docker_desktop(state, mode, download_proxy, sink).await?;
         done.push(fb.message);
         if !docker_daemon_info().0 {
@@ -2761,7 +2913,9 @@ pub async fn start_hardware_slot_containers(
     let egress_cfg_path = root.join("egress-config.json");
     let cfg_bytes =
         serde_json::to_vec_pretty(&egress_cfg).map_err(|e| format!("序列化出口配置失败: {e}"))?;
-    atomic_write(&egress_cfg_path, &cfg_bytes, 0o600)?;
+    // Parent `root` (`slots/<id>`) is 0o700 on host; 0o644 on the inner file lets `cph-egress`
+    // (`--cap-drop=ALL`, no CAP_DAC_OVERRIDE) read the bind mount on OrbStack / Colima.
+    atomic_write(&egress_cfg_path, &cfg_bytes, 0o644)?;
 
     // Clean any stale containers/network from previous runs (keeps persistent /config & /identity!)
     stop_hardware_slot_containers(slot);
@@ -3224,7 +3378,8 @@ pub fn inspect_hardware_slots_overview(state: &AppState) -> HardwareSlotsOvervie
     let snap = fetch_docker_snapshot(false);
     let components = inspect_slot_components_with_snap(state, &snap);
     let host_magpie_installed = magpie_binary_path().is_some();
-    let host_magpie_running = is_port_listening(3425);
+    let host_magpie_port = crate::accounts::magpie_gateway_port().unwrap_or(3425);
+    let host_magpie_running = is_port_listening(host_magpie_port);
     let (host_providers, group_members) =
         read_host_magpie_providers_and_group(DEFAULT_UNIFIED_GROUP_ID);
 
@@ -3584,6 +3739,7 @@ pub fn start_hardware_slot_signin_session(
         p = CONTAINER_SIGNIN_PID_FILE
     );
     let mut child = Command::new(&docker_bin)
+        .env("PATH", slot_env_path())
         .args(["exec", "-i", &slot_name, "sh", "-c", &exec_cmd])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -3868,10 +4024,11 @@ pub fn launch_hardware_slot_signin_terminal(
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
 
+    let env_path = slot_env_path();
     let script = format!(
         r#"#!/usr/bin/env bash
 set -euo pipefail
-export PATH="{SLOT_ENV_PATH}"
+export PATH="{env_path}"
 clear
 printf '================================================================\n'
 printf '  Isola · 硬件隔离槽安全登录\n'
@@ -3934,12 +4091,16 @@ pub fn open_hardware_slot_browser(
     verify_firewall_ready_for_launch()?;
     let (port, pid, cfg_path) = singbox.spawn_inspector_proxy(node)?;
 
+    let home_path = home_dir();
     let chrome_candidates = [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        home_path.join("Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        PathBuf::from("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+        home_path.join("Applications/Chromium.app/Contents/MacOS/Chromium"),
+        PathBuf::from("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+        home_path.join("Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
     ];
-    let Some(app_bin) = chrome_candidates.iter().find(|p| Path::new(p).is_file()) else {
+    let Some(app_bin) = chrome_candidates.into_iter().find(|p| p.is_file()) else {
         crate::singbox::terminate_inspector_process(pid, &cfg_path);
         return Err(
             "未检测到 Chrome / Chromium / Brave，请先在「环境引导」安装 Chrome，或将登录链接复制到 AdsPower 指纹浏览器打开。"
@@ -4392,5 +4553,23 @@ mod tests {
             "wrong state\n"
         );
         assert!(extract_oauth_authorize_url("no link here").is_none());
+    }
+
+    #[test]
+    fn test_parse_top_level_clash_ports_ignores_indented_remote_servers() {
+        let yaml = "\
+mixed-port: 7897 # main
+port: 7890
+proxies:
+  - name: hk-01
+    server: 198.51.100.1
+    port: 8080
+  - name: us-02
+    server: 198.51.100.2
+    port: 3000
+dns:
+  port: 5353
+";
+        assert_eq!(parse_top_level_clash_ports(yaml), vec![7897, 7890]);
     }
 }

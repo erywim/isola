@@ -350,6 +350,21 @@ pub async fn upgrade_magpie_account_to_hardware_slot(
         }
     };
 
+    // Verify Docker readiness BEFORE terminating live local Claude sessions so a stopped Docker
+    // daemon never disrupts active sessions only to fail immediately.
+    let state_snap = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
+    let components = tokio::task::spawn_blocking(move || {
+        crate::hardware_slots::inspect_slot_components(&state_snap)
+    })
+    .await
+    .map_err(|e| format!("检查硬件槽组件线程异常: {e}"))?;
+    if !components.docker_running {
+        return Err("Docker / OrbStack 引擎未运行，请先启动后再升级为硬件隔离槽（当前本机 Claude 会话未受影响）。".to_string());
+    }
+    if !components.egress_image_ready || !components.slot_image_ready {
+        return Err("硬件槽本地镜像尚未构建，请先完成「一键准备全部组件」（当前本机 Claude 会话未受影响）。".to_string());
+    }
+
     // Safely stop local Claude sessions for this Magpie binding first (avoids dual-endpoint RT contention)
     let _ = terminate_magpie_binding_processes(&binding_id_to_stop);
 
@@ -475,6 +490,20 @@ pub async fn switch_hardware_slot_mode(
         save_state(&guard)?;
         (slot, node, local_bid)
     };
+
+    // Verify Docker readiness BEFORE terminating live local Claude sessions.
+    let state_snap = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
+    let components = tokio::task::spawn_blocking(move || {
+        crate::hardware_slots::inspect_slot_components(&state_snap)
+    })
+    .await
+    .map_err(|e| format!("检查硬件槽组件线程异常: {e}"))?;
+    if !components.docker_running {
+        return Err("Docker / OrbStack 引擎未运行，请先启动后再启用硬件隔离槽（当前本机 Claude 会话未受影响）。".to_string());
+    }
+    if !components.egress_image_ready || !components.slot_image_ready {
+        return Err("硬件槽本地镜像尚未构建，请先完成「一键准备全部组件」（当前本机 Claude 会话未受影响）。".to_string());
+    }
 
     if let Some(bid) = local_binding_to_stop {
         let _ = terminate_magpie_binding_processes(&bid);
@@ -640,18 +669,26 @@ pub async fn update_hardware_slot(
     if was_enabled {
         if let Some(ref node) = maybe_node {
             start_hardware_slot_containers(&slot, node).await?;
-            let _ = register_slot_in_host_magpie(&slot, &all_slots);
+            let slot_for_reg = slot.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                register_slot_in_host_magpie(&slot_for_reg, &all_slots)
+            })
+            .await;
             return Ok(ActionFeedback {
                 ok: true,
                 message: format!("已更新并重启硬件隔离槽「{}」", slot.name),
                 detail: Some(format!("绑定节点：{}", node.name)),
             });
         } else {
-            stop_hardware_slot_containers(&slot);
-            unregister_slot_from_host_magpie(&slot, &all_slots);
+            let slot_name = slot.name.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                stop_hardware_slot_containers(&slot);
+                unregister_slot_from_host_magpie(&slot, &all_slots);
+            })
+            .await;
             return Ok(ActionFeedback {
                 ok: true,
-                message: format!("硬件隔离槽「{}」已解绑节点并自动降级停机", slot.name),
+                message: format!("硬件隔离槽「{slot_name}」已解绑节点并自动降级停机"),
                 detail: None,
             });
         }
