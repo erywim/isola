@@ -4,7 +4,7 @@ English | [简体中文](./README.md)
 
 > A macOS multi-platform AI account & dedicated-IP isolation hub built with Tauri v2, React, Rust, and `sing-box`.
 
-Isola provides **one-account-per-dedicated-IP, fail-closed, zero-direct-leak** local proxy orchestration and process isolation for **Claude Code**, **Antigravity**, and optional **Docker hardware isolation slots** and **Magpie** setups. It unifies node pool management, per-account local SOCKS5/HTTP gateways, kernel-level network sandboxing, 24/7 health monitoring with automatic Clash detour failover, and per-node/per-IP traffic analytics with 90-day daily history curves.
+Isola provides **one-account-per-dedicated-IP, fail-closed, zero-direct-leak** local proxy orchestration and process isolation for **Claude Code**, **Antigravity**, and optional **Docker hardware isolation slots** and **Magpie** setups. It unifies node pool management, per-account local SOCKS5/HTTP gateways, **one-click dedicated-IP isolated browser login**, kernel-level network sandboxing, 24/7 health monitoring with automatic Clash detour failover, and per-node/per-IP traffic analytics with 90-day daily history curves.
 
 > [!IMPORTANT]
 > **Compliance Notice**: Isola is strictly a free, open-source local network routing orchestration and process sandboxing utility for lawful engineering and research. It **does not provide, bundle, recommend, or sell any proxy nodes, VPN services, or circumvention tools**. Please read the full [Disclaimer & Compliance Notice](#disclaimer--compliance-notice) below before use and strictly comply with all applicable laws of the People's Republic of China and your local jurisdiction. If any use conflicts with applicable law, discontinue use and delete all copies immediately.
@@ -18,6 +18,10 @@ Isola provides **one-account-per-dedicated-IP, fail-closed, zero-direct-leak** l
 ### Multi-Account Claude Isolation & Docker Hardware Slots
 
 ![Isola Claude Accounts & Docker Hardware Isolation Slots](./docs/screenshots/claude-accounts.png)
+
+### One-Click Dedicated-IP Isolated Browser Login (Antigravity)
+
+![One-Click Dedicated-IP Isolated Chrome Login for Antigravity](./docs/screenshots/antigravity-browser-login.png)
 
 ### Unified IP Node Pool & 90-Day Traffic Analytics
 
@@ -42,6 +46,7 @@ Isola provides **one-account-per-dedicated-IP, fail-closed, zero-direct-leak** l
 - **L4 Sandboxed `sing-box` with Zero `direct` Outbound**: Runs `sing-box` itself under `sandbox-exec` whitelisted only to configured upstream servers and loopback ports, enforcing strict 1:1 `inbound → outbound` bindings, zero `direct` outbound fallback, and telemetry domain blocking.
 
 ### 2. Multi-Platform Accounts & Isolation
+- **One-Click Dedicated-IP Isolated Browser Login**: In the Antigravity view (as well as standalone Claude accounts and hardware isolation slots), pick any dedicated IP node and click the globe icon (`🌐`) to launch a hardened, proxy-locked Chrome window strictly through that IP for web login—without touching your daily browser. Before launch, Isola verifies loopback port ownership and blocks restricted regions, assigns a dedicated `--user-data-dir` cookie profile, aligns `TZ` timezone to the node's exit IP with `en-US` locale, and disables local DNS resolution, non-proxied WebRTC UDP, QUIC, DoH, and background sync. Running browser windows can be terminated from the UI, and Isola prompts you to close active isolated browsers before switching a node IP (concealed copy-link mode for fingerprint browsers is also supported).
 - **Parallel Claude Code Accounts**: Assigns each account an isolated `CLAUDE_CONFIG_DIR`, separate macOS Keychain credential slot, dedicated loopback proxy port, and isolated Chrome profile (or fingerprint-browser copy-link mode), with `claude-<alias>` launchers and one-click default `claude` shim switching.
 - **Antigravity Split-Sandbox Guard**: Locks `agy` CLI and the desktop app's Language Server onto your selected dedicated node via `isola-ag-launch` and a managed `~/.zshrc` block, automatically surviving app self-updates and restoring original binaries cleanly when toggled off.
 - **Docker Hardware Isolation Slots (Optional)**: Packages an isolated hardware fingerprint, an in-container fail-closed `sing-box`, and a node-proxied Linux `claude` installation inside dedicated Docker containers.

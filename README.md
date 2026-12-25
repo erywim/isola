@@ -4,7 +4,7 @@
 
 > macOS 多平台 AI 账号独享 IP 隔离与代理安全中枢（基于 Tauri v2 + React + Rust + `sing-box`）。
 
-Isola 为 **Claude Code**、**Antigravity** 及可选的 **Docker 硬件隔离槽**、**Magpie** 提供**“一账号一独享出口 IP、Fail-Closed 零直连兜底”**的本地代理与进程隔离方案：统一管理节点池、本地 SOCKS5/HTTP 端口、内核级网络沙箱、24/7 健康巡检与 Clash 跳板自动故障切换、实时流量统计与 90 天历史曲线。
+Isola 为 **Claude Code**、**Antigravity** 及可选的 **Docker 硬件隔离槽**、**Magpie** 提供**“一账号一独享出口 IP、Fail-Closed 零直连兜底”**的本地代理与进程隔离方案：统一管理节点池、本地 SOCKS5/HTTP 端口、**一键按指定独享 IP 启动加固隔离浏览器登录**、内核级网络沙箱、24/7 健康巡检与 Clash 跳板自动故障切换、实时流量统计与 90 天历史曲线。
 
 > [!IMPORTANT]
 > **合规提示**：本项目仅为免费、开源的本地网络路由编排与进程沙箱隔离研究工具，**不提供、不内置、不推荐、不售卖任何代理节点、VPN 服务或翻墙/规避监管工具**。请在使用、编译或分发前务必完整阅读文末的[免责声明与合规告知](#免责声明与合规告知)，并严格遵守**中华人民共和国及使用者所在地全部适用法律法规**；如与当地法律冲突，请立即停止使用并删除全部副本。
@@ -18,6 +18,10 @@ Isola 为 **Claude Code**、**Antigravity** 及可选的 **Docker 硬件隔离�
 ### Claude 多账号隔离与 Docker 硬件隔离槽
 
 ![Isola Claude 多账号隔离与硬件隔离槽](./docs/screenshots/claude-accounts.png)
+
+### 一键指定独享 IP 启动隔离浏览器登录（Antigravity）
+
+![一键指定独享 IP 启动 Antigravity 独立隔离 Chrome 登录](./docs/screenshots/antigravity-browser-login.png)
 
 ### IP 节点池与 90 天流量历史曲线
 
@@ -42,6 +46,7 @@ Isola 为 **Claude Code**、**Antigravity** 及可选的 **Docker 硬件隔离�
 - **L4 `sing-box` 自身沙箱与零 `direct` 出站**：以 `sandbox-exec` 约束 `sing-box` 仅可连接配置白名单内的上游服务器/回环端口，配置内严格一对一 `inbound → outbound`、无 `direct` 出站，并拦截遥测域名。
 
 ### 2. 多平台账号与隔离环境
+- **一键指定 IP 启动隔离浏览器登录**：在 Antigravity（以及 Claude 独立账号、硬件隔离槽等）账号列表中，为账号选定任意独享 IP 节点后点击地球图标（`🌐`），即可一键启动严格绑定该节点出口 IP 的独立隔离 Chrome 完成网页登录，全程不触碰日常浏览器。每次启动前自动校验本地端口归属并拦截受限地区节点，自动分配独立 `--user-data-dir` Cookie 目录、按出口 IP 对齐 `TZ` 时区与 `en-US` 语言环境，并禁用本机 DNS 解析、WebRTC 非代理 UDP、QUIC、DoH 与后台同步；支持界面一键关闭浏览器，切换节点 IP 时也会自动提醒先关闭运行中的隔离浏览器（亦支持隐秘复制链接模式配合指纹浏览器使用）。
 - **Claude Code 多账号并行**：为每个账号分配独立 `CLAUDE_CONFIG_DIR`、独立 macOS Keychain 凭据槽位、独立本地代理端口与隔离浏览器 Profile（或指纹浏览器链接模式）；支持 `claude-<别名>` 多开与默认 `claude` 垫片切换。
 - **Antigravity 分流沙箱护栏**：通过 `isola-ag-launch` 与受管 `~/.zshrc` 区块把 `agy` CLI 和桌面端 Language Server 锁定到所选独享节点，支持与 Clash Verge 共存及应用自更新后的自动接管/一键还原。
 - **Docker 硬件隔离槽（可选进阶）**：在独立 Linux 容器内封装独立硬件指纹、容器内 `sing-box`（严格 Fail-Closed）与隔离版 `claude`（经节点代理下载，不走本机直连），支持挂载到多账号网关。
