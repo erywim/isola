@@ -260,13 +260,14 @@ pub fn detect_shadowed_claude_paths() -> Vec<String> {
         PathBuf::from("/usr/local/bin/claude"),
         home.join(".volta").join("bin").join("claude"),
         home.join(".asdf").join("shims").join("claude"),
+        home.join(".local").join("share").join("mise").join("shims").join("claude"),
         home.join(".npm-global").join("bin").join("claude"),
         home.join(".bun").join("bin").join("claude"),
         home.join("Library").join("pnpm").join("claude"),
         home.join(".local").join("share").join("pnpm").join("claude"),
     ];
 
-    // Also scan nvm and fnm node version bins if present
+    // Also scan nvm and fnm node version bins if present (both ~/.fnm and macOS default ~/Library/Application Support/fnm)
     let nvm_dir = home.join(".nvm").join("versions").join("node");
     if let Ok(entries) = fs::read_dir(&nvm_dir) {
         for e in entries.flatten() {
@@ -276,12 +277,19 @@ pub fn detect_shadowed_claude_paths() -> Vec<String> {
             }
         }
     }
-    let fnm_dir = home.join(".fnm").join("node-versions");
-    if let Ok(entries) = fs::read_dir(&fnm_dir) {
-        for e in entries.flatten() {
-            let p = e.path().join("installation").join("bin").join("claude");
-            if p.exists() {
-                candidates.push(p);
+    for fnm_dir in [
+        home.join(".fnm").join("node-versions"),
+        home.join("Library")
+            .join("Application Support")
+            .join("fnm")
+            .join("node-versions"),
+    ] {
+        if let Ok(entries) = fs::read_dir(&fnm_dir) {
+            for e in entries.flatten() {
+                let p = e.path().join("installation").join("bin").join("claude");
+                if p.exists() {
+                    candidates.push(p);
+                }
             }
         }
     }
@@ -322,6 +330,16 @@ fn detect_user_shell_name() -> String {
         .unwrap_or_else(|| "zsh".to_string())
 }
 
+fn zsh_config_dir() -> PathBuf {
+    std::env::var("ZDOTDIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(home_dir)
+}
+
 fn is_local_bin_in_shell_rc() -> bool {
     let home = home_dir();
     let local_bin_abs = home.join(".local").join("bin").to_string_lossy().to_string();
@@ -345,13 +363,13 @@ fn is_local_bin_in_shell_rc() -> bool {
         return false;
     }
 
-    let files: &[&str] = if shell == "bash" {
-        &[".bashrc", ".bash_profile", ".profile"]
+    let (base_dir, files): (PathBuf, &[&str]) = if shell == "bash" {
+        (home.clone(), &[".bashrc", ".bash_profile", ".bash_login", ".profile"])
     } else {
-        &[".zshrc", ".zprofile", ".zshenv"]
+        (zsh_config_dir(), &[".zshrc", ".zprofile", ".zshenv"])
     };
     for rc_name in files {
-        if let Ok(content) = fs::read_to_string(home.join(rc_name)) {
+        if let Ok(content) = fs::read_to_string(base_dir.join(rc_name)) {
             for line in content.lines() {
                 let trimmed = line.trim();
                 if trimmed.starts_with('#') {
@@ -371,26 +389,45 @@ fn is_local_bin_in_shell_rc() -> bool {
 /// Preserve existing RC file mode & symlink target (never downgrade 0600 -> 0644).
 pub fn fix_shell_path() -> Result<ActionFeedback, String> {
     let shell = detect_user_shell_name();
+    let home = home_dir();
     let (target_rc, label, snippet) = if shell == "fish" {
-        let p = home_dir().join(".config").join("fish").join("config.fish");
+        let p = home.join(".config").join("fish").join("config.fish");
         if let Some(parent) = p.parent() {
             let _ = fs::create_dir_all(parent);
         }
         (
             p,
-            "~/.config/fish/config.fish",
+            "~/.config/fish/config.fish".to_string(),
             "\n# Added by Claude Proxy Hub\nfish_add_path -p \"$HOME/.local/bin\"\n",
         )
     } else if shell == "bash" {
+        // Never create ~/.bash_profile if the user's setup lives in ~/.bash_login or ~/.profile,
+        // because bash stops reading ~/.bash_login and ~/.profile once ~/.bash_profile exists!
+        let (p, lbl) = if home.join(".bash_profile").exists() {
+            (home.join(".bash_profile"), "~/.bash_profile")
+        } else if home.join(".bash_login").exists() {
+            (home.join(".bash_login"), "~/.bash_login")
+        } else if home.join(".profile").exists() {
+            (home.join(".profile"), "~/.profile")
+        } else {
+            (home.join(".bash_profile"), "~/.bash_profile")
+        };
         (
-            home_dir().join(".bash_profile"),
-            "~/.bash_profile",
+            p,
+            lbl.to_string(),
             "\n# Added by Claude Proxy Hub\nexport PATH=\"$HOME/.local/bin:$PATH\"\n",
         )
     } else {
+        let zdir = zsh_config_dir();
+        let target = zdir.join(".zshrc");
+        let lbl = if zdir == home {
+            "~/.zshrc".to_string()
+        } else {
+            target.to_string_lossy().to_string()
+        };
         (
-            home_dir().join(".zshrc"),
-            "~/.zshrc",
+            target,
+            lbl,
             "\n# Added by Claude Proxy Hub\nexport PATH=\"$HOME/.local/bin:$PATH\"\n",
         )
     };
@@ -489,23 +526,78 @@ pub(crate) fn validate_proxy_url(raw: &str) -> Result<String, String> {
     Ok(parsed.to_string().trim_end_matches('/').to_string())
 }
 
-pub(crate) fn build_http_client(
+pub(crate) fn build_streaming_http_client(
     download_proxy: Option<&str>,
-    timeout_secs: u64,
+    connect_secs: u64,
+    read_secs: u64,
 ) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .user_agent("ClaudeProxyHub/0.1")
         .https_only(true)
-        .timeout(std::time::Duration::from_secs(timeout_secs));
+        .connect_timeout(Duration::from_secs(connect_secs))
+        .read_timeout(Duration::from_secs(read_secs));
     if let Some(proxy_str) = download_proxy.map(|s| s.trim()).filter(|s| !s.is_empty()) {
         let clean = validate_proxy_url(proxy_str)?;
         let proxy = reqwest::Proxy::all(&clean)
             .map_err(|e| format!("下载代理初始化失败 ({clean}): {e}"))?;
         builder = builder.proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
     }
     builder
         .build()
-        .map_err(|e| format!("初始化下载客户端失败: {e}"))
+        .map_err(|e| format!("初始化流式下载客户端失败: {e}"))
+}
+
+/// Resolve the latest GitHub release tag (e.g. `v1.12.12`) WITHOUT hitting `api.github.com`'s
+/// 60 req/hr unauthenticated rate limit by following the `github.com/<repo>/releases/latest`
+/// redirect first, falling back to the REST API only if the redirect path omits `/releases/tag/`.
+pub(crate) async fn resolve_github_latest_tag(
+    client: &reqwest::Client,
+    owner_repo: &str,
+) -> Result<String, String> {
+    let latest_web = format!("https://github.com/{owner_repo}/releases/latest");
+    if let Ok(resp) = client.head(&latest_web).send().await {
+        if resp.status().is_success() || resp.status().is_redirection() {
+            let path = resp.url().path();
+            if let Some((_, tag)) = path.split_once("/releases/tag/") {
+                let clean = tag.trim().trim_end_matches('/');
+                if !clean.is_empty() && !clean.contains('/') {
+                    return Ok(clean.to_string());
+                }
+            }
+        }
+    }
+    let api_url = format!("https://api.github.com/repos/{owner_repo}/releases/latest");
+    let release: Value = client
+        .get(&api_url)
+        .send()
+        .await
+        .map_err(|e| format!("查询 {owner_repo} 最新版本失败: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("GitHub API 返回错误 ({owner_repo}): {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("解析 {owner_repo} release JSON 失败: {e}"))?;
+    release
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .ok_or_else(|| format!("{owner_repo} release 响应缺少 tag_name"))
+}
+
+fn download_proxy_candidates(explicit: Option<&str>) -> Vec<Option<String>> {
+    if let Some(p) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return vec![Some(p.to_string())];
+    }
+    let mut list = Vec::new();
+    if let Some(port) = detect_clash_local() {
+        list.push(Some(format!("http://127.0.0.1:{port}")));
+    }
+    list.push(None);
+    list
 }
 
 fn xml_escape(s: &str) -> String {
@@ -971,6 +1063,7 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
     // Extra risk detectors (warnings, never block all_critical_ready)
     items.extend(build_extra_risk_items(magpie_base_url.as_deref()));
 
+    let in_app_bundle = current_app_bundle_path().is_some();
     let critical_ids = [
         "singbox",
         "pf_guard",
@@ -983,7 +1076,18 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
     let all_critical_ready = items
         .iter()
         .filter(|i| critical_ids.contains(&i.id.as_str()))
-        .all(|i| matches!(i.status, CheckStatus::Ok))
+        .all(|i| {
+            if i.id == "app_management" && !in_app_bundle {
+                return true;
+            }
+            match i.status {
+                CheckStatus::Ok => true,
+                // Non-actionable informational warnings (e.g. third-party Surge detected, or
+                // Claude.app coexisting with a working CLI shim) must not permanently block readiness.
+                CheckStatus::Warning => i.action_id.is_none(),
+                CheckStatus::Missing => false,
+            }
+        })
         && pf_guard.active
         && browser_broker_loaded;
 
@@ -1301,61 +1405,98 @@ fn build_extra_risk_items(magpie_base_url: Option<&str>) -> Vec<PreflightItem> {
     out
 }
 
-/// Download and install official SagerNet/sing-box binary for macOS arm64/amd64.
+/// Download and install official SagerNet/sing-box binary for the real host macOS CPU architecture
+/// (arm64 on Apple Silicon even under Rosetta 2, amd64 on Intel). Automatically probes local system/
+/// Clash HTTP proxy with direct fallback and avoids `api.github.com` unauthenticated rate limits.
 pub async fn install_singbox_binary(download_proxy: Option<&str>) -> Result<ActionFeedback, String> {
     ensure_hub_dirs()?;
-    let arch_token = match std::env::consts::ARCH {
-        "aarch64" => "darwin-arm64.tar.gz",
-        "x86_64" => "darwin-amd64.tar.gz",
+    let darwin_arch = match sys_fast::host_cpu_arch() {
+        "aarch64" => "darwin-arm64",
+        "x86_64" => "darwin-amd64",
         other => return Err(format!("不支持的 CPU 架构: {other}")),
     };
+    let arch_token = format!("{darwin_arch}.tar.gz");
+    let candidates = download_proxy_candidates(download_proxy);
+    let mut last_err = String::new();
+    let mut fetched: Option<(String, Vec<u8>)> = None;
 
-    let client = build_http_client(download_proxy, 120)?;
+    for proxy_opt in &candidates {
+        let route_label = proxy_opt
+            .as_deref()
+            .map(|p| format!("代理 {p}"))
+            .unwrap_or_else(|| "直连".to_string());
+        let client = match build_streaming_http_client(proxy_opt.as_deref(), 15, 45) {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
 
-    let release: Value = client
-        .get("https://api.github.com/repos/SagerNet/sing-box/releases/latest")
-        .send()
-        .await
-        .map_err(|e| format!("查询 sing-box 最新版本失败（若在国内直连 GitHub 超时，可在上方填写 GitHub 下载代理如 http://127.0.0.1:7897）: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("GitHub API 返回错误: {e}"))?
-        .json()
-        .await
-        .map_err(|e| format!("解析 release JSON 失败: {e}"))?;
+        let tag = match resolve_github_latest_tag(&client, "SagerNet/sing-box").await {
+            Ok(t) => t,
+            Err(e) => {
+                last_err = format!("查询 sing-box 最新版本失败 ({route_label}): {e}");
+                continue;
+            }
+        };
+        let ver_clean = tag.trim_start_matches('v');
+        let direct_url = format!(
+            "https://github.com/SagerNet/sing-box/releases/download/{tag}/sing-box-{ver_clean}-{arch_token}"
+        );
+        let safe_url = match validate_github_asset_url(&direct_url) {
+            Ok(u) => u,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
 
-    let tag = release
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("latest")
-        .to_string();
+        let mut resp = match client.get(safe_url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                last_err = format!(
+                    "下载 sing-box {tag} 失败 ({route_label}): HTTP {}",
+                    r.status()
+                );
+                continue;
+            }
+            Err(e) => {
+                last_err = format!("下载 sing-box 失败 ({route_label}): {e}");
+                continue;
+            }
+        };
 
-    let download_url = release
-        .get("assets")
-        .and_then(|a| a.as_array())
-        .and_then(|assets| {
-            assets.iter().find_map(|item| {
-                let name = item.get("name")?.as_str()?;
-                if name.ends_with(arch_token) {
-                    item.get("browser_download_url")?.as_str().map(String::from)
-                } else {
-                    None
+        let mut bytes = Vec::new();
+        let mut read_ok = true;
+        while let Some(chunk_res) = resp.chunk().await.transpose() {
+            match chunk_res {
+                Ok(chunk) => {
+                    if bytes.len() + chunk.len() > 128 * 1024 * 1024 {
+                        last_err = "sing-box 安装包大小超出预期上限".to_string();
+                        read_ok = false;
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk);
                 }
-            })
-        })
-        .ok_or_else(|| format!("未在 {tag} Release 中找到 {arch_token} 资产"))?;
+                Err(e) => {
+                    last_err = format!("读取 sing-box 安装包失败 ({route_label}): {e}");
+                    read_ok = false;
+                    break;
+                }
+            }
+        }
+        if read_ok && !bytes.is_empty() {
+            fetched = Some((tag, bytes));
+            break;
+        }
+    }
 
-    let safe_url = validate_github_asset_url(&download_url)?;
-
-    let bytes = client
-        .get(safe_url)
-        .send()
-        .await
-        .map_err(|e| format!("下载 sing-box 失败: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("下载 sing-box HTTP 错误: {e}"))?
-        .bytes()
-        .await
-        .map_err(|e| format!("读取 sing-box 安装包失败: {e}"))?;
+    let (tag, bytes) = fetched.ok_or_else(|| {
+        format!(
+            "下载 sing-box 失败（若在国内直连 GitHub 超时，可在上方填写下载代理如 http://127.0.0.1:7897）: {last_err}"
+        )
+    })?;
 
     let gz = GzDecoder::new(Cursor::new(bytes));
     let mut archive = Archive::new(gz);
@@ -1382,13 +1523,21 @@ pub async fn install_singbox_binary(download_proxy: Option<&str>) -> Result<Acti
     let target = singbox_bin_path();
     atomic_write(&target, &raw_bin, 0o755)?;
 
-    let _ = Command::new("xattr")
+    let _ = Command::new("/usr/bin/xattr")
         .args(["-d", "com.apple.quarantine"])
         .arg(&target)
         .output();
 
+    if !crate::singbox::is_macho_compatible_with_host(&target) {
+        let _ = fs::remove_file(&target);
+        return Err("下载的 sing-box 与当前 Mac CPU 架构不匹配，已中止安装".to_string());
+    }
+
     let version = get_singbox_version(&target)
         .ok_or_else(|| "sing-box 已写入但执行 version 校验失败".to_string())?;
+    if !crate::singbox::is_singbox_version_supported(&version) {
+        return Err(format!("下载的 sing-box 版本过低（需要 >= 1.11）：{version}"));
+    }
 
     Ok(ActionFeedback {
         ok: true,
@@ -1397,38 +1546,22 @@ pub async fn install_singbox_binary(download_proxy: Option<&str>) -> Result<Acti
     })
 }
 
-/// Automatically download official Google Chrome Universal DMG (via built-in sing-box or direct),
-/// strictly verify Google Apple Team ID (EQHXZ8M8AV), and install to /Applications/Google Chrome.app.
+/// Automatically download official Google Chrome Universal DMG (auto-probing local proxy + direct
+/// fallback, streaming straight to disk), strictly verify Google Apple Team ID (EQHXZ8M8AV),
+/// and install to `/Applications/Google Chrome.app` (falling back to `~/Applications/` for non-admin users).
 pub async fn install_chrome_app(
-    state: &AppState,
+    _state: &AppState,
     download_proxy: Option<&str>,
 ) -> Result<ActionFeedback, String> {
-    if Path::new("/Applications/Google Chrome.app").is_dir() {
+    if let Some(existing) = find_app_bundle(&["Google Chrome.app"]) {
         return Ok(ActionFeedback {
             ok: true,
-            message: "Google Chrome 已安装在 /Applications/Google Chrome.app".into(),
+            message: format!("Google Chrome 已安装在 {}", existing.display()),
             detail: None,
         });
     }
 
     ensure_hub_dirs()?;
-    let eff_proxy = download_proxy
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| detect_github_download_proxy(state));
-    let client = build_http_client(eff_proxy.as_deref(), 300)?;
-
-    let dmg_bytes = client
-        .get("https://dl.google.com/chrome/mac/universal/stable/GGRO/googlechrome.dmg")
-        .send()
-        .await
-        .map_err(|e| format!("下载 Google Chrome 安装包失败（可先在第 1 步启动代理节点再试）: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("下载 Chrome HTTP 错误: {e}"))?
-        .bytes()
-        .await
-        .map_err(|e| format!("读取 Chrome DMG 失败: {e}"))?;
-
     let work_id = Uuid::new_v4().to_string();
     let dmg_path = hub_root()
         .join("runtime")
@@ -1436,11 +1569,92 @@ pub async fn install_chrome_app(
     let mount_point = hub_root()
         .join("runtime")
         .join(format!("Chrome-mnt-{work_id}"));
-    atomic_write(&dmg_path, &dmg_bytes, 0o600)?;
+
+    let candidates = download_proxy_candidates(download_proxy);
+    let mut last_err = String::new();
+    let mut downloaded = false;
+
+    for proxy_opt in &candidates {
+        let route_label = proxy_opt
+            .as_deref()
+            .map(|p| format!("代理 {p}"))
+            .unwrap_or_else(|| "直连".to_string());
+        let client = match build_streaming_http_client(proxy_opt.as_deref(), 20, 60) {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        let mut resp = match client
+            .get("https://dl.google.com/chrome/mac/universal/stable/GGRO/googlechrome.dmg")
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                last_err = format!("下载 Chrome HTTP 错误 ({route_label}): {}", r.status());
+                continue;
+            }
+            Err(e) => {
+                last_err = format!("下载 Google Chrome 安装包失败 ({route_label}): {e}");
+                continue;
+            }
+        };
+
+        let _ = fs::remove_file(&dmg_path);
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&dmg_path)
+        {
+            Ok(f) => f,
+            Err(e) => return Err(format!("创建临时 Chrome DMG 失败: {e}")),
+        };
+        let mut total: u64 = 0;
+        let mut ok = true;
+        while let Some(chunk_res) = resp.chunk().await.transpose() {
+            match chunk_res {
+                Ok(chunk) => {
+                    total += chunk.len() as u64;
+                    if total > 1024 * 1024 * 1024 {
+                        last_err = "Chrome DMG 大小超出上限".to_string();
+                        ok = false;
+                        break;
+                    }
+                    if let Err(e) = file.write_all(&chunk) {
+                        last_err = format!("写入 Chrome DMG 失败: {e}");
+                        ok = false;
+                        break;
+                    }
+                }
+                Err(e) => {
+                    last_err = format!("读取 Chrome DMG 流失败 ({route_label}): {e}");
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        drop(file);
+        if ok && total > 10 * 1024 * 1024 {
+            downloaded = true;
+            break;
+        }
+        let _ = fs::remove_file(&dmg_path);
+    }
+
+    if !downloaded {
+        return Err(format!(
+            "下载 Google Chrome 安装包失败（可先配置下载代理或重试）: {last_err}"
+        ));
+    }
+
     fs::create_dir_all(&mount_point).map_err(|e| format!("创建挂载目录失败: {e}"))?;
     let _ = fs::set_permissions(&mount_point, fs::Permissions::from_mode(0o700));
 
-    let attach = Command::new("hdiutil")
+    let attach = Command::new("/usr/bin/hdiutil")
+        .stdin(Stdio::null())
         .args([
             "attach",
             "-readonly",
@@ -1465,7 +1679,8 @@ pub async fn install_chrome_app(
 
     let src_app = mount_point.join("Google Chrome.app");
     if !src_app.is_dir() {
-        let _ = Command::new("hdiutil")
+        let _ = Command::new("/usr/bin/hdiutil")
+            .stdin(Stdio::null())
             .args(["detach", "-quiet", "-force"])
             .arg(&mount_point)
             .output();
@@ -1477,14 +1692,15 @@ pub async fn install_chrome_app(
     let requirement = format!(
         "anchor apple generic and certificate leaf[subject.OU] = \"{GOOGLE_TEAM_ID}\""
     );
-    let sig_ok = Command::new("codesign")
+    let sig_ok = Command::new("/usr/bin/codesign")
         .args(["--verify", "--deep", "--strict", "-R", &requirement])
         .arg(&src_app)
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !sig_ok {
-        let _ = Command::new("hdiutil")
+        let _ = Command::new("/usr/bin/hdiutil")
+            .stdin(Stdio::null())
             .args(["detach", "-quiet", "-force"])
             .arg(&mount_point)
             .output();
@@ -1493,13 +1709,14 @@ pub async fn install_chrome_app(
         return Err("Google Chrome 官方签名校验未通过，已终止安装！".to_string());
     }
 
-    let direct = Command::new("ditto")
+    let direct = Command::new("/usr/bin/ditto")
         .arg(&src_app)
         .arg("/Applications/Google Chrome.app")
         .output();
 
-    let installed = match direct {
-        Ok(o) if o.status.success() && Path::new("/Applications/Google Chrome.app").is_dir() => true,
+    let mut install_dest = PathBuf::from("/Applications/Google Chrome.app");
+    let mut installed = match direct {
+        Ok(o) if o.status.success() && install_dest.is_dir() => true,
         _ => {
             let mut child = Command::new("/usr/bin/osascript")
                 .args(["-", &src_app.to_string_lossy()])
@@ -1515,11 +1732,29 @@ pub async fn install_chrome_app(
             let osa = child
                 .wait_with_output()
                 .map_err(|e| format!("等待管理员授权失败: {e}"))?;
-            osa.status.success() && Path::new("/Applications/Google Chrome.app").is_dir()
+            osa.status.success() && install_dest.is_dir()
         }
     };
 
-    let _ = Command::new("hdiutil")
+    // Standard (non-admin) macOS users: fall back cleanly to ~/Applications/Google Chrome.app
+    if !installed {
+        let user_apps = home_dir().join("Applications");
+        let _ = fs::create_dir_all(&user_apps);
+        let user_dest = user_apps.join("Google Chrome.app");
+        let _ = fs::remove_dir_all(&user_dest);
+        if Command::new("/usr/bin/ditto")
+            .arg(&src_app)
+            .arg(&user_dest)
+            .output()
+            .is_ok_and(|o| o.status.success() && user_dest.is_dir())
+        {
+            installed = true;
+            install_dest = user_dest;
+        }
+    }
+
+    let _ = Command::new("/usr/bin/hdiutil")
+        .stdin(Stdio::null())
         .args(["detach", "-quiet", "-force"])
         .arg(&mount_point)
         .output();
@@ -1527,12 +1762,15 @@ pub async fn install_chrome_app(
     let _ = fs::remove_dir_all(&mount_point);
 
     if !installed {
-        return Err("安装 Google Chrome 到 /Applications 未完成（可能取消了授权弹窗）".to_string());
+        return Err("安装 Google Chrome 到 /Applications 与 ~/Applications 均未完成".to_string());
     }
 
     Ok(ActionFeedback {
         ok: true,
-        message: "Google Chrome 已通过官方签名校验并安装成功！".into(),
+        message: format!(
+            "Google Chrome 已通过官方签名校验并安装至 {}！",
+            install_dest.display()
+        ),
         detail: Some("后续账号 /login 将自动使用独立隔离 Profile，不会与日常浏览混用。".into()),
     })
 }
@@ -2124,7 +2362,7 @@ pub fn set_autostart_launch_agent(
 
     if !enable {
         let was_running = manager.is_running_fast();
-        let _ = Command::new("launchctl")
+        let _ = Command::new("/bin/launchctl")
             .args(["bootout", &service])
             .output();
         sys_fast::invalidate_launchctl_cache();
@@ -2164,7 +2402,7 @@ pub fn set_autostart_launch_agent(
     let was_running = manager.is_running_fast();
     // Hand off cleanly from any detached/in-app sing-box process to macOS launchd
     manager.stop()?;
-    let _ = Command::new("launchctl")
+    let _ = Command::new("/bin/launchctl")
         .args(["bootout", &service])
         .output();
     sys_fast::invalidate_launchctl_cache();
@@ -2188,10 +2426,10 @@ pub fn set_autostart_launch_agent(
 
     // 0644 matches macOS LaunchAgent standard permissions so launchd & BTM can inspect cleanly
     atomic_write(&plist_path, plist_xml.as_bytes(), 0o644)?;
-    let _ = Command::new("launchctl")
+    let _ = Command::new("/bin/launchctl")
         .args(["enable", &service])
         .output();
-    let boot = Command::new("launchctl")
+    let boot = Command::new("/bin/launchctl")
         .args(["bootstrap", &domain])
         .arg(&plist_path)
         .output()
@@ -2313,8 +2551,12 @@ CANARY={canary}
 
 # Main ruleset must reference Apple's wildcard anchor, otherwise our sub-anchor is never evaluated.
 # Anchored at line start so the `scrub-anchor "com.apple/*"` line does not count.
+# Only load stock /etc/pf.conf when the main ruleset is empty so we never clobber a third-party
+# VPN / enterprise firewall's custom pf ruleset every 5 seconds.
 if ! /sbin/pfctl -sr 2>/dev/null | /usr/bin/grep -q '^anchor "com.apple/\*"'; then
-  /sbin/pfctl -q -f /etc/pf.conf >/dev/null 2>&1 || true
+  if [ -z "$(/sbin/pfctl -sr 2>/dev/null)" ]; then
+    /sbin/pfctl -q -f /etc/pf.conf >/dev/null 2>&1 || true
+  fi
 fi
 /sbin/pfctl -q -a "$ANCHOR" -f "$ANCHOR_FILE" >/dev/null 2>&1 || true
 # Always hold our OWN pf enable reference, so another tool's `pfctl -X` cannot drop the count to 0.
@@ -2475,12 +2717,17 @@ set -u
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 /bin/launchctl bootout "system/"{label} >/dev/null 2>&1 || true
 /sbin/pfctl -a {anchor} -F all >/dev/null 2>&1 || true
+tok=$(/bin/cat {token_file} 2>/dev/null || true)
+if [ -n "$tok" ] && [ "$tok" != none ]; then
+  /sbin/pfctl -X "$tok" >/dev/null 2>&1 || true
+fi
 /bin/rm -f {plist}
 /bin/rm -rf {dir}
 echo uninstalled
 "#,
         label = sh_single_quote(guard_spec::PF_GUARD_DAEMON_LABEL),
         anchor = sh_single_quote(guard_spec::PF_GUARD_ANCHOR),
+        token_file = sh_single_quote(guard_spec::PF_GUARD_TOKEN_FILE),
         plist = sh_single_quote(guard_spec::PF_GUARD_DAEMON_PLIST),
         dir = sh_single_quote(guard_spec::PF_GUARD_DIR),
     )
@@ -3039,18 +3286,26 @@ pub fn clash_rules_guard_effective(rules: &[String]) -> bool {
     head == guard
 }
 
-/// Every detected local proxy app except Clash Verge (ClashX / Mihomo Party / FlClash / Surge /
-/// Shadowrocket / V2RayU / v2rayN): the L3 rules can only be added there by hand.
-fn detect_other_clash_clients() -> Option<String> {
+/// Every detected local proxy app not managed automatically by Isola's Clash Verge Rev integration.
+/// Only excludes `"Clash Verge"` when Clash Verge Rev itself is actively detected (so original
+/// non-Rev Clash Verge using a different data dir is never silently treated as protected).
+fn detect_other_clash_clients(verge_rev_detected: bool) -> Option<String> {
     let others: Vec<String> = detect_local_proxy_apps()
         .into_iter()
-        .filter(|a| a != "Clash Verge")
+        .filter(|a| !(verge_rev_detected && a == "Clash Verge"))
         .collect();
     if others.is_empty() {
         None
     } else {
         Some(others.join("、"))
     }
+}
+
+fn is_clash_verge_installed_or_running() -> bool {
+    find_app_bundle(&["Clash Verge.app"]).is_some()
+        || !find_running_clash_verge_gui_processes().is_empty()
+        || sys_fast::has_exact_process_name("verge-mihomo")
+        || sys_fast::has_exact_process_name("clash-verge-service")
 }
 
 /// Top-level `mode:` of a Clash/mihomo YAML (lowercased), e.g. Verge's config.yaml written by the tray
@@ -3091,10 +3346,11 @@ fn clash_guard_status_and_mode_opt(include_other_clients: bool) -> (ClashGuardSt
     let dir = clash_verge_dir();
     let profiles_path = dir.join("profiles.yaml");
     let profiles_stamp = file_stamp(&profiles_path);
-    if profiles_stamp.is_none() {
+    let verge_present = profiles_stamp.is_some() && is_clash_verge_installed_or_running();
+    if !verge_present {
         let mut st = ClashGuardStatus {
             other_clash_client: if include_other_clients {
-                detect_other_clash_clients()
+                detect_other_clash_clients(false)
             } else {
                 None
             },
@@ -3105,6 +3361,9 @@ fn clash_guard_status_and_mode_opt(include_other_clients: bool) -> (ClashGuardSt
                 "未检测到 Clash Verge Rev；检测到 {o}，本软件无法自动写入。若它在接管系统代理/增强模式/TUN，请在其规则最前面手动添加等效的拒绝规则（以下为 Clash 写法）：{}",
                 clash_guard_rules().join(" ; ")
             ),
+            None if profiles_stamp.is_some() => {
+                "检测到已卸载的 Clash Verge Rev 残留配置目录（未安装 Clash Verge.app 且未在运行），已跳过 L3 拦截规则校验。".into()
+            }
             None => "未检测到 Clash Verge Rev（无需配置 L3 拦截规则）。".into(),
         };
         return (st, None);
@@ -3135,7 +3394,7 @@ fn clash_guard_status_and_mode_opt(include_other_clients: bool) -> (ClashGuardSt
             if c.key == cache_key {
                 let mut st = c.status.clone();
                 if include_other_clients && st.other_clash_client.is_none() {
-                    st.other_clash_client = detect_other_clash_clients();
+                    st.other_clash_client = detect_other_clash_clients(true);
                 }
                 return (st, c.bad_mode.clone());
             }
@@ -3146,7 +3405,7 @@ fn clash_guard_status_and_mode_opt(include_other_clients: bool) -> (ClashGuardSt
         verge_detected: true,
         verge_dir: Some(dir.to_string_lossy().to_string()),
         other_clash_client: if include_other_clients {
-            detect_other_clash_clients()
+            detect_other_clash_clients(true)
         } else {
             None
         },
@@ -3312,22 +3571,25 @@ try {
 }
 
 /// Extract `.app` bundle path ONLY from a real Clash Verge GUI process command line
-/// (`.../Clash Verge.app/Contents/MacOS/clash-verge`). Never matches `clash-verge-service`
-/// or standalone `verge-mihomo`.
+/// (`.../Clash Verge.app/Contents/MacOS/clash-verge` or `.../Contents/MacOS/Clash Verge`).
+/// Never matches `clash-verge-service` or standalone `verge-mihomo`.
 fn extract_clash_verge_bundle_from_cmdline(cmd: &str) -> Option<PathBuf> {
-    const SUFFIX: &str = "/Contents/MacOS/clash-verge";
     let trimmed = cmd.trim();
-    let idx = trimmed.find(SUFFIX)?;
-    let after = &trimmed[idx + SUFFIX.len()..];
-    if !after.is_empty() && !after.starts_with(char::is_whitespace) {
-        return None;
+    let lower = trimmed.to_ascii_lowercase();
+    for suffix in ["/contents/macos/clash-verge", "/contents/macos/clash verge"] {
+        let Some(idx) = lower.find(suffix) else {
+            continue;
+        };
+        let after = &trimmed[idx + suffix.len()..];
+        if !after.is_empty() && !after.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let app_str = trimmed[..idx].trim();
+        if app_str.to_ascii_lowercase().ends_with(".app") {
+            return Some(PathBuf::from(app_str));
+        }
     }
-    let app_str = trimmed[..idx].trim();
-    if app_str.ends_with(".app") {
-        Some(PathBuf::from(app_str))
-    } else {
-        None
-    }
+    None
 }
 
 /// Return `(pid, app_bundle_path)` for all currently running Clash Verge GUI processes.
@@ -4116,12 +4378,17 @@ pub fn detect_chrome_remote_debugging() -> Option<Vec<String>> {
     if let Some(owners) = sys_fast::listening_tcp_port_owners(false) {
         if let Some(pids) = owners.get(&9222) {
             for &pid in pids {
-                if let Some(cmd) = sys_fast::pid_command_line(pid) {
-                    let exe = cmd.split_whitespace().next().unwrap_or("");
-                    let base = exe.rsplit('/').next().unwrap_or(exe).trim().to_string();
-                    if !base.is_empty() && !names.contains(&base) {
-                        names.push(base);
-                    }
+                let base = sys_fast::pid_exe_path(pid)
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().trim().to_string()))
+                    .or_else(|| {
+                        sys_fast::pid_command_line(pid).map(|cmd| {
+                            let exe = cmd.split_whitespace().next().unwrap_or("");
+                            exe.rsplit('/').next().unwrap_or(exe).trim().to_string()
+                        })
+                    })
+                    .unwrap_or_default();
+                if !base.is_empty() && !names.contains(&base) {
+                    names.push(base);
                 }
             }
         }
@@ -4130,13 +4397,23 @@ pub fn detect_chrome_remote_debugging() -> Option<Vec<String>> {
 }
 
 pub fn open_chrome_remote_debugging_settings() -> Result<ActionFeedback, String> {
-    let _ = Command::new("open")
-        .args(["-a", "Google Chrome", "chrome://inspect/#remote-debugging"])
-        .spawn();
+    let browser = find_app_bundle(&["Google Chrome.app", "Chromium.app", "Brave Browser.app"]);
+    let mut cmd = Command::new("/usr/bin/open");
+    if let Some(ref app) = browser {
+        cmd.arg("-a").arg(app);
+    } else {
+        cmd.args(["-a", "Google Chrome"]);
+    }
+    let _ = cmd.arg("chrome://inspect/#remote-debugging").spawn();
+    let label = browser
+        .as_ref()
+        .and_then(|p| p.file_stem())
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Chrome".to_string());
     Ok(ActionFeedback {
         ok: true,
-        message: "已尝试在 Chrome 打开 chrome://inspect/#remote-debugging".into(),
-        detail: Some("请关闭「Discover network targets / 远程调试」相关开关，并移除带 --remote-debugging-port=9222 的启动方式后重启 Chrome。".into()),
+        message: format!("已尝试在 {label} 打开 chrome://inspect/#remote-debugging"),
+        detail: Some("请关闭「Discover network targets / 远程调试」相关开关，并移除带 --remote-debugging-port=9222 的启动方式后重启浏览器。".into()),
     })
 }
 
@@ -4914,5 +5191,24 @@ mod tests {
                 _Block_release(copied);
             }
         }
+    }
+
+    #[test]
+    fn pf_uninstall_releases_token_and_clash_bundle_matches_case_insensitively() {
+        let uninstall = pf_guard_uninstall_script();
+        assert!(
+            uninstall.contains("/sbin/pfctl -X"),
+            "uninstall script must release pfctl -E reference token"
+        );
+        assert!(
+            pf_guard_script_text().contains("if [ -z \"$(/sbin/pfctl -sr 2>/dev/null)\" ]"),
+            "pf guard must not overwrite non-empty third-party VPN rulesets"
+        );
+        assert_eq!(
+            extract_clash_verge_bundle_from_cmdline(
+                "/Applications/Clash Verge.app/Contents/MacOS/Clash Verge"
+            ),
+            Some(PathBuf::from("/Applications/Clash Verge.app"))
+        );
     }
 }

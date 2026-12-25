@@ -369,7 +369,8 @@ pub async fn quick_setup_first_node(
     if enable_clash_detour {
         node.detour_enabled = true;
         node.detour_host = "127.0.0.1".to_string();
-        node.detour_port = clash_port.unwrap_or(7897);
+        node.detour_port =
+            clash_port.unwrap_or_else(|| crate::installer::detect_clash_local().unwrap_or(7897));
     }
 
     let probe = probe_node_ephemeral(&node).await?;
@@ -509,6 +510,7 @@ pub async fn execute_preflight_action(
                     detail: None,
                 }
             }),
+            "open_chrome_inspect" => crate::installer::open_chrome_remote_debugging_settings(),
             "open_chrome_download" => {
                 open_external_url("https://www.google.com/chrome/", "Chrome 下载页面")
             }
