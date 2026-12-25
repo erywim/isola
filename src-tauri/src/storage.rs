@@ -10,7 +10,8 @@ use uuid::Uuid;
 
 use crate::models::{
     default_checker_sites, AccountKind, AccountProfile, AntigravityRoutingConfig, AppState,
-    BrowserMode, LegacyEnvironmentInfo, LegacyImportResult, Protocol, ProxyNode,
+    BackgroundPersistenceSettings, BrowserMode, LegacyEnvironmentInfo, LegacyImportResult,
+    Protocol, ProxyNode,
 };
 use crate::parser::is_private_or_local_host;
 use crate::sys_fast::{file_stamp, FileStamp};
@@ -221,6 +222,7 @@ pub fn default_state() -> AppState {
         version: 1,
         default_account_id: "magpie".to_string(),
         auto_start_engine: true,
+        persistence: BackgroundPersistenceSettings::default(),
         nodes: Vec::new(),
         accounts: vec![AccountProfile {
             id: "magpie".to_string(),

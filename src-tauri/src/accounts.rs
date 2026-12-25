@@ -740,9 +740,11 @@ exit 1
     sync_alias_wrappers(state)?;
 
     // Out-of-sandbox browser broker (idempotent). Non-fatal: without it login browsers simply
-    // never open (fail-closed); preflight surfaces the problem.
-    if let Err(e) = ensure_browser_broker_agent() {
-        eprintln!("[claude-proxy-hub] 浏览器启动器 LaunchAgent 同步失败: {e}");
+    // never open (fail-closed); preflight surfaces the problem. Respects user's persistence toggle.
+    if state.persistence.browser_broker_enabled {
+        if let Err(e) = ensure_browser_broker_agent() {
+            eprintln!("[claude-proxy-hub] 浏览器启动器 LaunchAgent 同步失败: {e}");
+        }
     }
 
     Ok(())
@@ -952,6 +954,22 @@ pub fn ensure_browser_broker_agent() -> Result<(), String> {
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
+    }
+    Ok(())
+}
+
+/// Unload and remove the out-of-sandbox browser broker LaunchAgent.
+pub fn uninstall_browser_broker_agent() -> Result<(), String> {
+    let label = crate::guard_spec::BROWSER_BROKER_LABEL;
+    let domain = format!("gui/{}", current_uid());
+    let _ = Command::new("/bin/launchctl")
+        .args(["bootout", &format!("{domain}/{label}")])
+        .output();
+    sys_fast::invalidate_launchctl_cache();
+    let plist_path = browser_broker_plist_path();
+    if plist_path.exists() {
+        fs::remove_file(&plist_path)
+            .map_err(|e| format!("移除浏览器中转 LaunchAgent 配置失败: {e}"))?;
     }
     Ok(())
 }

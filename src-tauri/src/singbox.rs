@@ -5030,6 +5030,7 @@ mod tests {
             version: 1,
             default_account_id: "magpie".into(),
             auto_start_engine: false,
+            persistence: Default::default(),
             nodes: vec![n1.clone(), n2.clone()],
             accounts: vec![
                 AccountProfile {
@@ -5108,6 +5109,7 @@ mod tests {
             version: 1,
             default_account_id: "magpie".into(),
             auto_start_engine: false,
+            persistence: Default::default(),
             nodes: vec![n1.clone(), n2.clone()],
             accounts: Vec::new(),
             checker_sites: default_checker_sites(),
@@ -5162,6 +5164,7 @@ mod tests {
             version: 1,
             default_account_id: "magpie".into(),
             auto_start_engine: true,
+            persistence: Default::default(),
             nodes: vec![res_node.clone()],
             accounts: Vec::new(),
             checker_sites: default_checker_sites(),

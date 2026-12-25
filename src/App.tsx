@@ -12,6 +12,7 @@ import {
   Network,
   Power,
   RotateCw,
+  Settings,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -27,6 +28,7 @@ import { AntigravityView } from "./components/AntigravityView";
 import { DiagnosticsView } from "./components/DiagnosticsView";
 import { NodesView } from "./components/NodesView";
 import { PreflightView } from "./components/PreflightView";
+import { SettingsView } from "./components/SettingsView";
 import type {
   AccountRuntimeInfo,
   ActionFeedback,
@@ -66,7 +68,7 @@ function statusSignature(val: unknown): string {
   return JSON.stringify(val, (k, v) => (k === "checkedAt" ? undefined : v));
 }
 
-type Tab = "preflight" | "claude" | "antigravity" | "nodes" | "diagnostics";
+type Tab = "preflight" | "claude" | "antigravity" | "nodes" | "diagnostics" | "settings";
 
 interface Toast {
   id: number;
@@ -983,8 +985,12 @@ export function App() {
   const appManagementReady =
     startupPerms !== null &&
     (!runningInAppBundle || (appManagementGranted && !appManagementNeedsRestart));
+  const requireAutostart = state?.persistence?.singboxAutostart ?? true;
+  const requireAutostartRef = useRef(requireAutostart);
+  requireAutostartRef.current = requireAutostart;
   const autostartReady =
-    autostartInstalled && autostartLoaded && !autostartDisabledBySystem;
+    !requireAutostart ||
+    (autostartInstalled && autostartLoaded && !autostartDisabledBySystem);
   const showPermissionGate =
     engineChecked &&
     (!startupPerms || !appManagementReady || !singboxInstalled || !autostartReady);
@@ -1096,9 +1102,10 @@ export function App() {
           !inAppBundle || (perms.appManagementGranted && !perms.appManagementNeedsRestart);
         const singboxOk = Boolean(perms.singboxInstalled);
         const autostartOk =
-          perms.autostartInstalled &&
-          perms.autostartLoaded &&
-          !perms.autostartDisabledBySystem;
+          !requireAutostartRef.current ||
+          (perms.autostartInstalled &&
+            perms.autostartLoaded &&
+            !perms.autostartDisabledBySystem);
         if (appMgmtOk && singboxOk && autostartOk) {
           setGateError(null);
           await refreshAll();
@@ -1282,6 +1289,8 @@ export function App() {
         });
       } else if (nextTab === "nodes") {
         void api.getTrafficSnapshot().then(setTraffic).catch(() => {});
+      } else if (nextTab === "settings") {
+        void refreshPreflightDomain();
       }
     },
     [
@@ -1292,6 +1301,7 @@ export function App() {
       commitRuntime,
       commitSecurityGuards,
       commitServiceRuntime,
+      refreshPreflightDomain,
       refreshPreflightPoll,
     ]
   );
@@ -1313,7 +1323,14 @@ export function App() {
       if (target.nonce > 0) {
         lastNotificationNonceRef.current = target.nonce;
       }
-      const validTabs: Tab[] = ["preflight", "claude", "antigravity", "nodes", "diagnostics"];
+      const validTabs: Tab[] = [
+        "preflight",
+        "claude",
+        "antigravity",
+        "nodes",
+        "diagnostics",
+        "settings",
+      ];
       const destTab: Tab = validTabs.includes(target.tab as Tab)
         ? (target.tab as Tab)
         : "nodes";
@@ -1568,7 +1585,14 @@ export function App() {
         return;
       }
       if (isEditing) return;
-      const tabOrder: Tab[] = ["preflight", "claude", "antigravity", "nodes", "diagnostics"];
+      const tabOrder: Tab[] = [
+        "preflight",
+        "claude",
+        "antigravity",
+        "nodes",
+        "diagnostics",
+        "settings",
+      ];
       const idx = Number(e.key) - 1;
       if (idx >= 0 && idx < tabOrder.length) {
         e.preventDefault();
@@ -2609,6 +2633,46 @@ export function App() {
     commitLogs(lines);
   }, [commitLogs]);
 
+  const handleUpdatePersistenceSettings = useCallback(
+    async (input: {
+      keepAppInBackground?: boolean;
+      singboxAutostart?: boolean;
+      browserBrokerEnabled?: boolean;
+    }): Promise<ActionFeedback> => {
+      try {
+        const res = await api.updatePersistenceSettings(input);
+        showToast(res.ok, res.message, res.detail);
+        await refreshPreflightDomain();
+        return res;
+      } catch (err) {
+        const msg = String(err);
+        showToast(false, "更新后台常驻设置失败", msg);
+        await refreshPreflightDomain();
+        return { ok: false, message: msg, detail: null };
+      }
+    },
+    [refreshPreflightDomain, showToast]
+  );
+
+  const handleStopEngine = useCallback(async () => {
+    try {
+      const eng = await api.stopEngine();
+      commitEngine(eng);
+      await refreshPreflightDomain();
+      showToast(true, "已停止后台 sing-box 代理引擎");
+    } catch (err) {
+      showToast(false, "停止代理引擎失败", String(err));
+    }
+  }, [commitEngine, refreshPreflightDomain, showToast]);
+
+  const handleQuitApp = useCallback(async () => {
+    try {
+      await api.quitApp();
+    } catch (err) {
+      showToast(false, "退出应用失败", String(err));
+    }
+  }, [showToast]);
+
   const missingCount =
     preflight?.items.filter((i) => i.status === "missing").length ?? 0;
 
@@ -2692,6 +2756,11 @@ export function App() {
           (securityGuards?.highRiskMcpCount ?? 0) >
         0,
     },
+    {
+      id: "settings",
+      label: "设置",
+      icon: Settings,
+    },
   ];
 
   const tabTitles: Record<Tab, string> = {
@@ -2700,6 +2769,7 @@ export function App() {
     antigravity: "Antigravity 配置",
     nodes: "IP 节点池（多平台共用）",
     diagnostics: "体检与日志",
+    settings: "设置",
   };
 
   return (
@@ -3095,6 +3165,21 @@ export function App() {
               onIsolateShellProxies={handleIsolateShellProxies}
               onRemoveAccountMcp={handleRemoveAccountMcp}
               onRefreshLogs={handleRefreshLogs}
+            />
+          )}
+
+          {tab === "settings" && (
+            <SettingsView
+              state={state}
+              engine={engine}
+              preflight={preflight}
+              onUpdatePersistence={handleUpdatePersistenceSettings}
+              onRunPreflightAction={handlePreflightAction}
+              onOpenLoginItems={handleOpenLoginItems}
+              onStopEngine={handleStopEngine}
+              onStartOrReloadEngine={handleSyncReloadEngine}
+              onQuitApp={handleQuitApp}
+              onRefresh={refreshPreflightDomain}
             />
           )}
           </div>

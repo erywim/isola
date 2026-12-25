@@ -403,6 +403,32 @@ pub struct MagpieSigninSlot {
     pub preexisting_login_hashes: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundPersistenceSettings {
+    /// Keep Isola alive in the menu bar tray (window close / Cmd+Q hides instead of quitting)
+    /// so the watchdog, 30s health monitor and traffic collector stay running. Default: true.
+    #[serde(default = "default_true")]
+    pub keep_app_in_background: bool,
+    /// Keep sing-box managed by a macOS LaunchAgent (RunAtLoad + KeepAlive) and running after exit.
+    /// When false, the LaunchAgent is removed, the startup gate skips autostart, and quitting stops sing-box.
+    #[serde(default = "default_true")]
+    pub singbox_autostart: bool,
+    /// Keep the out-of-sandbox browser broker LaunchAgent (WatchPaths) installed. Default: true.
+    #[serde(default = "default_true")]
+    pub browser_broker_enabled: bool,
+}
+
+impl Default for BackgroundPersistenceSettings {
+    fn default() -> Self {
+        Self {
+            keep_app_in_background: true,
+            singbox_autostart: true,
+            browser_broker_enabled: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppState {
@@ -410,6 +436,8 @@ pub struct AppState {
     pub default_account_id: String,
     #[serde(default)]
     pub auto_start_engine: bool,
+    #[serde(default)]
+    pub persistence: BackgroundPersistenceSettings,
     pub nodes: Vec<ProxyNode>,
     pub accounts: Vec<AccountProfile>,
     #[serde(default = "default_checker_sites")]
@@ -458,6 +486,7 @@ impl AppState {
             version: self.version,
             default_account_id: self.default_account_id.clone(),
             auto_start_engine: self.auto_start_engine,
+            persistence: self.persistence.clone(),
             nodes: self.nodes.iter().map(ProxyNode::redacted).collect(),
             accounts: self.accounts.clone(),
             checker_sites: self.checker_sites.clone(),
@@ -1179,7 +1208,39 @@ pub struct HardwareSlotDownloadProgress {
 
 #[cfg(test)]
 mod tests {
-    use super::ServiceProvider;
+    use super::{AppState, BackgroundPersistenceSettings, ServiceProvider};
+
+    #[test]
+    fn persistence_settings_default_to_enabled_for_legacy_state_json() {
+        let legacy_json = r#"{
+            "version": 1,
+            "defaultAccountId": "magpie",
+            "autoStartEngine": true,
+            "nodes": [],
+            "accounts": []
+        }"#;
+        let parsed: AppState = serde_json::from_str(legacy_json).expect("legacy state parses");
+        assert_eq!(parsed.persistence, BackgroundPersistenceSettings::default());
+        assert!(parsed.persistence.keep_app_in_background);
+        assert!(parsed.persistence.singbox_autostart);
+        assert!(parsed.persistence.browser_broker_enabled);
+
+        let partial_json = r#"{
+            "version": 1,
+            "defaultAccountId": "magpie",
+            "autoStartEngine": true,
+            "persistence": { "keepAppInBackground": false },
+            "nodes": [],
+            "accounts": []
+        }"#;
+        let partial: AppState = serde_json::from_str(partial_json).expect("partial persistence parses");
+        assert!(!partial.persistence.keep_app_in_background);
+        assert!(partial.persistence.singbox_autostart);
+        assert!(partial.persistence.browser_broker_enabled);
+
+        let redacted = partial.redacted_for_ui();
+        assert_eq!(redacted.persistence, partial.persistence);
+    }
 
     #[test]
     fn default_web_urls_avoid_blocked_claude_check_on_antigravity_and_local_adspower_daemon() {

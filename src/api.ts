@@ -289,11 +289,17 @@ export const api = {
     invoke<ActionFeedback>("terminate_magpie_binding_sessions", { bindingId }),
   setSingboxAutostart: (enabled: boolean) =>
     invoke<ActionFeedback>("set_singbox_autostart", { enabled }),
+  updatePersistenceSettings: (input: {
+    keepAppInBackground?: boolean;
+    singboxAutostart?: boolean;
+    browserBrokerEnabled?: boolean;
+  }) => invoke<ActionFeedback>("update_persistence_settings", { input }),
   openMacosLoginItems: () => invoke<ActionFeedback>("open_macos_login_items"),
   openMacosAppManagement: () =>
     invoke<ActionFeedback>("open_macos_app_management"),
   revealAppInFinder: () => invoke<ActionFeedback>("reveal_app_in_finder"),
   restartApp: () => invoke<void>("restart_app"),
+  quitApp: () => invoke<void>("quit_app"),
 
   // Multi-provider service accounts (Antigravity / future OpenAI) & Clash Verge Antigravity routing
   getServiceAccountsRuntime: (provider?: ServiceProvider | null) =>

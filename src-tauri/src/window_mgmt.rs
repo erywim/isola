@@ -276,16 +276,57 @@ pub(crate) fn hide_all_windows(app: &AppHandle) {
 
 pub(crate) const MENU_HIDE_KEEP_ID: &str = "app-hide-keep";
 
-/// Tauri's default macOS menu, except that Cmd+Q only hides: a real quit would stop the watchdog.
-/// (Dock "Quit" and logout still quit; they cannot be intercepted.)
+pub(crate) fn is_keep_app_in_background(app: &AppHandle) -> bool {
+    app.try_state::<ManagedState>()
+        .and_then(|mgr| {
+            mgr.app_state
+                .lock()
+                .ok()
+                .map(|g| g.persistence.keep_app_in_background)
+        })
+        .unwrap_or(true)
+}
+
+pub(crate) fn quit_menu_label(keep_bg: bool) -> &'static str {
+    if keep_bg {
+        "隐藏界面（后台继续保护）"
+    } else {
+        "退出 Isola"
+    }
+}
+
+pub(crate) fn sync_quit_menu_labels(app: &AppHandle, keep_bg: bool) {
+    let label = quit_menu_label(keep_bg);
+    if let Some(mgr) = app.try_state::<ManagedState>() {
+        if let Ok(guard) = mgr.app_quit_item.lock() {
+            if let Some(ref item) = *guard {
+                let _ = item.set_text(label);
+            }
+        }
+        if let Ok(guard) = mgr.tray_quit_item.lock() {
+            if let Some(ref item) = *guard {
+                let _ = item.set_text(label);
+            }
+        }
+    }
+}
+
+/// Tauri's default macOS menu. When `keep_app_in_background` is enabled (default), Cmd+Q hides
+/// the window so the watchdog keeps running; when disabled in Settings, Cmd+Q quits Isola cleanly.
 pub(crate) fn build_app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let keep_bg = is_keep_app_in_background(app);
     let hide_keep = MenuItem::with_id(
         app,
         MENU_HIDE_KEEP_ID,
-        "隐藏界面（后台继续保护）",
+        quit_menu_label(keep_bg),
         true,
         Some("CmdOrCtrl+Q"),
     )?;
+    if let Some(mgr) = app.try_state::<ManagedState>() {
+        if let Ok(mut slot) = mgr.app_quit_item.lock() {
+            *slot = Some(hide_keep.clone());
+        }
+    }
     let app_menu = Submenu::with_items(
         app,
         "Isola",
@@ -426,6 +467,7 @@ pub(crate) fn watchdog_tick(handle: &AppHandle) {
 }
 
 pub(crate) fn restart_app_inner(app: &AppHandle, mgr: &ManagedState) {
+    mgr.is_restarting.store(true, Ordering::Release);
     close_embedded_session_inner(app, mgr);
     mgr.traffic.flush_now();
     // Clean ONLY disposable inspector proxies — NEVER stop main sing-box carrying Claude traffic!

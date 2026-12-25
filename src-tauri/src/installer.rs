@@ -684,7 +684,10 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
         singbox_ready && singbox_sandbox_can_reload,
     ));
     let browser_broker_loaded = crate::accounts::browser_broker_loaded();
-    items.push(build_browser_broker_item(browser_broker_loaded));
+    items.push(build_browser_broker_item(
+        browser_broker_loaded,
+        state.persistence.browser_broker_enabled,
+    ));
 
     // 4. Claude Code CLI (native binary + version + shadowed brew/npm warnings)
     let real_claude_bin = resolve_real_claude_bin();
@@ -981,7 +984,7 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
         });
     }
 
-    // 11. Login Autostart (LaunchAgent — mandatory so sing-box boots automatically & survives app exit!)
+    // 11. Login Autostart (LaunchAgent — default enabled so sing-box boots automatically & survives app exit)
     let plist_exists = launch_agent_path().is_file();
     let btm_disabled = is_launch_agent_disabled_by_system();
     if is_autostart_enabled() && !btm_disabled {
@@ -992,6 +995,17 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
             detail: "已获 macOS 开机自启权限并由 LaunchAgent 常驻托管（RunAtLoad + KeepAlive），开机自动启动，关闭或退出本软件不中断 Claude。".into(),
             action_id: Some("open_login_items_settings".into()),
             action_label: Some("查看系统权限".into()),
+            secondary_action_id: None,
+            secondary_action_label: None,
+        });
+    } else if !state.persistence.singbox_autostart {
+        items.push(PreflightItem {
+            id: "autostart".into(),
+            title: "11. 开机后台自启 sing-box (LaunchAgent)".into(),
+            status: CheckStatus::Warning,
+            detail: "已在「设置」中关闭开机自启与退出后常驻：退出 Isola 时将同步停止 sing-box。如需恢复开机常驻，可在「设置」或点右侧重新开启。".into(),
+            action_id: Some("enable_autostart".into()),
+            action_label: Some("重新开启自启".into()),
             secondary_action_id: None,
             secondary_action_label: None,
         });
@@ -1080,6 +1094,9 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
             if i.id == "app_management" && !in_app_bundle {
                 return true;
             }
+            if i.id == "browser_broker" && !state.persistence.browser_broker_enabled {
+                return true;
+            }
             match i.status {
                 CheckStatus::Ok => true,
                 // Non-actionable informational warnings (e.g. third-party Surge detected, or
@@ -1089,7 +1106,7 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
             }
         })
         && pf_guard.active
-        && browser_broker_loaded;
+        && (browser_broker_loaded || !state.persistence.browser_broker_enabled);
 
     let detected_local_proxy = clash_port.map(|port| format!("http://127.0.0.1:{port}"));
 
@@ -1259,7 +1276,7 @@ fn build_singbox_sandbox_item(active: bool, detail: &str, singbox_ready: bool) -
     }
 }
 
-fn build_browser_broker_item(loaded: bool) -> PreflightItem {
+fn build_browser_broker_item(loaded: bool, enabled_in_settings: bool) -> PreflightItem {
     const TITLE: &str = "沙箱外浏览器中转 (LaunchAgent)";
     if loaded {
         preflight_item(
@@ -1271,6 +1288,15 @@ fn build_browser_broker_item(loaded: bool) -> PreflightItem {
                 guard_spec::BROWSER_BROKER_LABEL
             ),
             None,
+            None,
+        )
+    } else if !enabled_in_settings {
+        preflight_item(
+            "browser_broker",
+            TITLE,
+            CheckStatus::Warning,
+            "已在「设置」中关闭后台常驻：关闭期间沙箱内 /login 不会自动拉起隔离浏览器，如需使用可在「设置」或点右侧重新注册。".into(),
+            Some(("ensure_browser_broker", "重新注册中转")),
             None,
         )
     } else {
@@ -2373,8 +2399,10 @@ pub fn set_autostart_launch_agent(
         }
         return Ok(ActionFeedback {
             ok: true,
-            message: "已关闭开机自启（当前 sing-box 仍在后台继续运行，未中断代理连接）".into(),
-            detail: None,
+            message: "已关闭 sing-box 开机自启与退出后常驻".into(),
+            detail: Some(
+                "已卸载 LaunchAgent；退出 Isola 时将同步停止 sing-box，不再常驻后台。".into(),
+            ),
         });
     }
 
@@ -4650,8 +4678,10 @@ pub fn run_automatic_maintenance(state: &AppState, startup: bool) -> Vec<String>
             "[Isola] 自动维护：清理遥测队列 {purged} 项，结束孤儿探测进程 {killed} 个"
         );
     }
-    if let Err(e) = crate::accounts::ensure_browser_broker_agent() {
-        warnings.push(format!("浏览器中转 LaunchAgent 注册失败：{e}"));
+    if state.persistence.browser_broker_enabled {
+        if let Err(e) = crate::accounts::ensure_browser_broker_agent() {
+            warnings.push(format!("浏览器中转 LaunchAgent 注册失败：{e}"));
+        }
     }
     if let Some(w) = repoint_global_shim_if_needed() {
         warnings.push(w);
@@ -4942,6 +4972,7 @@ mod tests {
             version: 1,
             default_account_id: "magpie".into(),
             auto_start_engine: false,
+            persistence: Default::default(),
             nodes: Vec::new(),
             accounts: Vec::new(),
             checker_sites: default_checker_sites(),

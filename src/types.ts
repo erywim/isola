@@ -349,10 +349,17 @@ export interface MagpieBridgeStatus {
   checkedAt: string;
 }
 
+export interface BackgroundPersistenceSettings {
+  keepAppInBackground: boolean;
+  singboxAutostart: boolean;
+  browserBrokerEnabled: boolean;
+}
+
 export interface AppState {
   version: number;
   defaultAccountId: string;
   autoStartEngine: boolean;
+  persistence?: BackgroundPersistenceSettings;
   nodes: ProxyNode[];
   accounts: AccountProfile[];
   checkerSites: CustomCheckerSite[];

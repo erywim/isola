@@ -487,6 +487,47 @@ pub async fn execute_preflight_action(
             message: "已重载 sing-box 并启用 L4 内核网络沙箱 (sandbox-exec)".into(),
             detail: None,
         }),
+        "enable_autostart" | "disable_autostart" => {
+            let enable = action_id == "enable_autostart";
+            let (prev_auto, prev_persist, updated) = {
+                let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+                let prev_auto = guard.auto_start_engine;
+                let prev_persist = guard.persistence.singbox_autostart;
+                guard.auto_start_engine = enable;
+                guard.persistence.singbox_autostart = enable;
+                save_state(&guard)?;
+                (prev_auto, prev_persist, guard.clone())
+            };
+            let res = tokio::task::spawn_blocking(move || {
+                set_autostart_launch_agent(enable, &updated, &singbox)
+            })
+            .await
+            .map_err(|e| format!("执行引导动作线程异常: {e}"))?;
+            if res.is_err() {
+                if let Ok(mut guard) = mgr.app_state.lock() {
+                    guard.auto_start_engine = prev_auto;
+                    guard.persistence.singbox_autostart = prev_persist;
+                    let _ = save_state(&guard);
+                }
+            }
+            res
+        }
+        "ensure_browser_broker" => {
+            tokio::task::spawn_blocking(crate::accounts::ensure_browser_broker_agent)
+                .await
+                .map_err(|e| format!("执行引导动作线程异常: {e}"))??;
+            if let Ok(mut guard) = mgr.app_state.lock() {
+                if !guard.persistence.browser_broker_enabled {
+                    guard.persistence.browser_broker_enabled = true;
+                    let _ = save_state(&guard);
+                }
+            }
+            Ok(ActionFeedback {
+                ok: true,
+                message: "浏览器中转 LaunchAgent 已注册".into(),
+                detail: None,
+            })
+        }
         _ => tokio::task::spawn_blocking(move || match action_id.as_str() {
             "install_claude_cli" => install_claude_cli_in_terminal(&snapshot),
             "fix_shell_path" => fix_shell_path(),
@@ -494,8 +535,6 @@ pub async fn execute_preflight_action(
             "install_shim" => install_global_shim(&snapshot),
             "restore_previous_shim" => restore_previous_shim(),
             "stop_legacy_docker" => stop_legacy_docker_proxy(),
-            "enable_autostart" => set_autostart_launch_agent(true, &snapshot, &singbox),
-            "disable_autostart" => set_autostart_launch_agent(false, &snapshot, &singbox),
             "open_login_items_settings" => open_login_items_settings(),
             "open_app_management_settings" => open_app_management_settings(),
             "reveal_app_in_finder" => reveal_current_app_in_finder(),
@@ -503,13 +542,6 @@ pub async fn execute_preflight_action(
             "uninstall_pf_guard" => uninstall_pf_guard(),
             "apply_clash_guard" => apply_clash_guard(),
             "apply_and_restart_clash_guard" => apply_and_restart_clash_guard(&snapshot),
-            "ensure_browser_broker" => crate::accounts::ensure_browser_broker_agent().map(|_| {
-                ActionFeedback {
-                    ok: true,
-                    message: "浏览器中转 LaunchAgent 已注册".into(),
-                    detail: None,
-                }
-            }),
             "open_chrome_inspect" => crate::installer::open_chrome_remote_debugging_settings(),
             "open_chrome_download" => {
                 open_external_url("https://www.google.com/chrome/", "Chrome 下载页面")
@@ -1021,6 +1053,7 @@ pub async fn set_singbox_autostart(
         let before = capture_session_ports(&guard);
         let _ = auto_resolve_port_conflicts(&mut guard)?;
         guard.auto_start_engine = enabled;
+        guard.persistence.singbox_autostart = enabled;
         save_state(&guard)?;
         sync_runtime_scripts(&guard)?;
         (guard.clone(), before)
@@ -1032,6 +1065,156 @@ pub async fn set_singbox_autostart(
     })
     .await
     .map_err(|e| format!("设置自启动线程异常: {e}"))?
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatePersistenceInput {
+    pub keep_app_in_background: Option<bool>,
+    pub singbox_autostart: Option<bool>,
+    pub browser_broker_enabled: Option<bool>,
+}
+
+#[tauri::command]
+pub async fn update_persistence_settings(
+    input: UpdatePersistenceInput,
+    app: AppHandle,
+    mgr: State<'_, ManagedState>,
+) -> Result<ActionFeedback, String> {
+    let (prev, next, snapshot, before) = {
+        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let prev = guard.persistence.clone();
+        let before = capture_session_ports(&guard);
+        if input.singbox_autostart == Some(true) {
+            let _ = auto_resolve_port_conflicts(&mut guard)?;
+        }
+        if let Some(v) = input.keep_app_in_background {
+            guard.persistence.keep_app_in_background = v;
+        }
+        if let Some(v) = input.singbox_autostart {
+            guard.persistence.singbox_autostart = v;
+            guard.auto_start_engine = v;
+        }
+        if let Some(v) = input.browser_broker_enabled {
+            guard.persistence.browser_broker_enabled = v;
+        }
+        let next = guard.persistence.clone();
+        save_state(&guard)?;
+        (prev, next, guard.clone(), before)
+    };
+
+    // Immediately sync menu bar Cmd+Q and tray quit labels with the new background setting.
+    crate::window_mgmt::sync_quit_menu_labels(&app, next.keep_app_in_background);
+
+    let singbox = Arc::clone(&mgr.singbox);
+    let want_singbox_change = input.singbox_autostart;
+    let want_broker_change = input.browser_broker_enabled;
+    let outcome = tokio::task::spawn_blocking(move || -> Result<(bool, Vec<String>, Vec<String>), String> {
+        let mut ok = true;
+        let mut summaries = Vec::new();
+        let mut details = Vec::new();
+
+        if let Some(enable) = want_singbox_change {
+            if enable {
+                terminate_sessions_on_moved_ports(&before, &snapshot)?;
+                let _ = sync_runtime_scripts(&snapshot);
+            }
+            match set_autostart_launch_agent(enable, &snapshot, &singbox) {
+                Ok(fb) => {
+                    if !fb.ok {
+                        ok = false;
+                    }
+                    summaries.push(fb.message);
+                    if let Some(d) = fb.detail {
+                        details.push(d);
+                    }
+                }
+                Err(err) => {
+                    return Err(err);
+                }
+            }
+        }
+
+        if let Some(enable) = want_broker_change {
+            if enable {
+                crate::accounts::ensure_browser_broker_agent()?;
+                summaries.push("已启用浏览器中转后台服务".into());
+            } else {
+                crate::accounts::uninstall_browser_broker_agent()?;
+                summaries.push("已卸载浏览器中转 LaunchAgent".into());
+            }
+        }
+
+        if input.keep_app_in_background.is_some() && prev.keep_app_in_background != next.keep_app_in_background {
+            if next.keep_app_in_background {
+                summaries.push("已开启应用后台常驻保护".into());
+            } else {
+                summaries.push("已解除应用防退出限制（关闭窗口或 Cmd+Q 将彻底退出）".into());
+            }
+        }
+
+        Ok((ok, summaries, details))
+    })
+    .await
+    .map_err(|e| format!("更新后台常驻设置线程异常: {e}"))?;
+
+    match outcome {
+        Ok((ok, summaries, details)) => {
+            let all_off = !next.keep_app_in_background
+                && !next.singbox_autostart
+                && !next.browser_broker_enabled;
+            let all_on = next.keep_app_in_background
+                && next.singbox_autostart
+                && next.browser_broker_enabled;
+            let is_master = input.keep_app_in_background.is_some()
+                && input.singbox_autostart.is_some()
+                && input.browser_broker_enabled.is_some();
+
+            let message = if !ok {
+                summaries
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| "部分后台常驻权限需要你在系统设置中确认".into())
+            } else if is_master && all_off {
+                "已关闭全部应用后台常驻与开机自启".into()
+            } else if is_master && all_on {
+                "已恢复默认后台常驻与自启保护".into()
+            } else if !summaries.is_empty() {
+                summaries.join("；")
+            } else {
+                "后台常驻设置已保存".into()
+            };
+
+            let detail = if !details.is_empty() {
+                Some(details.join(" "))
+            } else if is_master && all_off {
+                Some("已卸载 sing-box 与浏览器中转 LaunchAgent；关闭窗口或按 Cmd+Q 将彻底退出 Isola 并同步停止 sing-box。".into())
+            } else {
+                None
+            };
+
+            Ok(ActionFeedback {
+                ok,
+                message,
+                detail,
+            })
+        }
+        Err(err) => {
+            // Roll back persisted settings on hard failure (e.g. sing-box not installed yet).
+            if let Ok(mut guard) = mgr.app_state.lock() {
+                guard.persistence = prev.clone();
+                guard.auto_start_engine = prev.singbox_autostart;
+                let _ = save_state(&guard);
+            }
+            crate::window_mgmt::sync_quit_menu_labels(&app, prev.keep_app_in_background);
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
+pub fn quit_app(app: AppHandle) {
+    app.exit(0);
 }
 
 #[tauri::command]

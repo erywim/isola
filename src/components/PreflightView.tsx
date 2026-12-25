@@ -67,13 +67,15 @@ export const PreflightView: React.FC<Props> = React.memo(({
   const pollRefreshRef = useRef(onPollRefresh ?? onRefresh);
   pollRefreshRef.current = onPollRefresh ?? onRefresh;
 
+  const brokerEnabledInSettings = state?.persistence?.browserBrokerEnabled ?? true;
+  const singboxAutostartInSettings = state?.persistence?.singboxAutostart ?? true;
   const waiting = Boolean(
     preflight &&
       (!preflight.pfGuard?.active ||
         (Boolean(preflight.clashGuard?.vergeDetected) && !preflight.clashGuard?.effective) ||
-        !preflight.browserBrokerLoaded ||
+        (brokerEnabledInSettings && !preflight.browserBrokerLoaded) ||
         !preflight.claudeCliInstalled ||
-        engine?.autostartDisabledBySystem === true)
+        (singboxAutostartInSettings && engine?.autostartDisabledBySystem === true))
   );
 
   useEffect(() => {
@@ -162,7 +164,7 @@ export const PreflightView: React.FC<Props> = React.memo(({
   const pfOk = Boolean(preflight?.pfGuard?.active);
   const clashVergeDetected = Boolean(preflight?.clashGuard?.vergeDetected);
   const clashOk = !clashVergeDetected || Boolean(preflight?.clashGuard?.effective);
-  const brokerOk = Boolean(preflight?.browserBrokerLoaded);
+  const brokerOk = Boolean(preflight?.browserBrokerLoaded || !brokerEnabledInSettings);
   const sbSandboxOk = Boolean(preflight?.singboxSandboxActive);
   const step2Done = Boolean(pfOk && clashOk && brokerOk && (!engine?.running || sbSandboxOk));
   const step3Done = Boolean(
@@ -558,8 +560,19 @@ export const PreflightView: React.FC<Props> = React.memo(({
                 {/* 2d. Browser broker */}
                 <div className="py-2 flex items-center justify-between gap-3">
                   <span className="text-[#424245]">沙箱外浏览器中转 (LaunchAgent)</span>
-                  {brokerOk ? (
+                  {preflight?.browserBrokerLoaded ? (
                     <span className="text-emerald-700 shrink-0">已加载</span>
+                  ) : !brokerEnabledInSettings ? (
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="text-[#86868b]">已在设置中关闭</span>
+                      <button
+                        onClick={() => handleAction("ensure_browser_broker")}
+                        disabled={busyId !== null}
+                        className="btn-press px-2 py-0.5 rounded-md bg-black/[0.04] hover:bg-black/[0.08] text-[11.5px] text-[#515154] disabled:opacity-50"
+                      >
+                        重新开启
+                      </button>
+                    </div>
                   ) : (
                     <button
                       onClick={() => handleAction("ensure_browser_broker")}
@@ -706,7 +719,18 @@ export const PreflightView: React.FC<Props> = React.memo(({
                 {/* 3g. Boot autostart & background persistence */}
                 <div className="py-2 flex items-center justify-between gap-3">
                   <span className="text-[#424245]">sing-box 开机自启与后台常驻</span>
-                  {engine?.autostartDisabledBySystem ? (
+                  {!singboxAutostartInSettings && !engine?.autostartLoaded ? (
+                    <div className="flex items-center gap-2">
+                      <span className="text-[#86868b]">已在设置中关闭</span>
+                      <button
+                        onClick={() => handleAction("enable_autostart")}
+                        disabled={busyId !== null}
+                        className="btn-press px-2 py-0.5 rounded-md bg-black/[0.04] hover:bg-black/[0.08] text-[11.5px] text-[#515154]"
+                      >
+                        重新开启
+                      </button>
+                    </div>
+                  ) : engine?.autostartDisabledBySystem ? (
                     <button
                       onClick={() => handleAction("open_login_items_settings")}
                       disabled={busyId !== null}

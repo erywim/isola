@@ -56,8 +56,8 @@ use crate::traffic::{
     build_loopback_stats_client, TrafficResetScope, TrafficSnapshot, TrafficTracker,
 };
 use crate::window_mgmt::{
-    build_app_menu, hide_all_windows, restart_app_inner, show_and_focus_main_window,
-    watchdog_tick, MENU_HIDE_KEEP_ID,
+    build_app_menu, hide_all_windows, is_keep_app_in_background, quit_menu_label,
+    restart_app_inner, show_and_focus_main_window, watchdog_tick, MENU_HIDE_KEEP_ID,
 };
 
 #[derive(Default)]
@@ -93,6 +93,12 @@ pub struct ManagedState {
     pub pending_notification_target: Mutex<Option<NotificationClickTarget>>,
     /// Live health summary line inside the macOS menu bar tray menu.
     pub tray_status_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    /// Tray menu quit/hide item whose label reflects `persistence.keep_app_in_background`.
+    pub tray_quit_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    /// App menu Cmd+Q item whose label reflects `persistence.keep_app_in_background`.
+    pub app_quit_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    /// Set during in-app restart so `RunEvent::Exit` leaves sing-box running across relaunch.
+    pub is_restarting: AtomicBool,
     /// Tracks whether the initially hidden main window has been revealed after first paint.
     pub main_window_revealed: AtomicBool,
 }
@@ -863,6 +869,9 @@ pub fn run() {
         last_clash_auto_failover: Mutex::new(None),
         pending_notification_target: Mutex::new(None),
         tray_status_item: Mutex::new(None),
+        tray_quit_item: Mutex::new(None),
+        app_quit_item: Mutex::new(None),
+        is_restarting: AtomicBool::new(false),
         main_window_revealed: AtomicBool::new(false),
     };
 
@@ -871,7 +880,11 @@ pub fn run() {
         .menu(build_app_menu)
         .on_menu_event(|app_handle, event| {
             if event.id.as_ref() == MENU_HIDE_KEEP_ID {
-                hide_all_windows(app_handle);
+                if is_keep_app_in_background(app_handle) {
+                    hide_all_windows(app_handle);
+                } else {
+                    app_handle.exit(0);
+                }
             }
         })
         .setup(move |app| {
@@ -979,8 +992,8 @@ pub fn run() {
                     }
                 });
             }
-            // If LaunchAgent plist exists & system allows it, ensure LaunchAgent + sing-box are online
-            // on a background thread so `.setup()` never blocks the UI thread or delays first paint.
+            // If sing-box autostart is enabled and its LaunchAgent plist exists & system allows it,
+            // ensure LaunchAgent + sing-box are online on a background thread so `.setup()` never blocks UI.
             {
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {
@@ -989,11 +1002,13 @@ pub fn run() {
                         let mgr = handle.state::<ManagedState>();
                         let snapshot = mgr.app_state.lock().ok().map(|g| g.clone());
                         if let Some(st) = snapshot {
-                            let eng = mgr.singbox.status(&st);
-                            if !eng.autostart_loaded || !eng.running || !eng.config_in_sync {
-                                if let Ok(updated) = mgr.singbox.start_or_reload(&st) {
-                                    update_tray_health_indicator(&handle, &updated);
-                                    let _ = handle.emit("proxy-health-updated", &updated);
+                            if st.persistence.singbox_autostart {
+                                let eng = mgr.singbox.status(&st);
+                                if !eng.autostart_loaded || !eng.running || !eng.config_in_sync {
+                                    if let Ok(updated) = mgr.singbox.start_or_reload(&st) {
+                                        update_tray_health_indicator(&handle, &updated);
+                                        let _ = handle.emit("proxy-health-updated", &updated);
+                                    }
                                 }
                             }
                         }
@@ -1019,13 +1034,17 @@ pub fn run() {
             let restart_item =
                 MenuItem::with_id(app, "restart", "重启 Isola", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
+            let keep_bg = is_keep_app_in_background(app.handle());
             let quit_item = MenuItem::with_id(
                 app,
                 "quit",
-                "隐藏界面（后台继续保护）",
+                quit_menu_label(keep_bg),
                 true,
                 None::<&str>,
             )?;
+            if let Ok(mut slot) = app.state::<ManagedState>().tray_quit_item.lock() {
+                *slot = Some(quit_item.clone());
+            }
             let menu = Menu::with_items(
                 app,
                 &[
@@ -1066,8 +1085,11 @@ pub fn run() {
                         restart_app_inner(app_handle, &mgr);
                     }
                     "quit" => {
-                        // User-approved: never exit, only hide, so the watchdog keeps running.
-                        hide_all_windows(app_handle);
+                        if is_keep_app_in_background(app_handle) {
+                            hide_all_windows(app_handle);
+                        } else {
+                            app_handle.exit(0);
+                        }
                     }
                     _ => {}
                 })
@@ -1097,7 +1119,12 @@ pub fn run() {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 if window.label() == "main" {
-                    hide_all_windows(window.app_handle());
+                    let app_handle = window.app_handle();
+                    if is_keep_app_in_background(app_handle) {
+                        hide_all_windows(app_handle);
+                    } else {
+                        app_handle.exit(0);
+                    }
                 } else {
                     let _ = window.hide();
                 }
@@ -1161,10 +1188,12 @@ pub fn run() {
             commands::accounts::cancel_magpie_signin,
             commands::accounts::terminate_magpie_binding_sessions,
             commands::accounts::set_singbox_autostart,
+            commands::accounts::update_persistence_settings,
             commands::accounts::open_macos_login_items,
             commands::accounts::open_macos_app_management,
             commands::accounts::reveal_app_in_finder,
             commands::accounts::restart_app,
+            commands::accounts::quit_app,
             commands::antigravity::get_service_accounts_runtime,
             commands::antigravity::create_service_account,
             commands::antigravity::update_service_account,
@@ -1205,7 +1234,10 @@ pub fn run() {
                 if !is_app_management_effective() {
                     return;
                 }
-                // Last window gone: keep running hidden (watchdog stays alive). Cmd+Q never gets here
+                if !is_keep_app_in_background(app_handle) {
+                    return;
+                }
+                // Keep running hidden (watchdog stays alive). Cmd+Q never gets here
                 // (it is our own menu item, see build_app_menu). Programmatic exits (restart,
                 // code Some) are not affected.
                 api.prevent_exit();
@@ -1214,9 +1246,19 @@ pub fn run() {
             tauri::RunEvent::Exit => {
                 let mgr = app_handle.state::<ManagedState>();
                 mgr.traffic.flush_now();
-                // Leave main sing-box running independently even after GUI exits
-                mgr.singbox.cleanup_inspector_only();
                 cleanup_all_hardware_slot_signin_sessions();
+                let restarting = mgr.is_restarting.load(Ordering::Acquire);
+                let keep_singbox = mgr
+                    .app_state
+                    .lock()
+                    .map(|g| g.persistence.singbox_autostart)
+                    .unwrap_or(true);
+                if !restarting && !keep_singbox {
+                    let _ = mgr.singbox.stop();
+                } else {
+                    // Leave main sing-box running independently even after GUI exits
+                    mgr.singbox.cleanup_inspector_only();
+                }
             }
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen { .. } => {
