@@ -241,6 +241,7 @@ pub(crate) fn show_and_focus_main_window(app: &AppHandle) {
     let _ = app.run_on_main_thread(move || {
         #[cfg(target_os = "macos")]
         {
+            let _ = handle.set_activation_policy(tauri::ActivationPolicy::Regular);
             let _ = handle.show();
             macos_activation::activate_app_foreground();
         }
@@ -266,12 +267,20 @@ pub(crate) fn hide_all_windows(app: &AppHandle) {
     std::thread::spawn(move || {
         singbox.cleanup_inspector_only();
     });
-    for (_, win) in app.windows() {
-        if win.is_fullscreen().unwrap_or(false) {
-            let _ = win.set_fullscreen(false);
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        for (_, win) in handle.windows() {
+            if win.is_fullscreen().unwrap_or(false) {
+                let _ = win.set_fullscreen(false);
+            }
+            let _ = win.hide();
         }
-        let _ = win.hide();
-    }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = handle.hide();
+            let _ = handle.set_activation_policy(tauri::ActivationPolicy::Accessory);
+        }
+    });
 }
 
 pub(crate) const MENU_HIDE_KEEP_ID: &str = "app-hide-keep";
