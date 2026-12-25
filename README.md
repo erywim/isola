@@ -50,7 +50,7 @@ Isola 为 **Claude Code**、**Antigravity** 及可选的 **Docker 硬件隔离�
 - **Claude Code 多账号并行**：为每个账号分配独立 `CLAUDE_CONFIG_DIR`、独立 macOS Keychain 凭据槽位、独立本地代理端口与隔离浏览器 Profile（或指纹浏览器链接模式）；支持 `claude-<别名>` 多开与默认 `claude` 垫片切换。
 - **Antigravity 分流沙箱护栏**：通过 `isola-ag-launch` 与受管 `~/.zshrc` 区块把 `agy` CLI 和桌面端 Language Server 锁定到所选独享节点，支持与 Clash Verge 共存及应用自更新后的自动接管/一键还原。
 - **Docker 硬件隔离槽（可选进阶）**：在独立 Linux 容器内封装独立硬件指纹、容器内 `sing-box`（严格 Fail-Closed）与隔离版 `claude`（经节点代理下载，不走本机直连），支持挂载到多账号网关。
-- **统一 IP 节点池**：支持导入/解析 `VMess` / `VLESS` / `Trojan` / `Shadowsocks` / `Hysteria2` / `SOCKS5` / `HTTP` 住宅代理，支持单节点开启 Clash 跳板链式转发、独立本地 SOCKS5 网关、IP 纯净度/延迟实测与内置隔离测速视图。
+- **统一 IP 节点池**：支持导入/解析 `VLESS` / `VMess` / `SOCKS5` / `HTTP` 住宅代理，支持单节点开启 Clash 跳板链式转发、独立本地 SOCKS5 网关、IP 纯净度/延迟实测与内置隔离测速视图。
 
 ### 3. 24/7 实时监控、自动切换与流量统计
 - **实时健康巡检与瞬时 Clash 故障切换**：后台每 30 秒通过真实代理链路心跳检测全部活跃端口与 Clash 跳板节点；当检测到 Clash 跳板下线或代理探测失败时，立即自动探测候选组并切换到健康节点（内置冷却防抖）。
@@ -82,12 +82,12 @@ flowchart TD
 
 ## 环境要求与可选集成
 
-- **操作系统**：macOS 13.0 (Ventura) 及以上（Apple Silicon 与 Intel 均支持；应用内隔离 WebView 代理检测需要 macOS 14.0+）。
+- **操作系统**：macOS 14.0 (Sonoma) 及以上（Apple Silicon 与 Intel 均支持，内嵌隔离 WebView 代理检测基于 macOS 14+ 原生 `Network.framework`）。
 - **开发依赖**（仅从源码编译需要）：
   - Xcode Command Line Tools (`xcode-select --install`)
-  - Rust toolchain (`stable`, `rustc` / `cargo`)
+  - Rust toolchain (`stable`, 1.82+，`rustc` / `cargo`)
   - Node.js 22+ 与 `pnpm`
-- **运行时内核 (`sing-box`)**：为遵循 MIT 协议与仓库轻量化，**本仓库不内嵌 `sing-box` 二进制文件**。首次启动 Isola 后，可在「环境引导」页一键从 [SagerNet 官方 Release](https://github.com/SagerNet/sing-box/releases) 下载对应架构的官方二进制并校验。
+- **运行时内核 (`sing-box`)**：为遵循 MIT 协议与仓库轻量化，**本仓库不内嵌 `sing-box` 二进制文件**。首次启动 Isola 后，可在启动引导遮罩或「环境引导」页一键从 [SagerNet 官方 Release](https://github.com/SagerNet/sing-box/releases) 下载对应架构的官方二进制并校验。
 
 ### 可选外部集成（均非强制）
 
@@ -121,7 +121,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib
 # 5. （可选）在本机运行需要真实环境的冒烟测试
 cargo test --manifest-path src-tauri/Cargo.toml --lib -- --ignored
 
-# 6. 构建 macOS .app 安装包（产物位于 src-tauri/target/release/bundle/macos/Isola.app）
+# 6. 构建 macOS .app 安装包（产物位于 src-tauri/target/release/bundle/macos/Isola.app；如需同时生成 .dmg 可追加 --bundles app,dmg）
 pnpm tauri build
 ```
 

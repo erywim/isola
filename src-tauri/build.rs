@@ -22,6 +22,12 @@ fn compile_macos_notifications() {
 
     println!("cargo:rerun-if-changed={}", src.display());
 
+    let deployment_target = std::env::var("MACOSX_DEPLOYMENT_TARGET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "14.0".to_string());
+
     let mut clang = Command::new("/usr/bin/clang");
     clang.args([
         "-c",
@@ -31,6 +37,7 @@ fn compile_macos_notifications() {
         "-Wextra",
         "-Werror=objc-method-access",
     ]);
+    clang.arg(format!("-mmacosx-version-min={deployment_target}"));
     if let Ok(arch) = std::env::var("CARGO_CFG_TARGET_ARCH") {
         let apple_arch = match arch.as_str() {
             "aarch64" => Some("arm64"),

@@ -4,9 +4,9 @@ Thank you for your interest in contributing to **Isola**! This guide covers loca
 
 ## Prerequisites
 
-- **macOS 13.0+** (Apple Silicon or Intel)
+- **macOS 14.0+** (Apple Silicon or Intel)
 - **Xcode Command Line Tools**: `xcode-select --install`
-- **Rust (`stable`)**: installed via [rustup](https://rustup.rs/)
+- **Rust (`stable`, 1.82+)**: installed via [rustup](https://rustup.rs/)
 - **Node.js 22+** and **pnpm** (`corepack enable`)
 
 ## Local Development Setup
@@ -18,7 +18,7 @@ pnpm install
 pnpm tauri dev
 ```
 
-Note: Isola intentionally does **not** bundle `sing-box` in the repository. In dev mode, use the **Preflight** tab to download the official `sing-box` binary into `~/Library/Application Support/ClaudeProxyHub/bin/sing-box`, or set `CLAUDE_HUB_HOME` to an isolated scratch directory when testing locally so you do not touch your personal configuration:
+Note: Isola intentionally does **not** bundle `sing-box` in the repository. On first launch, use the onboarding step (or **Preflight** tab) to download the official `sing-box` binary into `~/Library/Application Support/ClaudeProxyHub/bin/sing-box`. When setting `CLAUDE_HUB_HOME` to a scratch directory (e.g., `CLAUDE_HUB_HOME=/tmp/isola-dev pnpm tauri dev`), keep in mind that macOS LaunchAgents under `~/Library/LaunchAgents/` and `~/.local/bin/claude` are user-global and should not be enabled from a scratch directory if you also run a personal Isola install.
 
 ```bash
 CLAUDE_HUB_HOME=/tmp/isola-dev pnpm tauri dev

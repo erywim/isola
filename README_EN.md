@@ -50,7 +50,7 @@ Isola provides **one-account-per-dedicated-IP, fail-closed, zero-direct-leak** l
 - **Parallel Claude Code Accounts**: Assigns each account an isolated `CLAUDE_CONFIG_DIR`, separate macOS Keychain credential slot, dedicated loopback proxy port, and isolated Chrome profile (or fingerprint-browser copy-link mode), with `claude-<alias>` launchers and one-click default `claude` shim switching.
 - **Antigravity Split-Sandbox Guard**: Locks `agy` CLI and the desktop app's Language Server onto your selected dedicated node via `isola-ag-launch` and a managed `~/.zshrc` block, automatically surviving app self-updates and restoring original binaries cleanly when toggled off.
 - **Docker Hardware Isolation Slots (Optional)**: Packages an isolated hardware fingerprint, an in-container fail-closed `sing-box`, and a node-proxied Linux `claude` installation inside dedicated Docker containers.
-- **Unified IP Node Pool**: Imports and parses `VMess`, `VLESS`, `Trojan`, `Shadowsocks`, `Hysteria2`, `SOCKS5`, and `HTTP` residential proxies; supports optional Clash detour chaining, standalone local SOCKS5 gateways, IP purity/latency probing, and an embedded proxy-isolated checker view.
+- **Unified IP Node Pool**: Imports and parses `VLESS`, `VMess`, `SOCKS5`, and `HTTP` residential proxies; supports optional Clash detour chaining, standalone local SOCKS5 gateways, IP purity/latency probing, and an embedded proxy-isolated checker view.
 
 ### 3. 24/7 Health Monitoring, Auto-Failover & Traffic Analytics
 - **Live Health Sweep & Instant Clash Detour Failover**: Probes every active port and Clash detour every 30 seconds over real proxy paths. When a Clash detour node goes offline or fails live checks, Isola immediately probes healthy candidates in the detour group and fails over automatically with anti-flapping cooldown.
@@ -82,12 +82,12 @@ flowchart TD
 
 ## Requirements & Optional Integrations
 
-- **OS**: macOS 13.0 (Ventura) or later (Apple Silicon & Intel; embedded proxy-isolated WebView checkers require macOS 14.0+).
+- **OS**: macOS 14.0 (Sonoma) or later (Apple Silicon & Intel; embedded proxy-isolated WebView checkers require macOS 14+ `Network.framework`).
 - **Build Toolchain** (when building from source):
   - Xcode Command Line Tools (`xcode-select --install`)
-  - Rust (`stable`)
+  - Rust (`stable`, 1.82+)
   - Node.js 22+ and `pnpm`
-- **Runtime Proxy Core (`sing-box`)**: To keep this MIT repository clean and lightweight, **`sing-box` binaries are not bundled in the repository or app bundle**. On first launch, use the **Preflight** view to download and verify the official architecture-matched binary directly from [SagerNet GitHub Releases](https://github.com/SagerNet/sing-box/releases).
+- **Runtime Proxy Core (`sing-box`)**: To keep this MIT repository clean and lightweight, **`sing-box` binaries are not bundled in the repository or app bundle**. On first launch, use the onboarding overlay or **Preflight** view to download and verify the official architecture-matched binary directly from [SagerNet GitHub Releases](https://github.com/SagerNet/sing-box/releases).
 
 ### Optional External Tools
 
@@ -121,7 +121,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib
 # 5. (Optional) Run local host-dependent smoke tests
 cargo test --manifest-path src-tauri/Cargo.toml --lib -- --ignored
 
-# 6. Build macOS .app bundle (output: src-tauri/target/release/bundle/macos/Isola.app)
+# 6. Build macOS .app bundle (output: src-tauri/target/release/bundle/macos/Isola.app; pass --bundles app,dmg to also build a DMG)
 pnpm tauri build
 ```
 
