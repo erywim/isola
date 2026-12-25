@@ -11,6 +11,28 @@ Isola 为 **Claude Code**、**Antigravity** 及可选的 **Docker 硬件隔离�
 
 ---
 
+## 界面预览
+
+> 以下截图均由脱敏演示数据生成（使用 RFC 5737 文档保留 IP 段与示例账号，不含任何真实配置或个人信息）。
+
+### Claude 多账号隔离与 Docker 硬件隔离槽
+
+![Isola Claude 多账号隔离与硬件隔离槽](./docs/screenshots/claude-accounts.png)
+
+### IP 节点池与 90 天流量历史曲线
+
+![Isola IP 节点池与流量统计曲线](./docs/screenshots/nodes-traffic.png)
+
+| 多源并发 IP 纯净度与风险报告 | Antigravity 分流沙箱与多账号切换 |
+| :---: | :---: |
+| ![多源并发 IP 风险检测报告](./docs/screenshots/ip-risk-report.png) | ![Antigravity 分流配置与账号切换](./docs/screenshots/antigravity.png) |
+
+| 环境引导与 L1–L4 内核护栏 | 全链路安全体检与实时代理日志 |
+| :---: | :---: |
+| ![环境引导与 L1-L4 内核防泄露护栏](./docs/screenshots/preflight-guards.png) | ![全链路安全体检与实时代理日志](./docs/screenshots/diagnostics-logs.png) |
+
+---
+
 ## 核心特性
 
 ### 1. 多层 Fail-Closed 安全护栏（L1 – L4）

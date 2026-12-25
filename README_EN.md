@@ -11,6 +11,28 @@ Isola provides **one-account-per-dedicated-IP, fail-closed, zero-direct-leak** l
 
 ---
 
+## Screenshots
+
+> All screenshots below use synthetic demonstration data (RFC 5737 documentation IP ranges and placeholder accounts; no real user data is included).
+
+### Multi-Account Claude Isolation & Docker Hardware Slots
+
+![Isola Claude Accounts & Docker Hardware Isolation Slots](./docs/screenshots/claude-accounts.png)
+
+### Unified IP Node Pool & 90-Day Traffic Analytics
+
+![Isola Unified IP Node Pool & Traffic History Chart](./docs/screenshots/nodes-traffic.png)
+
+| Multi-Source IP Purity & Risk Report | Antigravity Split-Sandbox Routing |
+| :---: | :---: |
+| ![Multi-Source IP Purity Report](./docs/screenshots/ip-risk-report.png) | ![Antigravity Split-Sandbox & Account Switching](./docs/screenshots/antigravity.png) |
+
+| Preflight & L1–L4 Kernel Guards | Full-Chain Diagnostics & Live Proxy Logs |
+| :---: | :---: |
+| ![Preflight & L1-L4 Kernel Guards](./docs/screenshots/preflight-guards.png) | ![Full-Chain Diagnostics & Live sing-box Logs](./docs/screenshots/diagnostics-logs.png) |
+
+---
+
 ## Key Features
 
 ### 1. Multi-Layer Fail-Closed Guards (L1 – L4)
