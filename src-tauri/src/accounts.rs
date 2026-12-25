@@ -463,17 +463,22 @@ pub fn sync_runtime_scripts(state: &AppState) -> Result<(), String> {
         };
         let cfg_dir = acc.config_dir.clone().unwrap_or_default();
         let chrome_dir = acc.chrome_profile_dir.clone().unwrap_or_default();
-        let tz = acc
-            .timezone
-            .clone()
-            .or_else(|| {
-                acc.node_id
-                    .as_deref()
-                    .and_then(|nid| node_map.get(nid))
-                    .and_then(|n| n.last_probe.as_ref())
-                    .and_then(|p| p.timezone.clone())
-            })
-            .unwrap_or_else(|| "America/Los_Angeles".to_string());
+        // Only official accounts talk to Anthropic directly and need a node-matched timezone.
+        // Magpie frontend sessions never contact Anthropic directly (bound backends set MB_TZ).
+        let tz = if acc.kind == AccountKind::Official {
+            acc.timezone
+                .clone()
+                .or_else(|| {
+                    acc.node_id
+                        .as_deref()
+                        .and_then(|nid| node_map.get(nid))
+                        .and_then(|n| n.last_probe.as_ref())
+                        .and_then(|p| p.timezone.clone())
+                })
+                .unwrap_or_else(|| "America/Los_Angeles".to_string())
+        } else {
+            String::new()
+        };
 
         let split_str = port_str
             .parse::<u16>()
@@ -2428,6 +2433,98 @@ enforced_settings_file() {{
   printf '%s' "$f"
 }}
 
+# Build final claude CLI args in CLAUDE_ARGS, merging any caller-supplied --settings (e.g. from
+# Orca or Magpie) with our enforced per-port JSON so enforced `env` keys ALWAYS take precedence
+# while preserving caller flags (fastMode, statusLine, disableDeepLinkRegistration, etc.).
+# Without merging, a trailing `--settings {{...}}` from the caller overrides an earlier `--settings`.
+prepare_enforced_claude_args() {{
+  local enf="$1"
+  shift
+  local filtered=() caller_settings=() end_of_opts=0 a merged_json
+  while [[ $# -gt 0 ]]; do
+    a="$1"
+    shift
+    if [[ "$end_of_opts" == "1" ]]; then
+      filtered+=("$a")
+      continue
+    fi
+    if [[ "$a" == "--" ]]; then
+      end_of_opts=1
+      filtered+=("$a")
+    elif [[ "$a" == "--settings" && $# -gt 0 ]]; then
+      caller_settings+=("$1")
+      shift
+    elif [[ "$a" == --settings=* ]]; then
+      caller_settings+=("${{a#--settings=}}")
+    else
+      filtered+=("$a")
+    fi
+  done
+
+  if [[ "${{#caller_settings[@]}}" -eq 0 ]]; then
+    CLAUDE_ARGS=(--settings "$enf" ${{filtered[@]+"${{filtered[@]}}"}})
+    return 0
+  fi
+
+  merged_json="$(/usr/bin/perl -MJSON::PP -e '
+    use strict;
+    use warnings;
+    my $enf_path = shift @ARGV;
+    my $codec = JSON::PP->new->utf8;
+    my $read_file = sub {{
+      my ($p) = @_;
+      open my $fh, "<:raw", $p or return undef;
+      local $/;
+      my $data = <$fh>;
+      close $fh;
+      return $data;
+    }};
+    my $enf_raw = $read_file->($enf_path);
+    die "unreadable enforced settings\n" unless defined $enf_raw;
+    my $enf = eval {{ $codec->decode($enf_raw) }};
+    die "invalid enforced settings\n" if $@ || ref($enf) ne "HASH";
+
+    my %merged;
+    for my $raw (@ARGV) {{
+      my $s = $raw;
+      $s =~ s/\A\s+//;
+      my $json_bytes;
+      if ($s =~ /\A\{{/) {{
+        $json_bytes = $raw;
+      }} elsif (-f $raw && -r $raw) {{
+        $json_bytes = $read_file->($raw);
+      }}
+      next unless defined $json_bytes;
+      my $obj = eval {{ $codec->decode($json_bytes) }};
+      if ($@ || ref($obj) ne "HASH") {{
+        warn "[Isola] warning: ignoring malformed caller --settings\n";
+        next;
+      }}
+      for my $k (keys %$obj) {{
+        if ($k eq "env" && ref($obj->{{env}}) eq "HASH") {{
+          $merged{{env}} = {{}} unless ref($merged{{env}}) eq "HASH";
+          $merged{{env}}{{$_}} = $obj->{{env}}{{$_}} for keys %{{$obj->{{env}}}};
+        }} else {{
+          $merged{{$k}} = $obj->{{$k}};
+        }}
+      }}
+    }}
+    for my $k (keys %$enf) {{
+      if ($k eq "env" && ref($enf->{{env}}) eq "HASH") {{
+        $merged{{env}} = {{}} unless ref($merged{{env}}) eq "HASH";
+        $merged{{env}}{{$_}} = $enf->{{env}}{{$_}} for keys %{{$enf->{{env}}}};
+      }} else {{
+        $merged{{$k}} = $enf->{{$k}};
+      }}
+    }}
+    print $codec->canonical->encode(\%merged);
+  ' "$enf" "${{caller_settings[@]}}")" || {{
+    printf '已阻止启动：合并强制配置文件失败，请检查 %s。\n' "$enf" >&2
+    return 1
+  }}
+  CLAUDE_ARGS=(--settings "$merged_json" ${{filtered[@]+"${{filtered[@]}}"}})
+}}
+
 read_magpie_url() {{
   # plutil, not osascript: osascript is denied inside a sandbox (nested launches).
   /usr/bin/plutil -extract env.ANTHROPIC_BASE_URL raw -o - "$HOME/.claude/settings.json" 2>/dev/null || true
@@ -2538,10 +2635,11 @@ exec_magpie_bound_backend() {{
   mg_port="$(loopback_url_port "$mg_url")"
   [[ "$mg_url" == *"://localhost"* ]] && mg_dns=1
   enf="$(enforced_settings_file "$MB_PORT")" || exit 1
+  prepare_enforced_claude_args "$enf" "$@" || exit 1
   sb="$(build_sandbox_profile "$mg_dns" "$MB_PORT" "$mg_port")" || exit 1
   export CC_SANDBOX_PORT="$MB_PORT"
   unset CLAUDE_HUB_ACCOUNT CLAUDE_HUB_ACTIVE_ALIAS
-  exec /usr/bin/sandbox-exec -p "$sb" "$real_claude" --settings "$enf" "$@"
+  exec /usr/bin/sandbox-exec -p "$sb" "$real_claude" "${{CLAUDE_ARGS[@]}}"
 }}
 
 # ==============================================================================
@@ -2588,6 +2686,7 @@ if [[ -z "${{CLAUDE_HUB_ACCOUNT:-}}" ]]; then
       export NODE_USE_ENV_PROXY=1
       export GLOBAL_AGENT_HTTP_PROXY="$proxy" GLOBAL_AGENT_HTTPS_PROXY="$proxy"
       enf="$(enforced_settings_file "$SIGNIN_PORT")" || exit 1
+      prepare_enforced_claude_args "$enf" "$@" || exit 1
       sb="$(build_sandbox_profile 0 "$SIGNIN_PORT")" || exit 1
       mkdir -m 700 -p "$HUB_ROOT/runtime/pids/signin"
       printf '%s\n' "$$" > "$HUB_ROOT/runtime/pids/signin/$$.pid"
@@ -2599,10 +2698,10 @@ if [[ -z "${{CLAUDE_HUB_ACCOUNT:-}}" ]]; then
       if [[ "${{CC_SANDBOX_PORT:-}}" == "$SIGNIN_PORT" ]] \
         && ! /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true >/dev/null 2>&1 \
         && [[ "$(/usr/bin/nc -z -v -G 2 {canary_ip} {canary_port} 2>&1 || true)" == *"not permitted"* ]]; then
-        exec "$real_claude" --settings "$enf" "$@"
+        exec "$real_claude" "${{CLAUDE_ARGS[@]}}"
       fi
       export CC_SANDBOX_PORT="$SIGNIN_PORT"
-      exec /usr/bin/sandbox-exec -p "$sb" "$real_claude" --settings "$enf" "$@"
+      exec /usr/bin/sandbox-exec -p "$sb" "$real_claude" "${{CLAUDE_ARGS[@]}}"
     else
       if [[ ! "$dir_base" =~ ^[a-zA-Z0-9_-]+$ ]]; then
         printf '已阻止启动：非法 Magpie 账号目录名 "%s"。\n' "$dir_base" >&2
@@ -2737,12 +2836,12 @@ if [[ "$PROFILE_KIND" == "magpie" ]]; then
   fi
 
   # Pin the Magpie base URL (model traffic) and clear official OAuth/API overrides.
+  # Magpie frontend never contacts Anthropic directly (in-split-shell rejects Anthropic and real
+  # Anthropic calls run inside Magpie's isolated backend processes); preserve the host timezone
+  # and locale so local dev tools and tests are unaffected.
   unset CLAUDE_CONFIG_DIR ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_REFRESH_TOKEN
   unset CLAUDE_CODE_API_BASE_URL CLAUDE_CODE_CUSTOM_OAUTH_URL
   export ANTHROPIC_BASE_URL="$magpie_url"
-  export TZ="${{PROFILE_TZ:-America/Los_Angeles}}"
-  export LANG="en_US.UTF-8"
-  export LC_ALL="en_US.UTF-8"
   export BROWSER="$HUB_ROOT/bin/claude-hub-deny-browser"
   export PATH="$HUB_ROOT/runtime/magpie-open-shim:$PATH"
   export CC_SANDBOX_PORT="$magpie_port"
@@ -2755,14 +2854,19 @@ if [[ "$PROFILE_KIND" == "magpie" ]]; then
     export HTTP_PROXY="$proxy" HTTPS_PROXY="$proxy" ALL_PROXY="$proxy"
     export http_proxy="$proxy" https_proxy="$proxy" all_proxy="$proxy"
     export NODE_USE_ENV_PROXY=1
-    # ~/.claude/settings.json may name another proxy; flag settings outrank it.
+    # ~/.claude/settings.json may name another proxy; merged flag settings outrank it even when
+    # the caller (e.g. Orca) also passes its own --settings flag.
     enf="$(enforced_settings_file "$SPLIT_SHELL_PORT")" || exit 1
+    prepare_enforced_claude_args "$enf" "$@" || exit 1
     if already_confined; then
-      exec "$real_claude" --settings "$enf" "$@"
+      exec "$real_claude" "${{CLAUDE_ARGS[@]}}"
     fi
     deny="$(session_deny_ports "$magpie_port $SPLIT_SHELL_PORT ${{SPLIT_AG_PORT:-}}")"
     sb="$(build_session_profile "$deny")" || exit 1
-    run_confined "$sb" "$deny" "$real_claude" --settings "$enf" "$@"
+    # Magpie frontend has no Anthropic credentials or account port (bound backends keep strict
+    # build_sandbox_profile where container sockets remain denied); keep Docker/Podman usable.
+    sb+='(allow network-outbound (remote unix-socket (path-regex #"/[^/]*(docker|podman)[^/]*\.sock$")) (remote unix-socket (path-regex #"/\.(lima|colima|orbstack)/")))'
+    run_confined "$sb" "$deny" "$real_claude" "${{CLAUDE_ARGS[@]}}"
   fi
 
   # Engine not running: the Magpie gateway is the only reachable socket (tools are offline).
@@ -2835,7 +2939,7 @@ export CC_PROFILE_ALIAS="$PROFILE_ALIAS"
 export PATH="$HUB_ROOT/runtime/open-shim:$PATH"
 
 enf="$(enforced_settings_file "$split")" || exit 1
-extra_args=(--settings "$enf")
+extra_args=()
 # In $HOME, Claude Code would load ~/.claude/settings.json (Magpie's env: other port / gateway token)
 # as PROJECT settings. Restrict to this account's own user settings unless the caller chose sources.
 if [[ "$PWD" == "$HOME" ]]; then
@@ -2862,18 +2966,22 @@ if [[ "$PWD" == "$HOME" ]]; then
     extra_args+=(--setting-sources user)
   fi
 fi
+prepare_enforced_claude_args "$enf" "$@" || exit 1
+if [[ "${{#extra_args[@]}}" -gt 0 ]]; then
+  CLAUDE_ARGS=("${{extra_args[@]}}" "${{CLAUDE_ARGS[@]}}")
+fi
 export CC_SANDBOX_PORT="$split"
 # Keep CLAUDE_HUB_ACTIVE_ALIAS: the isolated shell-rc guard skips user proxy exports when it is set.
 export CLAUDE_HUB_ACTIVE_ALIAS="$PROFILE_ALIAS"
 unset CLAUDE_HUB_ACCOUNT
 
 if already_confined; then
-  exec "$real_claude" "${{extra_args[@]}}" "$@"
+  exec "$real_claude" "${{CLAUDE_ARGS[@]}}"
 fi
 mg_port="$(loopback_url_port "$(read_magpie_url)")"
 deny="$(session_deny_ports "$split ${{SPLIT_AG_PORT:-}}" "$mg_port")"
 sb="$(build_session_profile "$deny")" || exit 1
-run_confined "$sb" "$deny" "$real_claude" "${{extra_args[@]}}" "$@"
+run_confined "$sb" "$deny" "$real_claude" "${{CLAUDE_ARGS[@]}}"
 "#
     )
 }
@@ -3029,6 +3137,181 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_prepare_enforced_claude_args_merges_caller_settings_and_preserves_args() {
+        let tmp = std::env::temp_dir().join(format!("cph-merge-args-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let enf_path = tmp.join("port-22080.json");
+        fs::write(
+            &enf_path,
+            serde_json::to_vec_pretty(&enforced_settings_json(22080, true)).unwrap(),
+        )
+        .unwrap();
+        let caller_file = tmp.join("caller.json");
+        fs::write(
+            &caller_file,
+            r#"{"theme":"dark","env":{"HTTP_PROXY":"http://127.0.0.1:2082","CUSTOM_FROM_FILE":"yes"}}"#,
+        )
+        .unwrap();
+
+        let shim = render_claude_hub_shim_script(&shell_quote(&tmp.to_string_lossy()));
+        let start = shim
+            .find("prepare_enforced_claude_args() {")
+            .expect("prepare_enforced_claude_args present");
+        let end = start + shim[start..].find("\n}\n").expect("fn end") + 3;
+        let fn_body = &shim[start..end];
+
+        let run_case = |args: &[&str]| -> Vec<String> {
+            let script = format!(
+                "set -Eeuo pipefail\n{fn_body}\nprepare_enforced_claude_args \"$@\"\nfor x in \"${{CLAUDE_ARGS[@]}}\"; do printf '%s\\0' \"$x\"; done\n"
+            );
+            let out = Command::new("/bin/bash")
+                .arg("-c")
+                .arg(&script)
+                .arg("test-harness")
+                .arg(&enf_path)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "prepare_enforced_claude_args failed for {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let mut parts: Vec<String> = out
+                .stdout
+                .split(|b| *b == 0)
+                .map(|s| String::from_utf8(s.to_vec()).unwrap())
+                .collect();
+            assert_eq!(parts.pop(), Some(String::new()));
+            parts
+        };
+
+        // 1. Fast path (no caller --settings, empty args): no crash under macOS bash 3.2 `set -u`.
+        let empty = run_case(&[]);
+        assert_eq!(empty, vec!["--settings".to_string(), enf_path.to_string_lossy().to_string()]);
+
+        // 2. Orca-style trailing --settings: enforced env must survive alongside Orca flags.
+        let orca = run_case(&[
+            "--output-format",
+            "stream-json",
+            "--model=mosshub/deepseek-v4",
+            "--settings",
+            r#"{"fastMode":false,"precomputeCompactionEnabled":false}"#,
+        ]);
+        assert_eq!(orca[0], "--settings");
+        assert_eq!(&orca[2..], &["--output-format", "stream-json", "--model=mosshub/deepseek-v4"]);
+        let orca_json: Value = serde_json::from_str(&orca[1]).unwrap();
+        assert_eq!(orca_json["fastMode"], json!(false));
+        assert_eq!(orca_json["precomputeCompactionEnabled"], json!(false));
+        assert_eq!(orca_json["env"]["HTTP_PROXY"], json!("http://127.0.0.1:22080"));
+        assert_eq!(orca_json["env"]["HTTPS_PROXY"], json!("http://127.0.0.1:22080"));
+
+        // 3. Magpie backend style: preserves `--setting-sources ""`, caller env, statusLine, UTF-8,
+        //    while enforced proxy env overrides any conflicting caller proxy.
+        let magpie = run_case(&[
+            "--setting-sources",
+            "",
+            "--settings",
+            r#"{"disableDeepLinkRegistration":"disable","env":{"ANTHROPIC_DEFAULT_MODEL":"","HTTP_PROXY":"http://127.0.0.1:7897"},"statusLine":{"command":"中文路径","padding":0}}"#,
+            "--",
+            "--settings",
+            "literal-positional",
+        ]);
+        assert_eq!(magpie[0], "--settings");
+        assert_eq!(
+            &magpie[2..],
+            &["--setting-sources", "", "--", "--settings", "literal-positional"]
+        );
+        let magpie_json: Value = serde_json::from_str(&magpie[1]).unwrap();
+        assert_eq!(magpie_json["disableDeepLinkRegistration"], json!("disable"));
+        assert_eq!(magpie_json["statusLine"]["command"], json!("中文路径"));
+        assert_eq!(magpie_json["env"]["ANTHROPIC_DEFAULT_MODEL"], json!(""));
+        assert_eq!(magpie_json["env"]["HTTP_PROXY"], json!("http://127.0.0.1:22080"));
+
+        // 4. File path via --settings=<path> + malformed inline JSON: file merged, bad JSON ignored,
+        //    enforced proxy still wins.
+        let file_flag = format!("--settings={}", caller_file.display());
+        let mixed = run_case(&[&file_flag, "--settings", "{not-json"]);
+        assert_eq!(mixed.len(), 2);
+        let mixed_json: Value = serde_json::from_str(&mixed[1]).unwrap();
+        assert_eq!(mixed_json["theme"], json!("dark"));
+        assert_eq!(mixed_json["env"]["CUSTOM_FROM_FILE"], json!("yes"));
+        assert_eq!(mixed_json["env"]["HTTP_PROXY"], json!("http://127.0.0.1:22080"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_magpie_frontend_only_isolates_anthropic_not_host_tz_locale_or_docker() {
+        let shim = render_claude_hub_shim_script(&shell_quote("/tmp/cph-hub"));
+        let magpie_start = shim
+            .find("if [[ \"$PROFILE_KIND\" == \"magpie\" ]]; then")
+            .expect("magpie frontend branch");
+        let official_start = shim
+            .find("# Official isolated account mode:")
+            .expect("official branch");
+        let magpie_branch = &shim[magpie_start..official_start];
+        let backend_start = shim
+            .find("exec_magpie_bound_backend() {")
+            .expect("magpie backend fn");
+        let backend_end = shim
+            .find("# Magpie Unified `/model` Backend Interception")
+            .expect("backend end");
+        let backend_branch = &shim[backend_start..backend_end];
+        let official_branch = &shim[official_start..];
+
+        // Magpie frontend never contacts Anthropic directly: must NOT override TZ / LANG / LC_ALL,
+        // and MUST allow container Unix sockets on its split session profile.
+        assert!(!magpie_branch.contains("export TZ="), "Magpie frontend must preserve host TZ");
+        assert!(!magpie_branch.contains("export LANG="), "Magpie frontend must preserve host LANG");
+        assert!(!magpie_branch.contains("export LC_ALL="), "Magpie frontend must preserve host LC_ALL");
+        assert!(
+            magpie_branch.contains("(allow network-outbound (remote unix-socket (path-regex #\"/[^/]*(docker|podman)[^/]*\\.sock$\"))"),
+            "Magpie frontend split session must allow Docker/Podman sockets"
+        );
+        assert!(
+            magpie_branch.contains("prepare_enforced_claude_args"),
+            "Magpie frontend must merge caller --settings"
+        );
+
+        // Anthropic-exposed branches keep TZ/locale isolation, strict container deny, and merged --settings.
+        assert!(backend_branch.contains("export TZ="));
+        assert!(backend_branch.contains("prepare_enforced_claude_args"));
+        assert!(!backend_branch.contains("(docker|podman)"));
+        assert!(official_branch.contains("export TZ="));
+        assert!(official_branch.contains("prepare_enforced_claude_args"));
+        assert!(!official_branch.contains("(docker|podman)"));
+
+        // Verify the Magpie frontend SBPL profile with container allow compiles under sandbox-exec.
+        let sb_script = format!(
+            "set -Eeuo pipefail\nHOME=/Users/demo\nHUB_ROOT=/tmp/cph-hub\n{}\nsb=\"$(build_session_profile '2082 9222')\"\nsb+='(allow network-outbound (remote unix-socket (path-regex #\"/[^/]*(docker|podman)[^/]*\\.sock$\")) (remote unix-socket (path-regex #\"/\\.(lima|colima|orbstack)/\")))'\nprintf '%s' \"$sb\"\n",
+            sandbox_bash_functions(),
+        );
+        let out = Command::new("/bin/bash").arg("-c").arg(sb_script).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let prof = String::from_utf8_lossy(&out.stdout).to_string();
+        let deny_idx = prof
+            .find("(deny network-outbound (remote unix-socket (path-regex #\"/[^/]*(docker|podman)[^/]*\\.sock$\")))")
+            .expect("base deny present");
+        let allow_idx = prof
+            .find("(allow network-outbound (remote unix-socket (path-regex #\"/[^/]*(docker|podman)[^/]*\\.sock$\"))")
+            .expect("frontend allow present");
+        assert!(allow_idx > deny_idx, "last-match-wins allow must follow deny");
+        if Path::new("/usr/bin/sandbox-exec").exists() {
+            let check = Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &prof, "/usr/bin/true"])
+                .output()
+                .unwrap();
+            assert_ne!(
+                check.status.code(),
+                Some(65),
+                "SBPL syntax error: {}",
+                String::from_utf8_lossy(&check.stderr)
+            );
+        }
     }
 
     /// Extract a bash function from the generated shim and run it standalone.
