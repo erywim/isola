@@ -921,6 +921,10 @@ pub struct PreflightReport {
     pub singbox_sandbox_active: bool,
     #[serde(default)]
     pub singbox_sandbox_detail: String,
+    #[serde(default)]
+    pub notification_permission: String,
+    #[serde(default)]
+    pub notification_granted: bool,
 }
 
 /// L2 system pf guard (root LaunchDaemon) status, readable without privileges.

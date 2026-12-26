@@ -69,12 +69,15 @@ export const PreflightView: React.FC<Props> = React.memo(({
 
   const brokerEnabledInSettings = state?.persistence?.browserBrokerEnabled ?? true;
   const singboxAutostartInSettings = state?.persistence?.singboxAutostart ?? true;
+  const notifNotApp = preflight?.notificationPermission === "not_app_bundle";
+  const notifReady = Boolean(preflight?.notificationGranted || notifNotApp);
   const waiting = Boolean(
     preflight &&
       (!preflight.pfGuard?.active ||
         (Boolean(preflight.clashGuard?.vergeDetected) && !preflight.clashGuard?.effective) ||
         (brokerEnabledInSettings && !preflight.browserBrokerLoaded) ||
         !preflight.claudeCliInstalled ||
+        !notifReady ||
         (singboxAutostartInSettings && engine?.autostartDisabledBySystem === true))
   );
 
@@ -171,7 +174,8 @@ export const PreflightView: React.FC<Props> = React.memo(({
     preflight?.claudeCliInstalled &&
       preflight?.shellPathReady &&
       (preflight?.unguardedShellCount ?? 0) === 0 &&
-      preflight?.shimInstalled
+      preflight?.shimInstalled &&
+      notifReady
   );
 
   return (
@@ -758,6 +762,44 @@ export const PreflightView: React.FC<Props> = React.memo(({
                       {busyId === "enable_autostart" ? "开启中..." : "一键开启开机自启"}
                     </button>
                   )}
+                </div>
+
+                {/* 3h. System notification permission & interactive test */}
+                <div className="py-2 flex items-center justify-between gap-3">
+                  <span className="text-[#424245]">系统通知弹窗（Clash 异常一键换节点）</span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {notifNotApp ? (
+                      <span className="text-[#86868b]">打包后生效</span>
+                    ) : preflight?.notificationGranted ? (
+                      <span className="text-emerald-700">已允许</span>
+                    ) : (
+                      <button
+                        onClick={() =>
+                          handleAction(
+                            preflight?.notificationPermission === "denied"
+                              ? "open_notification_settings"
+                              : "request_notification_permission"
+                          )
+                        }
+                        disabled={busyId !== null}
+                        className="btn-press px-2.5 py-1 rounded-lg bg-[#0071e3] text-white text-[12px] font-medium disabled:opacity-40"
+                      >
+                        {busyId === "request_notification_permission" ||
+                        busyId === "open_notification_settings"
+                          ? "处理中..."
+                          : "开启权限"}
+                      </button>
+                    )}
+                    {!notifNotApp && (
+                      <button
+                        onClick={() => handleAction("send_test_notification")}
+                        disabled={busyId !== null}
+                        className="btn-press px-2.5 py-1 rounded-lg bg-black/[0.05] hover:bg-black/[0.09] text-[#424245] text-[12px] font-medium disabled:opacity-40"
+                      >
+                        {busyId === "send_test_notification" ? "发送中..." : "测试弹窗"}
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             )}

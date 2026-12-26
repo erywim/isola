@@ -38,9 +38,51 @@ pub struct NotificationClickTarget {
     pub recommended_proxy: Option<String>,
 }
 
+pub(crate) const CLASH_ALERT_CATEGORY: &str = "ISOLA_CLASH_ALERT";
+pub(crate) const ACTION_SWITCH_CLASH_NODE: &str = "ISOLA_SWITCH_CLASH_NODE";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationAuthStatus {
+    NotAppBundle,
+    NotDetermined,
+    Denied,
+    Authorized,
+    Provisional,
+    Unknown,
+}
+
+impl NotificationAuthStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotAppBundle => "not_app_bundle",
+            Self::NotDetermined => "not_determined",
+            Self::Denied => "denied",
+            Self::Authorized => "authorized",
+            Self::Provisional => "provisional",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn is_granted(self) -> bool {
+        matches!(self, Self::Authorized | Self::Provisional)
+    }
+
+    fn from_code(code: i32) -> Self {
+        match code {
+            0 => Self::NotAppBundle,
+            1 => Self::NotDetermined,
+            2 => Self::Denied,
+            3 => Self::Authorized,
+            4 => Self::Provisional,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 pub(crate) mod macos_notifications {
     use super::*;
     use std::ffi::{c_char, CStr, CString};
+    use std::process::Command;
 
     static NOTIFICATION_APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
     static NOTIFICATION_CLICK_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -48,14 +90,26 @@ pub(crate) mod macos_notifications {
     #[cfg(target_os = "macos")]
     extern "C" {
         fn isola_macos_notifications_init(
-            callback: extern "C" fn(*const c_char),
+            callback: extern "C" fn(*const c_char, *const c_char),
         ) -> std::ffi::c_int;
+        fn isola_macos_notifications_auth_status() -> std::ffi::c_int;
+        fn isola_macos_notifications_request_auth() -> std::ffi::c_int;
         fn isola_macos_notifications_post(
             identifier: *const c_char,
             title: *const c_char,
             subtitle: *const c_char,
             body: *const c_char,
             payload_json: *const c_char,
+            category_id: *const c_char,
+            urgent: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+        fn isola_macos_notifications_post_sync(
+            identifier: *const c_char,
+            title: *const c_char,
+            subtitle: *const c_char,
+            body: *const c_char,
+            payload_json: *const c_char,
+            category_id: *const c_char,
             urgent: std::ffi::c_int,
         ) -> std::ffi::c_int;
     }
@@ -89,8 +143,168 @@ pub(crate) mod macos_notifications {
         }
     }
 
+    fn execute_switch_clash_action(app: AppHandle, target: NotificationClickTarget) {
+        std::thread::spawn(move || {
+            let is_test = target.kind == "clash_test";
+            let preferred = target
+                .recommended_proxy
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            // Try preferred recommended proxy if it differs from current leaf; otherwise probe live
+            // and pick the fastest healthy alternative node in the active Clash selector group.
+            let switch_result: Result<(String, String, Option<String>), String> = (|| {
+                let current = crate::antigravity::inspect_clash_detour_health();
+                if !current.clash_running {
+                    return Err("未检测到运行中的 Clash Verge".to_string());
+                }
+                let current_leaf = current.leaf_proxy.clone().unwrap_or_default();
+                let use_preferred = preferred.filter(|p| *p != current_leaf.as_str());
+                if let Some(pref) = use_preferred {
+                    if let Ok(fb) = crate::antigravity::switch_clash_detour_to_healthy_node(Some(pref)) {
+                        return Ok((pref.to_string(), fb.message, fb.detail));
+                    }
+                }
+                let (_cd, plan_opt) = crate::antigravity::prepare_clash_detour_failover(true);
+                let plan = plan_opt.ok_or_else(|| {
+                    "未找到可切换的 Clash 代理组，请在 Clash Verge 中检查节点".to_string()
+                })?;
+                let old_leaf = if plan.original_leaf.is_empty() {
+                    plan.original_selection.clone()
+                } else {
+                    plan.original_leaf.clone()
+                };
+                for (cand, delay) in plan.candidates.iter().take(4) {
+                    if cand == &old_leaf {
+                        continue;
+                    }
+                    if let Ok(after) = crate::antigravity::select_clash_group_proxy(
+                        &plan.selector_group,
+                        cand,
+                        Some(&old_leaf),
+                    ) {
+                        if after.ok {
+                            let lat = delay
+                                .filter(|&d| d > 0)
+                                .map(|d| format!("（{d}ms）"))
+                                .unwrap_or_default();
+                            return Ok((
+                                cand.clone(),
+                                format!("已切换 Clash 节点至「{cand}」"),
+                                Some(format!("{old_leaf} → {cand}{lat}")),
+                            ));
+                        }
+                    }
+                }
+                Err("未找到可用的备用 Clash 节点，请检查 Clash 订阅或测速".to_string())
+            })();
+
+            match switch_result {
+                Ok((new_proxy, msg, detail)) => {
+                    if let Some(mgr) = app.try_state::<ManagedState>() {
+                        if let Ok(snapshot) = mgr.app_state.lock().map(|g| g.clone()) {
+                            mgr.singbox.mark_detour_nodes_recovered(&snapshot);
+                            let eng = mgr.singbox.status(&snapshot);
+                            let _ = app.emit("proxy-health-updated", &eng);
+                        }
+                        mgr.wake_health_monitor();
+                    }
+                    let _ = app.emit(
+                        "clash-auto-switched",
+                        &ClashAutoSwitchEvent {
+                            group: "Clash".to_string(),
+                            old_leaf: target.clash_leaf.unwrap_or_else(|| "原节点".to_string()),
+                            new_proxy: new_proxy.clone(),
+                            recovered_count: 1,
+                            node_id: target.node_id.clone().unwrap_or_default(),
+                            port: target.port.unwrap_or(0),
+                            label: "Clash 跳板".to_string(),
+                            latency_ms: None,
+                        },
+                    );
+                    send_health_notification(&HealthNotificationDispatch {
+                        identifier: "isola-clash-switch-result".to_string(),
+                        title: if is_test {
+                            format!("测试成功：已切换至「{new_proxy}」")
+                        } else {
+                            msg
+                        },
+                        subtitle: String::new(),
+                        body: detail.unwrap_or_else(|| format!("当前已切换至「{new_proxy}」")),
+                        target: NotificationClickTarget {
+                            nonce: 0,
+                            tab: "nodes".to_string(),
+                            target_id: target
+                                .node_id
+                                .as_deref()
+                                .map(|id| format!("node:{id}"))
+                                .unwrap_or_else(|| "clash-detour-alert".to_string()),
+                            kind: "clash_switched".to_string(),
+                            node_id: target.node_id,
+                            port: target.port,
+                            clash_leaf: Some(new_proxy),
+                            recommended_proxy: None,
+                        },
+                        category: None,
+                        urgent: false,
+                    });
+                }
+                Err(err) => {
+                    if is_test {
+                        send_health_notification(&HealthNotificationDispatch {
+                            identifier: "isola-clash-switch-result".to_string(),
+                            title: "测试操作已响应".to_string(),
+                            subtitle: String::new(),
+                            body: format!("{err}；真实故障时将一键切换可用节点"),
+                            target: NotificationClickTarget {
+                                nonce: 0,
+                                tab: "preflight".to_string(),
+                                target_id: String::new(),
+                                kind: "generic".to_string(),
+                                node_id: None,
+                                port: None,
+                                clash_leaf: None,
+                                recommended_proxy: None,
+                            },
+                            category: None,
+                            urgent: false,
+                        });
+                    } else {
+                        send_health_notification(&HealthNotificationDispatch {
+                            identifier: "isola-clash-switch-result".to_string(),
+                            title: "更换 Clash 节点失败".to_string(),
+                            subtitle: String::new(),
+                            body: err,
+                            target: NotificationClickTarget {
+                                nonce: 0,
+                                tab: "nodes".to_string(),
+                                target_id: "clash-detour-alert".to_string(),
+                                kind: "clash_detour".to_string(),
+                                node_id: target.node_id,
+                                port: target.port,
+                                clash_leaf: target.clash_leaf,
+                                recommended_proxy: None,
+                            },
+                            category: None,
+                            urgent: true,
+                        });
+                        show_and_focus_main_window(&app);
+                    }
+                }
+            }
+        });
+    }
+
     #[cfg(target_os = "macos")]
-    extern "C" fn on_notification_clicked(payload_ptr: *const c_char) {
+    extern "C" fn on_notification_action(action_ptr: *const c_char, payload_ptr: *const c_char) {
+        let action_id = if action_ptr.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(action_ptr) }
+                .to_string_lossy()
+                .into_owned()
+        };
         let payload = if payload_ptr.is_null() {
             String::new()
         } else {
@@ -104,6 +318,10 @@ pub(crate) mod macos_notifications {
             };
             let mut target = parse_click_target(&payload);
             target.nonce = NOTIFICATION_CLICK_NONCE.fetch_add(1, Ordering::Relaxed);
+            if action_id == ACTION_SWITCH_CLASH_NODE {
+                execute_switch_clash_action(app.clone(), target);
+                return;
+            }
             if let Some(mgr) = app.try_state::<ManagedState>() {
                 if let Ok(mut pending) = mgr.pending_notification_target.lock() {
                     *pending = Some(target.clone());
@@ -118,12 +336,161 @@ pub(crate) mod macos_notifications {
         let _ = NOTIFICATION_APP_HANDLE.set(app);
         #[cfg(target_os = "macos")]
         {
-            let ready = unsafe { isola_macos_notifications_init(on_notification_clicked) };
+            let ready = unsafe { isola_macos_notifications_init(on_notification_action) };
             if ready == 0 {
                 eprintln!(
                     "[Isola] 当前为非 .app 打包运行环境，已跳过 UNUserNotificationCenter 原生通知注册"
                 );
             }
+        }
+    }
+
+    pub fn auth_status() -> NotificationAuthStatus {
+        #[cfg(target_os = "macos")]
+        {
+            NotificationAuthStatus::from_code(unsafe { isola_macos_notifications_auth_status() })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            NotificationAuthStatus::Unknown
+        }
+    }
+
+    pub fn open_settings() -> Result<crate::models::ActionFeedback, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let deep_link = format!(
+                "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id={}",
+                crate::guard_spec::APP_BUNDLE_ID
+            );
+            let opened = Command::new("/usr/bin/open")
+                .arg(&deep_link)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !opened {
+                let _ = Command::new("/usr/bin/open")
+                    .arg("x-apple.systempreferences:com.apple.Notifications-Settings.extension")
+                    .spawn();
+            }
+        }
+        Ok(crate::models::ActionFeedback {
+            ok: true,
+            message: "已打开 Isola 通知设置".into(),
+            detail: Some("请开启「允许通知」（建议横幅或提醒样式）".into()),
+        })
+    }
+
+    pub fn request_auth_or_open_settings() -> Result<crate::models::ActionFeedback, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let before = auth_status();
+            match before {
+                NotificationAuthStatus::Authorized | NotificationAuthStatus::Provisional => {
+                    return Ok(crate::models::ActionFeedback {
+                        ok: true,
+                        message: "系统通知权限已开启".into(),
+                        detail: None,
+                    });
+                }
+                NotificationAuthStatus::NotAppBundle => {
+                    return Ok(crate::models::ActionFeedback {
+                        ok: false,
+                        message: "开发模式不支持原生通知权限".into(),
+                        detail: Some("请使用打包后的 Isola.app 测试系统弹窗".into()),
+                    });
+                }
+                NotificationAuthStatus::Denied => {
+                    return open_settings();
+                }
+                NotificationAuthStatus::NotDetermined | NotificationAuthStatus::Unknown => {
+                    let after = NotificationAuthStatus::from_code(unsafe {
+                        isola_macos_notifications_request_auth()
+                    });
+                    if after.is_granted() {
+                        return Ok(crate::models::ActionFeedback {
+                            ok: true,
+                            message: "已获取系统通知权限".into(),
+                            detail: None,
+                        });
+                    }
+                    let _ = open_settings();
+                    return Ok(crate::models::ActionFeedback {
+                        ok: false,
+                        message: "尚未允许系统通知，已打开系统设置".into(),
+                        detail: Some("请在通知列表中开启 Isola".into()),
+                    });
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(crate::models::ActionFeedback {
+                ok: false,
+                message: "当前平台不支持 macOS 原生通知".into(),
+                detail: None,
+            })
+        }
+    }
+
+    pub fn send_test_clash_notification() -> Result<crate::models::ActionFeedback, String> {
+        let clash = crate::antigravity::inspect_clash_detour_health();
+        let leaf = clash.leaf_proxy.as_deref().unwrap_or("当前节点");
+        let rec = clash.recommended_proxy.clone();
+        let dispatch = build_test_clash_notification(leaf, rec);
+
+        #[cfg(target_os = "macos")]
+        {
+            let payload_json =
+                serde_json::to_string(&dispatch.target).unwrap_or_else(|_| "{}".to_string());
+            let c_id = CString::new(dispatch.identifier.as_str()).map_err(|e| e.to_string())?;
+            let c_title = CString::new(dispatch.title.as_str()).map_err(|e| e.to_string())?;
+            let c_subtitle = CString::new(dispatch.subtitle.as_str()).map_err(|e| e.to_string())?;
+            let c_body = CString::new(dispatch.body.as_str()).map_err(|e| e.to_string())?;
+            let c_payload = CString::new(payload_json.as_str()).map_err(|e| e.to_string())?;
+            let c_cat = CString::new(dispatch.category.as_deref().unwrap_or(""))
+                .map_err(|e| e.to_string())?;
+            let code = unsafe {
+                isola_macos_notifications_post_sync(
+                    c_id.as_ptr(),
+                    c_title.as_ptr(),
+                    c_subtitle.as_ptr(),
+                    c_body.as_ptr(),
+                    c_payload.as_ptr(),
+                    c_cat.as_ptr(),
+                    1,
+                )
+            };
+            match code {
+                1 => Ok(crate::models::ActionFeedback {
+                    ok: true,
+                    message: "已弹出测试通知".into(),
+                    detail: Some("可在弹窗中点击「一键更换节点」测试操作".into()),
+                }),
+                0 => Ok(crate::models::ActionFeedback {
+                    ok: false,
+                    message: "开发模式无法弹出原生通知".into(),
+                    detail: Some("请运行打包后的 Isola.app 后再点击测试".into()),
+                }),
+                -2 => {
+                    let _ = open_settings();
+                    Ok(crate::models::ActionFeedback {
+                        ok: false,
+                        message: "系统通知权限未开启".into(),
+                        detail: Some("已打开系统设置，请允许 Isola 发送通知后重试".into()),
+                    })
+                }
+                _ => Err("发送系统测试通知失败".into()),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = dispatch;
+            Ok(crate::models::ActionFeedback {
+                ok: false,
+                message: "当前平台不支持 macOS 原生通知".into(),
+                detail: None,
+            })
         }
     }
 
@@ -147,6 +514,9 @@ pub(crate) mod macos_notifications {
             let Ok(c_payload) = CString::new(payload_json.as_str()) else {
                 return;
             };
+            let Ok(c_cat) = CString::new(dispatch.category.as_deref().unwrap_or("")) else {
+                return;
+            };
             let posted = unsafe {
                 isola_macos_notifications_post(
                     c_id.as_ptr(),
@@ -154,6 +524,7 @@ pub(crate) mod macos_notifications {
                     c_subtitle.as_ptr(),
                     c_body.as_ptr(),
                     c_payload.as_ptr(),
+                    c_cat.as_ptr(),
                     if dispatch.urgent { 1 } else { 0 },
                 )
             };
@@ -205,6 +576,34 @@ pub(crate) fn should_attempt_clash_auto_failover(
     }
 }
 
+pub(crate) fn build_test_clash_notification(
+    leaf: &str,
+    recommended_proxy: Option<String>,
+) -> HealthNotificationDispatch {
+    let body = match recommended_proxy.as_deref().filter(|s| !s.is_empty()) {
+        Some(rec) => format!("当前节点「{leaf}」测试告警，可点「一键更换节点」切换至「{rec}」"),
+        None => format!("当前节点「{leaf}」测试告警，可在弹窗中直接点「一键更换节点」"),
+    };
+    HealthNotificationDispatch {
+        identifier: format!("isola-clash-test-{}", chrono::Utc::now().timestamp_millis()),
+        title: "Clash 节点巡检异常（测试）".to_string(),
+        subtitle: "系统通知权限正常".to_string(),
+        body,
+        target: NotificationClickTarget {
+            nonce: 0,
+            tab: "nodes".to_string(),
+            target_id: "clash-detour-alert".to_string(),
+            kind: "clash_test".to_string(),
+            node_id: None,
+            port: None,
+            clash_leaf: Some(leaf.to_string()),
+            recommended_proxy,
+        },
+        category: Some(CLASH_ALERT_CATEGORY.to_string()),
+        urgent: true,
+    }
+}
+
 pub(crate) fn build_clash_auto_switched_notification(ev: &ClashAutoSwitchEvent) -> HealthNotificationDispatch {
     let subtitle = if ev.recovered_count <= 1 {
         format!(
@@ -226,7 +625,7 @@ pub(crate) fn build_clash_auto_switched_notification(ev: &ClashAutoSwitchEvent) 
         title: format!("已自动切换 Clash 节点至「{}」", ev.new_proxy),
         subtitle,
         body: format!(
-            "代理组 {}：{} → {}{}，点击查看节点详情",
+            "代理组 {}：{} → {}{}，点击查看或一键更换节点",
             ev.group, ev.old_leaf, ev.new_proxy, lat
         ),
         target: NotificationClickTarget {
@@ -239,6 +638,7 @@ pub(crate) fn build_clash_auto_switched_notification(ev: &ClashAutoSwitchEvent) 
             clash_leaf: Some(ev.new_proxy.clone()),
             recommended_proxy: None,
         },
+        category: Some(CLASH_ALERT_CATEGORY.to_string()),
         urgent: false,
     }
 }
@@ -250,6 +650,7 @@ pub(crate) struct HealthNotificationDispatch {
     subtitle: String,
     body: String,
     target: NotificationClickTarget,
+    category: Option<String>,
     urgent: bool,
 }
 
@@ -331,9 +732,12 @@ pub(crate) fn plan_health_notifications(
                     clash_failures.len()
                 )
             };
-            let body = first.detail.clone().unwrap_or_else(|| {
-                "Clash 跳板离线，所有启用 Clash 握手的节点暂时无法连通".to_string()
-            });
+            let body = match recommended {
+                Some(rec) => format!("可点「一键更换节点」切换至「{rec}」"),
+                None => first.detail.clone().unwrap_or_else(|| {
+                    "Clash 跳板离线，可点「一键更换节点」切换可用节点".to_string()
+                }),
+            };
             dispatches.push(HealthNotificationDispatch {
                 identifier: "isola-clash-detour".to_string(),
                 title,
@@ -349,6 +753,7 @@ pub(crate) fn plan_health_notifications(
                     clash_leaf: leaf.map(str::to_string),
                     recommended_proxy: recommended.map(str::to_string),
                 },
+                category: Some(CLASH_ALERT_CATEGORY.to_string()),
                 urgent: true,
             });
         }
@@ -401,6 +806,7 @@ pub(crate) fn plan_health_notifications(
                     clash_leaf: None,
                     recommended_proxy: None,
                 },
+                category: None,
                 urgent: false,
             });
         } else if clash_was_down && !entries.iter().any(|e| e.detour_enabled && !e.ok) {
@@ -486,6 +892,7 @@ pub(crate) fn plan_health_notifications(
                     clash_leaf: None,
                     recommended_proxy: None,
                 },
+                category: None,
                 urgent: false,
             });
         } else if !e.ok {
@@ -508,6 +915,7 @@ pub(crate) fn plan_health_notifications(
                     clash_leaf: None,
                     recommended_proxy: None,
                 },
+                category: e.detour_enabled.then(|| CLASH_ALERT_CATEGORY.to_string()),
                 urgent: true,
             });
         }
@@ -589,6 +997,7 @@ mod tests {
         assert_eq!(d1[0].target.tab, "nodes");
         assert_eq!(d1[0].target.target_id, "node:n1");
         assert_eq!(d1[0].target.kind, "clash_detour");
+        assert_eq!(d1[0].category.as_deref(), Some(CLASH_ALERT_CATEGORY));
         assert!(d1[0].urgent);
 
         // Next sweep 30s later does NOT spam duplicate alerts
@@ -692,6 +1101,13 @@ mod tests {
         assert_eq!(notif.target.tab, "nodes");
         assert_eq!(notif.target.target_id, "node:node-1");
         assert_eq!(notif.target.kind, "clash_switched");
+        assert_eq!(notif.category.as_deref(), Some(CLASH_ALERT_CATEGORY));
         assert!(!notif.urgent);
+
+        let test_notif = build_test_clash_notification("TW-07", Some("JP-01".into()));
+        assert_eq!(test_notif.target.kind, "clash_test");
+        assert_eq!(test_notif.category.as_deref(), Some(CLASH_ALERT_CATEGORY));
+        assert!(test_notif.body.contains("一键更换节点"));
+        assert!(test_notif.urgent);
     }
 }

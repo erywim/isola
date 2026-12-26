@@ -537,6 +537,15 @@ pub async fn execute_preflight_action(
             "stop_legacy_docker" => stop_legacy_docker_proxy(),
             "open_login_items_settings" => open_login_items_settings(),
             "open_app_management_settings" => open_app_management_settings(),
+            "request_notification_permission" => {
+                crate::notifications::macos_notifications::request_auth_or_open_settings()
+            }
+            "open_notification_settings" => {
+                crate::notifications::macos_notifications::open_settings()
+            }
+            "send_test_notification" => {
+                crate::notifications::macos_notifications::send_test_clash_notification()
+            }
             "reveal_app_in_finder" => reveal_current_app_in_finder(),
             "install_pf_guard" | "repair_pf_guard" => install_pf_guard(),
             "uninstall_pf_guard" => uninstall_pf_guard(),

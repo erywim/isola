@@ -586,6 +586,8 @@ export interface PreflightReport {
   browserBrokerLoaded: boolean;
   singboxSandboxActive: boolean;
   singboxSandboxDetail: string;
+  notificationPermission?: string;
+  notificationGranted?: boolean;
 }
 
 export interface DiagnosticCheck {

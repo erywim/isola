@@ -1074,6 +1074,62 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
         });
     }
 
+    // 13. macOS System Notification permission (for actionable Clash failover alerts)
+    let notif_auth = crate::notifications::macos_notifications::auth_status();
+    let notification_granted = notif_auth.is_granted();
+    let notification_permission = notif_auth.as_str().to_string();
+    match notif_auth {
+        crate::notifications::NotificationAuthStatus::Authorized
+        | crate::notifications::NotificationAuthStatus::Provisional => {
+            items.push(PreflightItem {
+                id: "notifications".into(),
+                title: "13. macOS 系统通知弹窗权限".into(),
+                status: CheckStatus::Ok,
+                detail: "已开启，Clash 节点巡检异常时可弹出可操作弹窗一键换节点。".into(),
+                action_id: Some("send_test_notification".into()),
+                action_label: Some("测试弹窗".into()),
+                secondary_action_id: Some("open_notification_settings".into()),
+                secondary_action_label: Some("通知设置".into()),
+            });
+        }
+        crate::notifications::NotificationAuthStatus::NotAppBundle => {
+            items.push(PreflightItem {
+                id: "notifications".into(),
+                title: "13. macOS 系统通知弹窗权限".into(),
+                status: CheckStatus::Warning,
+                detail: "开发模式不支持原生通知，打包 Isola.app 后生效。".into(),
+                action_id: None,
+                action_label: None,
+                secondary_action_id: None,
+                secondary_action_label: None,
+            });
+        }
+        crate::notifications::NotificationAuthStatus::Denied => {
+            items.push(PreflightItem {
+                id: "notifications".into(),
+                title: "13. macOS 系统通知弹窗权限".into(),
+                status: CheckStatus::Missing,
+                detail: "系统通知权限已关闭，巡检发现 Clash 节点异常时无法弹出告警。".into(),
+                action_id: Some("open_notification_settings".into()),
+                action_label: Some("开启通知权限".into()),
+                secondary_action_id: Some("send_test_notification".into()),
+                secondary_action_label: Some("测试弹窗".into()),
+            });
+        }
+        _ => {
+            items.push(PreflightItem {
+                id: "notifications".into(),
+                title: "13. macOS 系统通知弹窗权限".into(),
+                status: CheckStatus::Missing,
+                detail: "尚未开启系统通知，允许后可在 Clash 节点异常时弹出弹窗一键换节点。".into(),
+                action_id: Some("request_notification_permission".into()),
+                action_label: Some("开启通知权限".into()),
+                secondary_action_id: Some("send_test_notification".into()),
+                secondary_action_label: Some("测试弹窗".into()),
+            });
+        }
+    }
+
     // Extra risk detectors (warnings, never block all_critical_ready)
     items.extend(build_extra_risk_items(magpie_base_url.as_deref()));
 
@@ -1142,6 +1198,8 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
         browser_broker_loaded,
         singbox_sandbox_active,
         singbox_sandbox_detail,
+        notification_permission,
+        notification_granted,
     }
 }
 
