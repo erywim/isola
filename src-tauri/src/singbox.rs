@@ -3180,6 +3180,16 @@ impl SingboxManager {
     /// Spawn a temporary fail-closed single-node sing-box proxy for opening ip.net.coffee/claude/
     /// in a disposable isolated Chrome window when the node isn't bound to a running engine port.
     pub fn spawn_inspector_proxy(&self, node: &ProxyNode) -> Result<(u16, u32, PathBuf), String> {
+        self.spawn_inspector_proxy_with_log(node, None)
+    }
+
+    /// Same as `spawn_inspector_proxy`, optionally capturing sing-box stderr (`ERROR`/`WARN`
+    /// connection diagnostics) into a 0o600 log file owned by the caller.
+    pub fn spawn_inspector_proxy_with_log(
+        &self,
+        node: &ProxyNode,
+        stderr_log: Option<&Path>,
+    ) -> Result<(u16, u32, PathBuf), String> {
         ensure_hub_dirs()?;
         let bin = find_singbox_binary()
             .ok_or_else(|| "尚未安装内置 sing-box，请先在「环境引导」中一键安装。".to_string())?;
@@ -3200,6 +3210,23 @@ impl SingboxManager {
             return Err(err);
         }
 
+        let stderr_cfg = match stderr_log {
+            Some(p) => {
+                let f = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(p)
+                    .map_err(|e| {
+                        let _ = fs::remove_file(&tmp_cfg);
+                        format!("创建临时 sing-box 日志文件失败: {e}")
+                    })?;
+                Stdio::from(f)
+            }
+            None => Stdio::null(),
+        };
+
         let sb_profile = build_singbox_sandbox_profile(&cfg);
         let mut child = Command::new(SANDBOX_EXEC_BIN)
             .args(["-p", &sb_profile])
@@ -3207,7 +3234,7 @@ impl SingboxManager {
             .args(["run", "-c"])
             .arg(&tmp_cfg)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(stderr_cfg)
             .spawn()
             .map_err(|e| {
                 let _ = fs::remove_file(&tmp_cfg);
@@ -3220,7 +3247,14 @@ impl SingboxManager {
         while Instant::now() < deadline {
             if let Ok(Some(st)) = child.try_wait() {
                 let _ = fs::remove_file(&tmp_cfg);
-                return Err(format!("临时检测 sing-box 异常退出 ({st})"));
+                let tail = stderr_log
+                    .and_then(|p| fs::read_to_string(p).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                return match tail {
+                    Some(t) => Err(format!("临时检测 sing-box 异常退出 ({st}): {t}")),
+                    None => Err(format!("临时检测 sing-box 异常退出 ({st})")),
+                };
             }
             if std::net::TcpStream::connect_timeout(
                 &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
@@ -6117,6 +6151,42 @@ mod tests {
                 "import socket\ns=socket.socket()\ns.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('127.0.0.1', {listen_port})); s.close(); print('ALLOW')"
             )),
             "ALLOW"
+        );
+
+        // 5. All-detour mode (e.g. single residential SOCKS5 node via Clash): allows ONLY jump port, denies other localhost ports
+        let cfg_all_detour = json!({
+            "inbounds": [{ "type": "mixed", "tag": "probe-in", "listen": "127.0.0.1", "listen_port": listen_port }],
+            "outbounds": [
+                { "type": "socks", "tag": "upstream", "server": "9.142.39.195", "server_port": 7365, "version": "5", "detour": "upstream-jump" },
+                { "type": "http", "tag": "upstream-jump", "server": "127.0.0.1", "server_port": jump_port }
+            ],
+            "route": { "rules": [] }
+        });
+        let prof_detour = build_singbox_sandbox_profile(&cfg_all_detour);
+        let run_py_detour = |code: &str| -> String {
+            let out = Command::new(SANDBOX_EXEC_BIN)
+                .args(["-p", &prof_detour, "/usr/bin/python3", "-c", code])
+                .output()
+                .expect("sandbox-exec python3 all-detour");
+            assert!(
+                out.status.success(),
+                "python exited {:?}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert_eq!(
+            run_py_detour(&format!(
+                "import socket\ns=socket.create_connection(('127.0.0.1', {jump_port}), timeout=0.5); s.close(); print('ALLOW')"
+            )),
+            "ALLOW"
+        );
+        assert_eq!(
+            run_py_detour(&format!(
+                "import socket\ntry:\n  socket.create_connection(('127.0.0.1', {other_port}), timeout=0.5).close(); print('ALLOW')\nexcept PermissionError:\n  print('EPERM')"
+            )),
+            "EPERM"
         );
         drop((srv_direct_clash, srv_jump, srv_other));
     }

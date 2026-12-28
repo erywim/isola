@@ -2068,134 +2068,580 @@ fn pick_install_proxy_node(state: &AppState) -> Result<&crate::models::ProxyNode
     ))
 }
 
+/// Telemetry-blocking env vars safe to pass during `install.sh` / `claude install`.
+/// CRITICAL: Do NOT include `DISABLE_UPDATES`, `DISABLE_AUTOUPDATER`, or
+/// `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` here — `DISABLE_UPDATES=1` makes Anthropic's
+/// native `claude install` print "Updates are disabled by your administrator" and exit 0
+/// WITHOUT writing `~/.local/share/claude/versions/<ver>`! (Those stay enabled at runtime
+/// inside the launcher shim.)
+const INSTALL_TELEMETRY_DISABLE_ENV: &[(&str, &str)] = &[
+    ("DO_NOT_TRACK", "1"),
+    ("OTEL_SDK_DISABLED", "true"),
+    ("DISABLE_TELEMETRY", "1"),
+    ("DISABLE_ERROR_REPORTING", "1"),
+    ("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "1"),
+];
+
+/// Hardened `.curlrc` written into `CURL_HOME` during in-app Claude Code installation so every
+/// `curl` call inside Anthropic's `install.sh` (version, manifest, ~340 MB macOS binary)
+/// automatically retries transient residential-SOCKS5 / Clash-detour TLS resets (`curl (35)/(56)`).
+const INSTALL_CURLRC_CONTENT: &[u8] = b"\
+retry = 5
+retry-delay = 2
+retry-all-errors
+connect-timeout = 20
+keepalive-time = 15
+";
+
+fn format_install_proxy_route_note(
+    node: Option<&crate::models::ProxyNode>,
+    proxy_port: u16,
+    override_socks_fallback: bool,
+) -> String {
+    match node {
+        Some(n) if n.detour_enabled && n.detour_port != 0 => {
+            let proto_tag = if override_socks_fallback {
+                " [已自动改用 SOCKS5]"
+            } else {
+                ""
+            };
+            format!(
+                "住宅节点「{}」{}（经 Clash :{} → 本地隔离端口 {}）",
+                n.name, proto_tag, n.detour_port, proxy_port
+            )
+        }
+        Some(n) => format!("住宅节点「{}」（本地隔离端口 {}）", n.name, proxy_port),
+        None => format!("住宅节点代理 (http://127.0.0.1:{proxy_port})"),
+    }
+}
+
+fn redact_url_credentials_in_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(scheme_pos) = rest.find("://") {
+        let after_scheme = &rest[scheme_pos + 3..];
+        let token_end = after_scheme
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']'))
+            .unwrap_or(after_scheme.len());
+        let authority_and_path = &after_scheme[..token_end];
+        let authority_end = authority_and_path
+            .find('/')
+            .unwrap_or(authority_and_path.len());
+        let authority = &authority_and_path[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str(&rest[..scheme_pos + 3]);
+            out.push_str("***@");
+            out.push_str(&authority[at_pos + 1..]);
+            out.push_str(&authority_and_path[authority_end..]);
+            rest = &after_scheme[token_end..];
+        } else {
+            out.push_str(&rest[..scheme_pos + 3 + token_end]);
+            rest = &after_scheme[token_end..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Extract the most recent `ERROR`/`FATAL` (or `WARN`) line from an ephemeral `sing-box` stderr
+/// log so upstream Clash/SOCKS5 failures (`EOF`, `502`, auth errors) are surfaced instead of only
+/// curl's opaque `(35) Connection reset by peer`.
+fn extract_singbox_error_tail(log_path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(log_path).ok()?;
+    let picked = raw
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && (l.contains("ERROR") || l.contains("FATAL")))
+        .or_else(|| {
+            raw.lines()
+                .rev()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && l.contains("WARN"))
+        })?;
+    let trimmed = if let Some(idx) = picked.find("connection:") {
+        &picked[idx..]
+    } else if let Some(idx) = picked.find("ERROR") {
+        &picked[idx..]
+    } else if let Some(idx) = picked.find("FATAL") {
+        &picked[idx..]
+    } else {
+        picked
+    };
+    let clean = redact_url_credentials_in_line(trimmed);
+    let mut s: String = clean.chars().take(220).collect();
+    if clean.chars().count() > 220 {
+        s.push('…');
+    }
+    Some(s)
+}
+
+fn validate_downloaded_install_script(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("官方安装脚本内容为空".to_string());
+    }
+    let head_lower = trimmed
+        .chars()
+        .take(512)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if head_lower.starts_with("<!doctype") || head_lower.starts_with("<html") {
+        return Err(
+            "claude.ai 返回了 HTML 拦截页而非安装脚本（该出口 IP 可能被 Cloudflare 挑战或限流）"
+                .to_string(),
+        );
+    }
+    if !trimmed.starts_with("#!") {
+        return Err("下载到的内容不是有效的 Shell 安装脚本".to_string());
+    }
+    Ok(())
+}
+
+fn collect_cmd_output_snippet(o: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    stderr
+        .lines()
+        .chain(stdout.lines())
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// Fast fail-closed TLS check through the local `sing-box` proxy (zero Anthropic contact, safe for
+/// unprobed nodes) verifying the full `sing-box -> Clash detour -> residential SOCKS5 -> TLS` chain.
+fn probe_install_proxy_tunnel(proxy: &str) -> Result<(), String> {
+    let out = Command::new("/usr/bin/curl")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .args([
+            "-q",
+            "--noproxy",
+            "",
+            "--proxy",
+            proxy,
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "15",
+            "--retry",
+            "1",
+            "--retry-delay",
+            "1",
+            "--retry-all-errors",
+            "-fsS",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            "https://www.gstatic.com/generate_204",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("启动连通性预检失败: {e}"))?;
+    let code: u16 = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    if out.status.success() && matches!(code, 200 | 204) {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .last()
+        .unwrap_or("")
+        .to_string();
+    if err.is_empty() {
+        Err(format!("HTTP {code}"))
+    } else {
+        Err(err)
+    }
+}
+
+/// Verify Clash detour mode & active leaf health upfront for a `detour_enabled` node before
+/// spawning/downloading, catching `Direct` mode immediately and auto-healing a dead Clash leaf.
+fn ensure_clash_detour_ready_for_install(
+    node: &crate::models::ProxyNode,
+) -> Result<Option<String>, String> {
+    if !node.detour_enabled || node.detour_port == 0 {
+        return Ok(None);
+    }
+    ensure_node_clash_detour_listening(node)?;
+    let cd = crate::antigravity::inspect_clash_detour_health();
+    if cd.checked && cd.mode.as_deref() == Some("direct") {
+        return Err(format!(
+            "节点「{}」已开启 Clash 跳板（:{}），但 Clash 当前处于「直连 (Direct)」模式，无法安全中转住宅代理（握手会被重置）。请先在 Clash Verge 切回「规则 (Rule)」模式后重试。",
+            node.name, node.detour_port
+        ));
+    }
+    if cd.checked && !cd.ok && cd.clash_running {
+        if let Ok(fb) = crate::antigravity::switch_clash_detour_to_healthy_node(None) {
+            std::thread::sleep(Duration::from_millis(150));
+            return Ok(Some(fb.message));
+        }
+    }
+    Ok(None)
+}
+
+/// Multi-level Clash detour failover for residential nodes when the active Clash airport leaf
+/// drops/resets residential SOCKS5 handshakes (even if Clash's own `gstatic` test looked alive).
+/// Restores the original Clash selection if no candidate fixes the residential tunnel.
+fn try_clash_failover_for_install(proxy: &str) -> Option<String> {
+    let (cd_live, Some(plan)) = crate::antigravity::prepare_clash_detour_failover(true) else {
+        return None;
+    };
+    let mut prev_leaf = if plan.original_leaf.is_empty() {
+        plan.original_selection.clone()
+    } else {
+        plan.original_leaf.clone()
+    };
+    let steps = plan.pick_steps_for_failover(4, 2);
+    for step in &steps {
+        let after = match crate::antigravity::select_clash_group_proxy(
+            &step.selector_group,
+            &step.proxy_name,
+            Some(&prev_leaf),
+        ) {
+            Ok(a) if a.ok => a,
+            _ => continue,
+        };
+        prev_leaf = after
+            .leaf_proxy
+            .clone()
+            .unwrap_or_else(|| step.proxy_name.clone());
+        std::thread::sleep(Duration::from_millis(150));
+        if probe_install_proxy_tunnel(proxy).is_ok() {
+            return Some(format!("已自动切换 Clash 跳板至「{}」", step.proxy_name));
+        }
+    }
+    // If Clash was originally healthy and no candidate repaired the residential tunnel, restore
+    // the user's original selector choices so we never leave Clash scrambled.
+    if cd_live.ok {
+        for (grp, orig) in plan.original_selections.iter().rev() {
+            let _ = crate::antigravity::select_clash_group_proxy(grp, orig, None);
+        }
+    }
+    None
+}
+
+fn format_install_failure_error(
+    via_note: &str,
+    phase: &str,
+    reason: &str,
+    detour_enabled: bool,
+    sb_log_path: Option<&Path>,
+) -> String {
+    let sb_hint = sb_log_path
+        .and_then(extract_singbox_error_tail)
+        .map(|e| format!("；底层代理日志：{e}"))
+        .unwrap_or_default();
+    let clash_hint = if detour_enabled {
+        let cd = crate::antigravity::inspect_clash_detour_health();
+        if cd.checked && cd.mode.as_deref() == Some("direct") {
+            "Clash 当前处于「直连 (Direct)」模式，请先在 Clash Verge 切回「规则 (Rule)」模式后重试。"
+                .to_string()
+        } else if let Some(ref leaf) = cd.leaf_proxy {
+            format!(
+                "请先在「IP 节点池」点击该节点「测速」，确认 Clash 处于「规则」模式且当前跳板节点「{leaf}」可稳定连通住宅代理后重试。"
+            )
+        } else {
+            "请先在「IP 节点池」点击该节点「测速」，并确认 Clash 处于「规则」模式且节点可用后重试。"
+                .to_string()
+        }
+    } else {
+        "请确认该节点可用（可在「IP 节点池」先点测速）后重试。".to_string()
+    };
+    format!("经{via_note}{phase}失败：{reason}{sb_hint}。{clash_hint}")
+}
+
 /// Hard-gated Claude Code installer: NEVER hits claude.ai directly or via shared Clash (7897/7890)!
 /// Runs directly in-app (no Terminal popup, no AppleScript, no shell-quoting bugs) via an active
 /// hub sing-box account port or an auto-spawned fail-closed, L4-sandboxed temporary sing-box
-/// proxy (guaranteed cleanup on exit). Re-mounts the global shim immediately if enabled.
+/// proxy (guaranteed cleanup on exit). Handles Clash-detour preflight/failover, HTTP->SOCKS5
+/// fallback, and curl retry resilience across the ~340 MB native binary download. Re-mounts the
+/// global shim immediately if enabled.
 pub fn install_claude_cli_in_terminal(
     state: &AppState,
     singbox: &SingboxManager,
 ) -> Result<ActionFeedback, String> {
     struct EphemeralInstallProxyGuard {
         ephemeral: Option<(u32, PathBuf)>,
+        registry: std::sync::Arc<Mutex<Vec<(u32, PathBuf)>>>,
         clean_dir: PathBuf,
+    }
+    impl EphemeralInstallProxyGuard {
+        fn replace_ephemeral(&mut self, next: (u32, PathBuf)) {
+            if let Some((old_pid, ref old_cfg)) = self.ephemeral.take() {
+                crate::singbox::terminate_inspector_process(old_pid, old_cfg);
+                if let Ok(mut list) = self.registry.lock() {
+                    list.retain(|(p, _)| *p != old_pid);
+                }
+            }
+            self.ephemeral = Some(next);
+        }
     }
     impl Drop for EphemeralInstallProxyGuard {
         fn drop(&mut self) {
             if let Some((pid, ref cfg)) = self.ephemeral {
                 crate::singbox::terminate_inspector_process(pid, cfg);
+                if let Ok(mut list) = self.registry.lock() {
+                    list.retain(|(p, _)| *p != pid);
+                }
             }
             let _ = fs::remove_dir_all(&self.clean_dir);
         }
     }
 
-    let (proxy, via_node_name, ephemeral) = if let Some(p) = detect_anthropic_proxy(state) {
-        (p, None, None)
-    } else {
-        let node = pick_install_proxy_node(state)?;
-        ensure_node_clash_detour_listening(node)?;
-        let (port, pid, tmp_cfg) = singbox.spawn_inspector_proxy(node)?;
-        (
-            format!("http://127.0.0.1:{port}"),
-            Some(node.name.clone()),
-            Some((pid, tmp_cfg)),
-        )
-    };
-
     // Everything the installer reads its config from must be a clean directory: install.sh's own
     // curl (~/.curlrc) and final `claude install` (`env` in ~/.claude/settings.json) would
     // otherwise override or bypass the residential node proxy.
     let clean_dir = hub_root().join("runtime").join("install-clean");
-    let _guard = EphemeralInstallProxyGuard {
-        ephemeral,
+    let mut guard = EphemeralInstallProxyGuard {
+        ephemeral: None,
+        registry: singbox.inspector_registry(),
         clean_dir: clean_dir.clone(),
     };
     let _ = fs::remove_dir_all(&clean_dir);
     fs::create_dir_all(&clean_dir).map_err(|e| format!("创建安装隔离目录失败: {e}"))?;
-    atomic_write(&clean_dir.join(".curlrc"), b"", 0o600)?;
+    atomic_write(&clean_dir.join(".curlrc"), INSTALL_CURLRC_CONTENT, 0o600)?;
 
-    let home = home_dir();
     let cache_dir = clean_dir.join("cache");
     let tmp_sub = clean_dir.join("tmp");
     fs::create_dir_all(&cache_dir).map_err(|e| format!("创建安装缓存目录失败: {e}"))?;
     fs::create_dir_all(&tmp_sub).map_err(|e| format!("创建安装临时目录失败: {e}"))?;
-    // Deliberately omit ~/.local/bin from PATH while install.sh runs so an already-mounted
-    // ~/.local/bin/claude shim can never be invoked before the real native binary is installed.
-    let path_env = "/usr/bin:/bin:/usr/sbin:/sbin";
+    let sb_log_path = clean_dir.join("singbox-install.log");
 
-    let mut cmd = Command::new("/bin/bash");
-    cmd.env_clear()
-        .current_dir(&clean_dir)
-        .env("HOME", &home)
-        .env("PATH", path_env)
-        .env("TMPDIR", &tmp_sub)
-        .env("XDG_CACHE_HOME", &cache_dir)
-        .env("CLAUDE_CODE_TMPDIR", &tmp_sub)
-        .env("CURL_HOME", &clean_dir)
-        .env("CLAUDE_CONFIG_DIR", &clean_dir)
-        .env("HTTP_PROXY", &proxy)
-        .env("HTTPS_PROXY", &proxy)
-        .env("ALL_PROXY", &proxy)
-        .env("http_proxy", &proxy)
-        .env("https_proxy", &proxy)
-        .env("all_proxy", &proxy)
-        .env("NODE_USE_ENV_PROXY", "1")
-        .env("GLOBAL_AGENT_HTTP_PROXY", &proxy)
-        .env("GLOBAL_AGENT_HTTPS_PROXY", &proxy)
-        .env("NO_PROXY", "localhost,127.0.0.1,::1,[::1]")
-        .env("no_proxy", "localhost,127.0.0.1,::1,[::1]")
-        .env("DO_NOT_TRACK", "1")
-        .env("OTEL_SDK_DISABLED", "true")
-        .env("DISABLE_TELEMETRY", "1")
-        .env("DISABLE_ERROR_REPORTING", "1")
-        .env("DISABLE_AUTOUPDATER", "1")
-        .env("DISABLE_UPDATES", "1")
-        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-        .env("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "1")
-        .args([
-            "-c",
-            "set -o pipefail; /usr/bin/curl -q --noproxy \"\" --proxy \"$HTTPS_PROXY\" --connect-timeout 20 --max-time 600 -fsSL https://claude.ai/install.sh | /bin/bash",
-        ])
-        .stdin(Stdio::null());
-    if let Ok(user) = std::env::var("USER") {
-        if !user.trim().is_empty() {
-            cmd.env("USER", user);
+    let mut clash_switch_note: Option<String> = None;
+    let mut used_socks_fallback = false;
+
+    let (mut proxy_port, active_node, spawned_ephemeral): (
+        u16,
+        Option<crate::models::ProxyNode>,
+        bool,
+    ) = if let Some((node_id, port)) = crate::hardware_slots::claude_node_port(state) {
+        let backing = state.nodes.iter().find(|n| n.id == node_id).cloned();
+        if let Some(ref n) = backing {
+            clash_switch_note = ensure_clash_detour_ready_for_install(n)?;
+        }
+        (port, backing, false)
+    } else {
+        let node = pick_install_proxy_node(state)?.clone();
+        clash_switch_note = ensure_clash_detour_ready_for_install(&node)?;
+        let (port, pid, tmp_cfg) =
+            singbox.spawn_inspector_proxy_with_log(&node, Some(&sb_log_path))?;
+        guard.replace_ephemeral((pid, tmp_cfg));
+        (port, Some(node), true)
+    };
+
+    let mut proxy = format!("http://127.0.0.1:{proxy_port}");
+    let detour_enabled = active_node.as_ref().is_some_and(|n| n.detour_enabled);
+    let sb_log_opt = spawned_ephemeral.then_some(sb_log_path.as_path());
+    let mut retried_with_clash_failover = false;
+
+    // Pre-flight the full `sing-box -> Clash detour -> residential SOCKS5 -> TLS` tunnel before
+    // fetching the ~340 MB installer so broken Clash airport leaves or HTTP-CONNECT-resetting
+    // residential proxies are automatically healed in seconds instead of failing opaquely.
+    if let Err(first_probe_err) = probe_install_proxy_tunnel(&proxy) {
+        let mut healed = false;
+        if detour_enabled {
+            retried_with_clash_failover = true;
+            if let Some(note) = try_clash_failover_for_install(&proxy) {
+                clash_switch_note = Some(note);
+                healed = true;
+            }
+        }
+        if !healed && spawned_ephemeral {
+            if let Some(ref n) = active_node {
+                if n.protocol == crate::models::Protocol::Http {
+                    if let Some(socks_node) =
+                        crate::singbox::switch_residential_protocol(n, crate::models::Protocol::Socks)
+                    {
+                        if let Ok((p2, pid2, cfg2)) =
+                            singbox.spawn_inspector_proxy_with_log(&socks_node, Some(&sb_log_path))
+                        {
+                            let proxy2 = format!("http://127.0.0.1:{p2}");
+                            if probe_install_proxy_tunnel(&proxy2).is_ok() {
+                                guard.replace_ephemeral((pid2, cfg2));
+                                proxy_port = p2;
+                                proxy = proxy2;
+                                used_socks_fallback = true;
+                                healed = true;
+                            } else {
+                                crate::singbox::terminate_inspector_process(pid2, &cfg2);
+                                if let Ok(mut list) = guard.registry.lock() {
+                                    list.retain(|(p, _)| *p != pid2);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !healed {
+            let via_note = format_install_proxy_route_note(
+                active_node.as_ref(),
+                proxy_port,
+                used_socks_fallback,
+            );
+            return Err(format_install_failure_error(
+                &via_note,
+                "预检连通性",
+                &first_probe_err,
+                detour_enabled,
+                sb_log_opt,
+            ));
         }
     }
 
-    let via_note = via_node_name
-        .as_deref()
-        .map(|n| format!("住宅节点「{n}」({proxy})"))
-        .unwrap_or_else(|| format!("住宅节点代理 ({proxy})"));
+    let home = home_dir();
+    // Deliberately omit ~/.local/bin from PATH while install.sh runs so an already-mounted
+    // ~/.local/bin/claude shim can never be invoked before the real native binary is installed.
+    let path_env = "/usr/bin:/bin:/usr/sbin:/sbin";
+    let install_sh_path = clean_dir.join("install.sh");
+    let user_env = std::env::var("USER").ok().filter(|u| !u.trim().is_empty());
 
-    let out = cmd
-        .output()
-        .map_err(|e| format!("启动 Claude Code 安装进程失败: {e}"))?;
-    let collect_output_snippet = |o: &std::process::Output| -> String {
-        let stderr = String::from_utf8_lossy(&o.stderr);
-        let stdout = String::from_utf8_lossy(&o.stdout);
-        stderr
-            .lines()
-            .chain(stdout.lines())
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .rev()
-            .take(4)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join(" | ")
+    let fetch_install_script = |proxy_url: &str| -> Result<(), String> {
+        let out = Command::new("/usr/bin/curl")
+            .env_clear()
+            .current_dir(&clean_dir)
+            .env("HOME", &home)
+            .env("PATH", path_env)
+            .env("CURL_HOME", &clean_dir)
+            .args([
+                "-q",
+                "--noproxy",
+                "",
+                "--proxy",
+                proxy_url,
+                "--connect-timeout",
+                "20",
+                "--max-time",
+                "60",
+                "--retry",
+                "4",
+                "--retry-delay",
+                "2",
+                "--retry-all-errors",
+                "-fsSL",
+                "-o",
+            ])
+            .arg(&install_sh_path)
+            .arg("https://claude.ai/install.sh")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("启动 curl 拉取安装脚本失败: {e}"))?;
+        if !out.status.success() {
+            let snippet = collect_cmd_output_snippet(&out);
+            return Err(if snippet.is_empty() {
+                format!("退出码 {:?}", out.status.code())
+            } else {
+                snippet
+            });
+        }
+        let body = fs::read_to_string(&install_sh_path)
+            .map_err(|e| format!("读取已下载的安装脚本失败: {e}"))?;
+        validate_downloaded_install_script(&body)
     };
+
+    let run_install_script = |proxy_url: &str| -> Result<std::process::Output, String> {
+        let mut cmd = Command::new("/bin/bash");
+        cmd.env_clear()
+            .current_dir(&clean_dir)
+            .env("HOME", &home)
+            .env("PATH", path_env)
+            .env("TMPDIR", &tmp_sub)
+            .env("XDG_CACHE_HOME", &cache_dir)
+            .env("CLAUDE_CODE_TMPDIR", &tmp_sub)
+            .env("CURL_HOME", &clean_dir)
+            .env("CLAUDE_CONFIG_DIR", &clean_dir)
+            .env("HTTP_PROXY", proxy_url)
+            .env("HTTPS_PROXY", proxy_url)
+            .env("ALL_PROXY", proxy_url)
+            .env("http_proxy", proxy_url)
+            .env("https_proxy", proxy_url)
+            .env("all_proxy", proxy_url)
+            .env("NODE_USE_ENV_PROXY", "1")
+            .env("GLOBAL_AGENT_HTTP_PROXY", proxy_url)
+            .env("GLOBAL_AGENT_HTTPS_PROXY", proxy_url)
+            .env("NO_PROXY", "localhost,127.0.0.1,::1,[::1]")
+            .env("no_proxy", "localhost,127.0.0.1,::1,[::1]")
+            .envs(INSTALL_TELEMETRY_DISABLE_ENV.iter().copied())
+            .arg(&install_sh_path)
+            .stdin(Stdio::null());
+        if let Some(ref user) = user_env {
+            cmd.env("USER", user);
+        }
+        cmd.output()
+            .map_err(|e| format!("启动 Claude Code 安装进程失败: {e}"))
+    };
+
+    // Phase 1: Download official install.sh cleanly (never pipe a partial stream to bash).
+    if let Err(first_err) = fetch_install_script(&proxy) {
+        let mut recovered = false;
+        let mut final_err = first_err;
+        if detour_enabled && !retried_with_clash_failover {
+            retried_with_clash_failover = true;
+            if let Some(note) = try_clash_failover_for_install(&proxy) {
+                clash_switch_note = Some(note);
+                match fetch_install_script(&proxy) {
+                    Ok(()) => recovered = true,
+                    Err(e2) => final_err = e2,
+                }
+            }
+        }
+        if !recovered {
+            let via_note = format_install_proxy_route_note(
+                active_node.as_ref(),
+                proxy_port,
+                used_socks_fallback,
+            );
+            return Err(format_install_failure_error(
+                &via_note,
+                "拉取官方安装脚本",
+                &final_err,
+                detour_enabled,
+                sb_log_opt,
+            ));
+        }
+    }
+
+    // Phase 2: Execute install.sh (inner curls inherit retries/keepalive from $CURL_HOME/.curlrc).
+    let mut out = run_install_script(&proxy)?;
+    if !out.status.success() && detour_enabled && !retried_with_clash_failover {
+        if let Some(note) = try_clash_failover_for_install(&proxy) {
+            clash_switch_note = Some(note);
+            out = run_install_script(&proxy)?;
+        }
+    }
+
+    let via_note = format_install_proxy_route_note(
+        active_node.as_ref(),
+        proxy_port,
+        used_socks_fallback,
+    );
+
     if !out.status.success() {
-        let snippet = collect_output_snippet(&out);
+        let snippet = collect_cmd_output_snippet(&out);
         let reason = if snippet.is_empty() {
             format!("退出码 {:?}", out.status.code())
         } else {
             snippet
         };
-        return Err(format!(
-            "经{via_note}安装 Claude Code 失败：{reason}。请确认该节点可用（可在「IP 节点池」先点测速）后重试。"
+        return Err(format_install_failure_error(
+            &via_note,
+            "安装 Claude Code",
+            &reason,
+            detour_enabled,
+            sb_log_opt,
         ));
     }
 
@@ -2204,7 +2650,7 @@ pub fn install_claude_cli_in_terminal(
     let _ = repoint_global_shim_if_needed();
 
     let Some(installed_bin) = resolve_real_claude_bin() else {
-        let snippet = collect_output_snippet(&out);
+        let snippet = collect_cmd_output_snippet(&out);
         let suffix = if snippet.is_empty() {
             String::new()
         } else {
@@ -2227,11 +2673,15 @@ pub fn install_claude_cli_in_terminal(
     } else {
         "请继续启用「全局防泄垫片」完成隔离。"
     };
+    let clash_note = clash_switch_note
+        .as_deref()
+        .map(|n| format!("{n}；"))
+        .unwrap_or_default();
 
     Ok(ActionFeedback {
         ok: true,
         message: format!("Claude Code 原生 CLI{ver_note} 已安装完成"),
-        detail: Some(format!("已全程经{via_note}完成下载并禁用遥测，{shim_note}")),
+        detail: Some(format!("{clash_note}已全程经{via_note}完成下载并禁用遥测，{shim_note}")),
     })
 }
 
@@ -6826,5 +7276,67 @@ mod tests {
         st.nodes.push(us_slow);
         st.nodes.push(jp_fast);
         assert_eq!(pick_install_proxy_node(&st).unwrap().name, "JP-Fast");
+    }
+
+    #[test]
+    fn install_helpers_format_detour_route_extract_singbox_error_and_validate_script() {
+        let mut detour_node =
+            crate::parser::parse_link("socks5://user:pass@9.142.39.195:7365").unwrap();
+        detour_node.name = "住宅SOCKS5-9.142.39.195".into();
+        detour_node.detour_enabled = true;
+        detour_node.detour_port = 7897;
+        let note = format_install_proxy_route_note(Some(&detour_node), 54953, false);
+        assert!(note.contains("住宅SOCKS5-9.142.39.195"), "{note}");
+        assert!(note.contains("Clash :7897"), "{note}");
+        assert!(note.contains("54953"), "{note}");
+
+        let direct_node = crate::parser::parse_link("https://u:p@203.0.113.10:8443").unwrap();
+        let note_direct = format_install_proxy_route_note(Some(&direct_node), 54954, false);
+        assert!(!note_direct.contains("Clash"), "{note_direct}");
+
+        assert!(validate_downloaded_install_script("#!/bin/bash\nset -e\n").is_ok());
+        assert!(validate_downloaded_install_script("").is_err());
+        let html_err = validate_downloaded_install_script("<!DOCTYPE html><html>Just a moment</html>")
+            .unwrap_err();
+        assert!(html_err.contains("HTML"), "{html_err}");
+
+        let log_path = std::env::temp_dir().join(format!("isola-sb-err-{}.log", Uuid::new_v4()));
+        fs::write(
+            &log_path,
+            "INFO[0000] started\nERROR[0002] [123 1ms] connection: open connection to downloads.claude.ai:443 using outbound/socks[upstream]: EOF\n",
+        )
+        .unwrap();
+        let tail = extract_singbox_error_tail(&log_path).unwrap();
+        let _ = fs::remove_file(&log_path);
+        assert!(
+            tail.contains("connection: open connection to downloads.claude.ai:443")
+                && tail.contains("EOF"),
+            "{tail}"
+        );
+
+        assert_eq!(
+            redact_url_credentials_in_line("dial socks5://alice:s3cr3t@9.142.39.195:7365 failed"),
+            "dial socks5://***@9.142.39.195:7365 failed"
+        );
+
+        let rc = String::from_utf8_lossy(INSTALL_CURLRC_CONTENT);
+        assert!(rc.contains("retry = 5"));
+        assert!(rc.contains("retry-all-errors"));
+        assert!(rc.contains("keepalive-time = 15"));
+
+        // Regression: DISABLE_UPDATES=1 causes `claude install` to exit 0 with
+        // "Updates are disabled by your administrator" without installing any binary.
+        for forbidden in [
+            "DISABLE_UPDATES",
+            "DISABLE_AUTOUPDATER",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        ] {
+            assert!(
+                !INSTALL_TELEMETRY_DISABLE_ENV.iter().any(|(k, _)| *k == forbidden),
+                "installer env must NOT set {forbidden}"
+            );
+        }
+        assert!(INSTALL_TELEMETRY_DISABLE_ENV.iter().any(|(k, v)| *k == "DISABLE_TELEMETRY" && *v == "1"));
+        assert!(INSTALL_TELEMETRY_DISABLE_ENV.iter().any(|(k, v)| *k == "DO_NOT_TRACK" && *v == "1"));
     }
 }
