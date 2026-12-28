@@ -564,8 +564,10 @@ pub async fn execute_preflight_action(
                 detail: None,
             })
         }
-        _ => tokio::task::spawn_blocking(move || match action_id.as_str() {
-            "install_claude_cli" => install_claude_cli_in_terminal(&snapshot),
+        _ => {
+            let singbox = Arc::clone(&mgr.singbox);
+            tokio::task::spawn_blocking(move || match action_id.as_str() {
+                "install_claude_cli" => install_claude_cli_in_terminal(&snapshot, &singbox),
             "fix_shell_path" => fix_shell_path(),
             "isolate_shell_proxies" => isolate_shell_proxy_lines(),
             "install_shim" => install_global_shim(&snapshot),
@@ -608,7 +610,8 @@ pub async fn execute_preflight_action(
             other => Err(format!("未知的引导动作: {other}")),
         })
         .await
-        .map_err(|e| format!("执行引导动作线程异常: {e}"))?,
+        .map_err(|e| format!("执行引导动作线程异常: {e}"))?
+        }
     }
 }
 

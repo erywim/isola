@@ -770,8 +770,10 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
         };
         let detail = if let Some(ref p) = anthropic_proxy {
             format!("未检测到原生 Claude Code。{shadow_hint}已就绪专用隔离代理 ({p})，点击将在清洗环境变量与禁遥测后安全安装（绝不直连本机 IP）。")
+        } else if let Ok(node) = pick_install_proxy_node(state) {
+            format!("未检测到原生 Claude Code。{shadow_hint}已就绪住宅节点「{}」，点击将自动拉起临时隔离代理安全安装（绝不直连本机 IP）。", node.name)
         } else {
-            format!("未检测到原生 Claude Code。{shadow_hint}为避免向 claude.ai 暴露本机真实 IP 或机场 IP，请先完成第 1 步连上家宽节点后再点击安装。")
+            format!("未检测到原生 Claude Code。{shadow_hint}为避免向 claude.ai 暴露本机真实 IP 或机场 IP，请先完成第 1 步连上非受限地区家宽节点后再点击安装。")
         };
         items.push(PreflightItem {
             id: "claude_cli".into(),
@@ -2013,43 +2015,142 @@ pub fn stop_legacy_docker_proxy() -> Result<ActionFeedback, String> {
     })
 }
 
+fn is_node_region_restricted(node: &crate::models::ProxyNode) -> Option<&'static str> {
+    node.last_probe
+        .as_ref()
+        .and_then(|p| p.country.as_deref())
+        .and_then(crate::singbox::restricted_region_name)
+}
+
+/// Pick a fail-closed residential node from `state.nodes` for installing Claude Code CLI when
+/// the user has imported nodes in Step 1 but has not yet bound a Claude account in Step 4.
+/// Strictly refuses empty node pools and restricted-region nodes (HK/CN/RU/etc.).
+fn pick_install_proxy_node(state: &AppState) -> Result<&crate::models::ProxyNode, String> {
+    if state.nodes.is_empty() {
+        return Err(
+            "安全拦截：节点池为空！为防止向 claude.ai 暴露本机真实 IP 或共享机场 IP，请先在「IP 节点池」导入一个非受限地区的住宅节点后再安装 Claude Code。"
+                .to_string(),
+        );
+    }
+    let mut healthy: Vec<&crate::models::ProxyNode> = state
+        .nodes
+        .iter()
+        .filter(|n| {
+            is_node_region_restricted(n).is_none()
+                && n.last_probe.as_ref().is_some_and(|p| p.ok)
+        })
+        .collect();
+    if !healthy.is_empty() {
+        healthy.sort_by_key(|n| {
+            n.last_probe
+                .as_ref()
+                .and_then(|p| p.api_latency_ms)
+                .unwrap_or(u64::MAX)
+        });
+        return Ok(healthy[0]);
+    }
+    if let Some(node) = state
+        .nodes
+        .iter()
+        .find(|n| is_node_region_restricted(n).is_none())
+    {
+        return Ok(node);
+    }
+    let mut regions: Vec<&str> = state
+        .nodes
+        .iter()
+        .filter_map(is_node_region_restricted)
+        .collect();
+    regions.sort_unstable();
+    regions.dedup();
+    Err(format!(
+        "安全拦截：节点池中仅有受限地区节点（{}），禁止用于下载安装 Claude Code。请先导入美/日/欧等非受限地区的住宅节点。",
+        regions.join("、")
+    ))
+}
+
 /// Hard-gated Claude Code installer: NEVER hits claude.ai directly or via shared Clash (7897/7890)!
-/// Requires a residential node port held by the hub sing-box (see `detect_anthropic_proxy`),
-/// runs in scrubbed env with upper+lower proxy vars, `-q --noproxy ''`, and all telemetry disabled.
-pub fn install_claude_cli_in_terminal(state: &AppState) -> Result<ActionFeedback, String> {
-    let proxy = detect_anthropic_proxy(state).ok_or_else(|| {
-        "安全拦截：未检测到运行中的专用隔离代理（sing-box）！为防止向 claude.ai 暴露本机真实 IP 或共享机场 IP，请先下载内置 sing-box → 在「IP 节点池」导入家宽节点 → 建 1 个官方账号并启动代理引擎后再安装 Claude Code。"
-            .to_string()
-    })?;
+/// Uses an active hub sing-box account port when present, or automatically spawns a temporary
+/// fail-closed, L4-sandboxed sing-box proxy via an imported non-restricted node (auto-cleaned on
+/// exit). Runs in scrubbed env with upper+lower proxy vars, `-q --noproxy ''`, and telemetry off.
+pub fn install_claude_cli_in_terminal(
+    state: &AppState,
+    singbox: &SingboxManager,
+) -> Result<ActionFeedback, String> {
+    let (proxy, via_node_name, ephemeral) = if let Some(p) = detect_anthropic_proxy(state) {
+        (p, None, None)
+    } else {
+        let node = pick_install_proxy_node(state)?;
+        ensure_node_clash_detour_listening(node)?;
+        let (port, pid, tmp_cfg) = singbox.spawn_inspector_proxy(node)?;
+        (
+            format!("http://127.0.0.1:{port}"),
+            Some(node.name.clone()),
+            Some((pid, tmp_cfg)),
+        )
+    };
 
     // Everything the install reads its config from must be a clean directory: install.sh's own curl
     // (~/.curlrc) and its final `claude install` (`env` in ~/.claude/settings.json, which is also the
     // project settings when the shell sits in $HOME) would otherwise override or bypass the node proxy.
     let clean_dir = hub_root().join("runtime").join("install-clean");
     let _ = fs::remove_dir_all(&clean_dir);
-    fs::create_dir_all(&clean_dir).map_err(|e| format!("创建安装隔离目录失败: {e}"))?;
-    atomic_write(&clean_dir.join(".curlrc"), b"", 0o600)?;
+    if let Err(e) = fs::create_dir_all(&clean_dir) {
+        if let Some((pid, ref cfg)) = ephemeral {
+            crate::singbox::terminate_inspector_process(pid, cfg);
+        }
+        return Err(format!("创建安装隔离目录失败: {e}"));
+    }
+    if let Err(e) = atomic_write(&clean_dir.join(".curlrc"), b"", 0o600) {
+        if let Some((pid, ref cfg)) = ephemeral {
+            crate::singbox::terminate_inspector_process(pid, cfg);
+        }
+        return Err(e);
+    }
     let clean_esc = clean_dir.to_string_lossy().replace('\'', "'\\''");
-
     let p_esc = proxy.replace('\'', "'\\''");
+
+    let (cleanup_env, inner_script) = if let Some((pid, ref tmp_cfg)) = ephemeral {
+        let cfg_esc = tmp_cfg.to_string_lossy().replace('\'', "'\\''");
+        (
+            format!("CPH_INSTALL_SB_PID='{pid}' CPH_INSTALL_TMP_CFG='{cfg_esc}' "),
+            "trap '/bin/kill \"$CPH_INSTALL_SB_PID\" 2>/dev/null || true; /bin/rm -f \"$CPH_INSTALL_TMP_CFG\" 2>/dev/null || true' EXIT; \
+             /usr/bin/curl -q --noproxy \"\" --proxy \"$HTTPS_PROXY\" -fsSL https://claude.ai/install.sh | /bin/bash",
+        )
+    } else {
+        (
+            String::new(),
+            "/usr/bin/curl -q --noproxy \"\" --proxy \"$HTTPS_PROXY\" -fsSL https://claude.ai/install.sh | /bin/bash",
+        )
+    };
+
     // One `env -i` around an inner shell keeps the typed line short: Terminal can cut very long ones.
     let cmd = format!(
         "cd '{clean_esc}' && env -i HOME=\"$HOME\" PATH=\"/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.local/bin\" \
-         CURL_HOME=\"$PWD\" CLAUDE_CONFIG_DIR=\"$PWD\" \
+         CURL_HOME=\"$PWD\" CLAUDE_CONFIG_DIR=\"$PWD\" {cleanup_env}\
          HTTP_PROXY='{p_esc}' HTTPS_PROXY='{p_esc}' ALL_PROXY='{p_esc}' \
          http_proxy='{p_esc}' https_proxy='{p_esc}' all_proxy='{p_esc}' \
          NO_PROXY='localhost,127.0.0.1,::1,[::1]' no_proxy='localhost,127.0.0.1,::1,[::1]' \
          DO_NOT_TRACK=1 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 \
          DISABLE_AUTOUPDATER=1 DISABLE_UPDATES=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
          CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1 \
-         /bin/bash -c '/usr/bin/curl -q --noproxy \"\" --proxy \"$HTTPS_PROXY\" -fsSL https://claude.ai/install.sh | /bin/bash'"
+         /bin/bash -c '{inner_script}'"
     );
-    run_terminal_script_safely(&cmd)?;
+    if let Err(e) = run_terminal_script_safely(&cmd) {
+        if let Some((pid, ref cfg)) = ephemeral {
+            crate::singbox::terminate_inspector_process(pid, cfg);
+        }
+        return Err(e);
+    }
+
+    let via_note = via_node_name
+        .map(|n| format!("临时住宅节点「{n}」({proxy})"))
+        .unwrap_or_else(|| format!("住宅节点代理 ({proxy})"));
 
     Ok(ActionFeedback {
         ok: true,
         message: format!(
-            "已打开终端，经住宅节点代理 ({proxy}) 安装 Claude Code（消耗住宅流量，约 340 MB）"
+            "已打开终端，经{via_note}安装 Claude Code（消耗住宅流量，约 340 MB）"
         ),
         detail: Some("全程已禁用遥测并屏蔽本地环境变量干扰。安装完成后回本界面点「重新检测」，确认全局垫片与内置护栏已就绪。".into()),
     })
@@ -6568,5 +6669,83 @@ mod tests {
             Some(Path::new("/Applications/Isola.app/Contents/MacOS/claude-proxy-hub")),
             None,
         ));
+    }
+
+    #[test]
+    fn pick_install_proxy_node_prefers_healthy_non_restricted_and_rejects_restricted_only() {
+        let mut st = crate::storage::default_state();
+        assert!(pick_install_proxy_node(&st).is_err());
+
+        let mut hk = crate::parser::parse_link("https://u:p@203.0.113.10:8443").unwrap();
+        hk.name = "HK-1".into();
+        hk.last_probe = Some(crate::models::NodeProbeResult {
+            ok: true,
+            exit_ip: Some("203.0.113.10".into()),
+            country: Some("HK".into()),
+            region: None,
+            city: None,
+            org: None,
+            timezone: None,
+            api_ok: true,
+            api_status: Some(200),
+            api_latency_ms: Some(40),
+            telemetry_blocked: true,
+            net_coffee: None,
+            ip_report: None,
+            error: None,
+            checked_at: String::new(),
+        });
+        st.nodes.push(hk);
+        let err = pick_install_proxy_node(&st).unwrap_err();
+        assert!(err.contains("受限地区"), "{err}");
+
+        // Freshly imported unprobed node (no accounts bound yet) is accepted!
+        let mut unprobed = crate::parser::parse_link("socks5://u:p@203.0.113.20:7365").unwrap();
+        unprobed.name = "US-Unprobed".into();
+        st.nodes.push(unprobed);
+        assert_eq!(pick_install_proxy_node(&st).unwrap().name, "US-Unprobed");
+
+        // Verified healthy non-restricted node beats unprobed node (and lower latency wins)
+        let mut us_slow = crate::parser::parse_link("https://u:p@203.0.113.30:8443").unwrap();
+        us_slow.name = "US-Slow".into();
+        us_slow.last_probe = Some(crate::models::NodeProbeResult {
+            ok: true,
+            exit_ip: Some("203.0.113.30".into()),
+            country: Some("US".into()),
+            region: None,
+            city: None,
+            org: None,
+            timezone: None,
+            api_ok: true,
+            api_status: Some(200),
+            api_latency_ms: Some(280),
+            telemetry_blocked: true,
+            net_coffee: None,
+            ip_report: None,
+            error: None,
+            checked_at: String::new(),
+        });
+        let mut jp_fast = crate::parser::parse_link("https://u:p@203.0.113.40:8443").unwrap();
+        jp_fast.name = "JP-Fast".into();
+        jp_fast.last_probe = Some(crate::models::NodeProbeResult {
+            ok: true,
+            exit_ip: Some("203.0.113.40".into()),
+            country: Some("JP".into()),
+            region: None,
+            city: None,
+            org: None,
+            timezone: None,
+            api_ok: true,
+            api_status: Some(200),
+            api_latency_ms: Some(95),
+            telemetry_blocked: true,
+            net_coffee: None,
+            ip_report: None,
+            error: None,
+            checked_at: String::new(),
+        });
+        st.nodes.push(us_slow);
+        st.nodes.push(jp_fast);
+        assert_eq!(pick_install_proxy_node(&st).unwrap().name, "JP-Fast");
     }
 }
