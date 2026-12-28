@@ -13,8 +13,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::accounts::{
-    inspect_security_guards, resolve_real_claude_bin, run_terminal_script_safely,
-    sync_runtime_scripts,
+    inspect_security_guards, resolve_real_claude_bin, sync_runtime_scripts,
 };
 use crate::guard_spec;
 use crate::models::{
@@ -2070,13 +2069,26 @@ fn pick_install_proxy_node(state: &AppState) -> Result<&crate::models::ProxyNode
 }
 
 /// Hard-gated Claude Code installer: NEVER hits claude.ai directly or via shared Clash (7897/7890)!
-/// Uses an active hub sing-box account port when present, or automatically spawns a temporary
-/// fail-closed, L4-sandboxed sing-box proxy via an imported non-restricted node (auto-cleaned on
-/// exit). Runs in scrubbed env with upper+lower proxy vars, `-q --noproxy ''`, and telemetry off.
+/// Runs directly in-app (no Terminal popup, no AppleScript, no shell-quoting bugs) via an active
+/// hub sing-box account port or an auto-spawned fail-closed, L4-sandboxed temporary sing-box
+/// proxy (guaranteed cleanup on exit). Re-mounts the global shim immediately if enabled.
 pub fn install_claude_cli_in_terminal(
     state: &AppState,
     singbox: &SingboxManager,
 ) -> Result<ActionFeedback, String> {
+    struct EphemeralInstallProxyGuard {
+        ephemeral: Option<(u32, PathBuf)>,
+        clean_dir: PathBuf,
+    }
+    impl Drop for EphemeralInstallProxyGuard {
+        fn drop(&mut self) {
+            if let Some((pid, ref cfg)) = self.ephemeral {
+                crate::singbox::terminate_inspector_process(pid, cfg);
+            }
+            let _ = fs::remove_dir_all(&self.clean_dir);
+        }
+    }
+
     let (proxy, via_node_name, ephemeral) = if let Some(p) = detect_anthropic_proxy(state) {
         (p, None, None)
     } else {
@@ -2090,69 +2102,110 @@ pub fn install_claude_cli_in_terminal(
         )
     };
 
-    // Everything the install reads its config from must be a clean directory: install.sh's own curl
-    // (~/.curlrc) and its final `claude install` (`env` in ~/.claude/settings.json, which is also the
-    // project settings when the shell sits in $HOME) would otherwise override or bypass the node proxy.
+    // Everything the installer reads its config from must be a clean directory: install.sh's own
+    // curl (~/.curlrc) and final `claude install` (`env` in ~/.claude/settings.json) would
+    // otherwise override or bypass the residential node proxy.
     let clean_dir = hub_root().join("runtime").join("install-clean");
-    let _ = fs::remove_dir_all(&clean_dir);
-    if let Err(e) = fs::create_dir_all(&clean_dir) {
-        if let Some((pid, ref cfg)) = ephemeral {
-            crate::singbox::terminate_inspector_process(pid, cfg);
-        }
-        return Err(format!("创建安装隔离目录失败: {e}"));
-    }
-    if let Err(e) = atomic_write(&clean_dir.join(".curlrc"), b"", 0o600) {
-        if let Some((pid, ref cfg)) = ephemeral {
-            crate::singbox::terminate_inspector_process(pid, cfg);
-        }
-        return Err(e);
-    }
-    let clean_esc = clean_dir.to_string_lossy().replace('\'', "'\\''");
-    let p_esc = proxy.replace('\'', "'\\''");
-
-    let (cleanup_env, inner_script) = if let Some((pid, ref tmp_cfg)) = ephemeral {
-        let cfg_esc = tmp_cfg.to_string_lossy().replace('\'', "'\\''");
-        (
-            format!("CPH_INSTALL_SB_PID='{pid}' CPH_INSTALL_TMP_CFG='{cfg_esc}' "),
-            "trap '/bin/kill \"$CPH_INSTALL_SB_PID\" 2>/dev/null || true; /bin/rm -f \"$CPH_INSTALL_TMP_CFG\" 2>/dev/null || true' EXIT; \
-             /usr/bin/curl -q --noproxy \"\" --proxy \"$HTTPS_PROXY\" -fsSL https://claude.ai/install.sh | /bin/bash",
-        )
-    } else {
-        (
-            String::new(),
-            "/usr/bin/curl -q --noproxy \"\" --proxy \"$HTTPS_PROXY\" -fsSL https://claude.ai/install.sh | /bin/bash",
-        )
+    let _guard = EphemeralInstallProxyGuard {
+        ephemeral,
+        clean_dir: clean_dir.clone(),
     };
+    let _ = fs::remove_dir_all(&clean_dir);
+    fs::create_dir_all(&clean_dir).map_err(|e| format!("创建安装隔离目录失败: {e}"))?;
+    atomic_write(&clean_dir.join(".curlrc"), b"", 0o600)?;
 
-    // One `env -i` around an inner shell keeps the typed line short: Terminal can cut very long ones.
-    let cmd = format!(
-        "cd '{clean_esc}' && env -i HOME=\"$HOME\" PATH=\"/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.local/bin\" \
-         CURL_HOME=\"$PWD\" CLAUDE_CONFIG_DIR=\"$PWD\" {cleanup_env}\
-         HTTP_PROXY='{p_esc}' HTTPS_PROXY='{p_esc}' ALL_PROXY='{p_esc}' \
-         http_proxy='{p_esc}' https_proxy='{p_esc}' all_proxy='{p_esc}' \
-         NO_PROXY='localhost,127.0.0.1,::1,[::1]' no_proxy='localhost,127.0.0.1,::1,[::1]' \
-         DO_NOT_TRACK=1 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 \
-         DISABLE_AUTOUPDATER=1 DISABLE_UPDATES=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
-         CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1 \
-         /bin/bash -c '{inner_script}'"
-    );
-    if let Err(e) = run_terminal_script_safely(&cmd) {
-        if let Some((pid, ref cfg)) = ephemeral {
-            crate::singbox::terminate_inspector_process(pid, cfg);
+    let home = home_dir();
+    let local_bin = home.join(".local").join("bin");
+    let path_env = format!("/usr/bin:/bin:/usr/sbin:/sbin:{}", local_bin.display());
+    let tmp_dir = std::env::var("TMPDIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "/tmp".to_string());
+
+    let mut cmd = Command::new("/bin/bash");
+    cmd.env_clear()
+        .current_dir(&clean_dir)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .env("TMPDIR", &tmp_dir)
+        .env("CURL_HOME", &clean_dir)
+        .env("CLAUDE_CONFIG_DIR", &clean_dir)
+        .env("HTTP_PROXY", &proxy)
+        .env("HTTPS_PROXY", &proxy)
+        .env("ALL_PROXY", &proxy)
+        .env("http_proxy", &proxy)
+        .env("https_proxy", &proxy)
+        .env("all_proxy", &proxy)
+        .env("NO_PROXY", "localhost,127.0.0.1,::1,[::1]")
+        .env("no_proxy", "localhost,127.0.0.1,::1,[::1]")
+        .env("DO_NOT_TRACK", "1")
+        .env("DISABLE_TELEMETRY", "1")
+        .env("DISABLE_ERROR_REPORTING", "1")
+        .env("DISABLE_AUTOUPDATER", "1")
+        .env("DISABLE_UPDATES", "1")
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "1")
+        .args([
+            "-c",
+            "set -o pipefail; /usr/bin/curl -q --noproxy \"\" --proxy \"$HTTPS_PROXY\" --connect-timeout 20 --max-time 600 -fsSL https://claude.ai/install.sh | /bin/bash",
+        ])
+        .stdin(Stdio::null());
+    if let Ok(user) = std::env::var("USER") {
+        if !user.trim().is_empty() {
+            cmd.env("USER", user);
         }
-        return Err(e);
     }
 
     let via_note = via_node_name
-        .map(|n| format!("临时住宅节点「{n}」({proxy})"))
+        .as_deref()
+        .map(|n| format!("住宅节点「{n}」({proxy})"))
         .unwrap_or_else(|| format!("住宅节点代理 ({proxy})"));
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("启动 Claude Code 安装进程失败: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let snippet = stderr
+            .lines()
+            .chain(stdout.lines())
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let reason = if snippet.is_empty() {
+            format!("退出码 {:?}", out.status.code())
+        } else {
+            snippet
+        };
+        return Err(format!(
+            "经{via_note}安装 Claude Code 失败：{reason}。请确认该节点可用（可在「IP 节点池」先点测速）后重试。"
+        ));
+    }
+
+    // Re-point ~/.local/bin/claude back to our global shim immediately if the user had enabled it,
+    // because Anthropic's install.sh replaces ~/.local/bin/claude with a symlink to the raw binary.
+    let _ = repoint_global_shim_if_needed();
+
+    let installed_ver = resolve_real_claude_bin()
+        .and_then(|b| b.file_name().map(|s| s.to_string_lossy().to_string()));
+    let ver_note = installed_ver
+        .as_deref()
+        .map(|v| format!(" v{v}"))
+        .unwrap_or_default();
 
     Ok(ActionFeedback {
         ok: true,
-        message: format!(
-            "已打开终端，经{via_note}安装 Claude Code（消耗住宅流量，约 340 MB）"
-        ),
-        detail: Some("全程已禁用遥测并屏蔽本地环境变量干扰。安装完成后回本界面点「重新检测」，确认全局垫片与内置护栏已就绪。".into()),
+        message: format!("Claude Code 原生 CLI{ver_note} 已安装完成"),
+        detail: Some(format!(
+            "已全程经{via_note}完成下载并禁用遥测，全局防泄垫片已自动保持接管。"
+        )),
     })
 }
 

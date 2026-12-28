@@ -636,18 +636,28 @@ export const PreflightView: React.FC<Props> = React.memo(({
               <div className="pl-9 divide-y divide-black/[0.05] text-[12.5px]">
                 {/* 3a. Claude CLI */}
                 <div className="py-2 flex items-center justify-between gap-3">
-                  <span className="text-[#424245]">Claude Code CLI</span>
+                  <div className="min-w-0">
+                    <div className="text-[#424245]">Claude Code CLI</div>
+                    {busyId === "install_claude_cli" && (
+                      <div className="text-[11.5px] text-[#86868b] mt-0.5">
+                        正在经住宅节点后台下载安装（约 340 MB），请稍候...
+                      </div>
+                    )}
+                  </div>
                   {preflight?.claudeCliInstalled ? (
-                    <span className="text-emerald-700">
+                    <span className="text-emerald-700 shrink-0">
                       已安装{preflight.claudeCliVersion ? ` v${preflight.claudeCliVersion}` : ""}
                     </span>
                   ) : (
                     <button
                       onClick={() => handleAction("install_claude_cli")}
                       disabled={busyId !== null}
-                      className="btn-press px-2.5 py-1 rounded-lg bg-[#0071e3] text-white text-[12px] font-medium"
+                      className="btn-press shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0071e3] text-white text-[12px] font-medium disabled:opacity-60"
                     >
-                      安全安装
+                      {busyId === "install_claude_cli" && (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      )}
+                      {busyId === "install_claude_cli" ? "安装中..." : "安全安装"}
                     </button>
                   )}
                 </div>
