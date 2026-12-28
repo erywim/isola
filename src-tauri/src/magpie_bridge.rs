@@ -749,6 +749,72 @@ fn run_magpie_cli(args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+fn is_unsupported_magpie_subcommand_err(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("unknown \"auto\"")
+        || lower.contains("unknown command")
+        || lower.contains("no setting ")
+        || lower.contains("usage: magpie claude-code")
+}
+
+/// Atomically persist a boolean flag into Magpie's `settings.json`, preserving all existing keys.
+/// Used as a compatibility fallback when the installed Magpie CLI version does not expose
+/// `magpie claude-code auto off` (or `magpie settings set signInLinkOnly on`).
+fn set_magpie_settings_bool_at(settings_path: &Path, key: &str, value: bool) -> Result<(), String> {
+    let mut doc = if settings_path.is_file() {
+        let raw = fs::read_to_string(settings_path)
+            .map_err(|e| format!("读取 Magpie settings.json 失败: {e}"))?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            Value::Object(Map::new())
+        } else {
+            let parsed: Value = serde_json::from_str(trimmed)
+                .map_err(|e| format!("解析 Magpie settings.json 失败: {e}"))?;
+            if !parsed.is_object() {
+                return Err("Magpie settings.json 根节点不是 JSON 对象".to_string());
+            }
+            parsed
+        }
+    } else {
+        Value::Object(Map::new())
+    };
+    if let Value::Object(ref mut map) = doc {
+        map.insert(key.to_string(), json!(value));
+    }
+    let bytes = serde_json::to_vec_pretty(&doc)
+        .map_err(|e| format!("序列化 Magpie settings.json 失败: {e}"))?;
+    atomic_write(settings_path, &bytes, 0o600)
+}
+
+fn disable_magpie_claude_auto_download() -> Result<(), String> {
+    match run_magpie_cli(&["claude-code", "auto", "off"]) {
+        Ok(_) => Ok(()),
+        Err(err) if is_unsupported_magpie_subcommand_err(&err) => {
+            // Older/newer Magpie builds without `claude-code auto` only download on explicit
+            // `claude-code install`; write `claudeCodeNoDownload: true` directly so settings stay
+            // forward-compatible without emitting spurious startup warnings.
+            set_magpie_settings_bool_at(
+                &magpie_config_dir().join("settings.json"),
+                "claudeCodeNoDownload",
+                true,
+            )
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn enable_magpie_signin_link_only() -> Result<(), String> {
+    match run_magpie_cli(&["settings", "set", "signInLinkOnly", "on"]) {
+        Ok(_) => Ok(()),
+        Err(err) if is_unsupported_magpie_subcommand_err(&err) => set_magpie_settings_bool_at(
+            &magpie_config_dir().join("settings.json"),
+            "signInLinkOnly",
+            true,
+        ),
+        Err(err) => Err(err),
+    }
+}
+
 /// Atomically sync ONLY `claude` provider's `proxy` & `accountProxies` (and optionally `isolated: true`)
 /// in `~/.config/magpie/providers.json`.
 /// Preserves every other provider (OpenAI, DeepSeek, etc.) and every other field intact!
@@ -855,7 +921,7 @@ pub fn harden_magpie_for_bridge(state: &AppState) -> Result<ActionFeedback, Stri
 
     // 1. Disable Magpie auto-downloading private Claude Code binary (prevents shim bypass!)
     if !flags.claude_code_no_download {
-        run_magpie_cli(&["claude-code", "auto", "off"])?;
+        disable_magpie_claude_auto_download()?;
     }
     actions.push("关闭 Magpie 自动下载私有 claude");
 
@@ -867,7 +933,7 @@ pub fn harden_magpie_for_bridge(state: &AppState) -> Result<ActionFeedback, Stri
 
     // 3. Force signInLinkOnly=on so Magpie GUI/CLI never auto-opens daily browser
     if !flags.sign_in_link_only {
-        run_magpie_cli(&["settings", "set", "signInLinkOnly", "on"])?;
+        enable_magpie_signin_link_only()?;
     }
     actions.push("禁止 Magpie 自动拉起日常浏览器登录");
 
@@ -905,7 +971,7 @@ pub fn reconcile_magpie_drift_from_status(
     let mut repaired = Vec::new();
 
     if !status.claude_code_no_download {
-        if run_magpie_cli(&["claude-code", "auto", "off"]).is_ok() {
+        if disable_magpie_claude_auto_download().is_ok() {
             repaired.push("重新锁定 Magpie 禁止下载私有 claude".to_string());
         }
     }
@@ -915,7 +981,7 @@ pub fn reconcile_magpie_drift_from_status(
         }
     }
     if !status.sign_in_link_only {
-        if run_magpie_cli(&["settings", "set", "signInLinkOnly", "on"]).is_ok() {
+        if enable_magpie_signin_link_only().is_ok() {
             repaired.push("重新锁定 signInLinkOnly=on".to_string());
         }
     }
@@ -956,7 +1022,7 @@ pub fn enforce_magpie_safe_settings() -> Vec<String> {
     let flags = read_magpie_settings_flags();
     let mut warnings = Vec::new();
     if !flags.claude_code_no_download {
-        if let Err(e) = run_magpie_cli(&["claude-code", "auto", "off"]) {
+        if let Err(e) = disable_magpie_claude_auto_download() {
             warnings.push(format!("无法关闭 Magpie 自动下载私有 claude：{e}"));
         }
     }
@@ -966,7 +1032,7 @@ pub fn enforce_magpie_safe_settings() -> Vec<String> {
         }
     }
     if !flags.sign_in_link_only {
-        if let Err(e) = run_magpie_cli(&["settings", "set", "signInLinkOnly", "on"]) {
+        if let Err(e) = enable_magpie_signin_link_only() {
             warnings.push(format!("无法锁定 Magpie signInLinkOnly=on：{e}"));
         }
     }
@@ -1107,9 +1173,9 @@ pub fn prepare_and_launch_magpie_signin(
     // Ensure signInLinkOnly=on & claudeCodeNoDownload=on BEFORE starting login.
     // Deliberately keep `isolated` as-is so an already-logged-in `~/.claude` (held) account stays active!
     // Magpie automatically stores every additional account in `~/.config/magpie/claude-accounts/<16hex>`.
-    let _ = run_magpie_cli(&["claude-code", "auto", "off"]);
+    let _ = disable_magpie_claude_auto_download();
     // Must succeed: otherwise Magpie may auto-open the daily browser for the OAuth link.
-    run_magpie_cli(&["settings", "set", "signInLinkOnly", "on"])
+    enable_magpie_signin_link_only()
         .map_err(|e| format!("无法锁定 Magpie signInLinkOnly=on，已拒绝发起登录: {e}"))?;
 
     let port = allocate_port(state)?;
@@ -1456,5 +1522,43 @@ mod tests {
                 "profile rejected: {code:?} {err}"
             );
         }
+    }
+
+    #[test]
+    fn test_magpie_settings_bool_fallback_preserves_other_keys_and_detects_unknown_subcommand() {
+        assert!(is_unsupported_magpie_subcommand_err(
+            r#"magpie claude-code auto off 执行失败: magpie: magpie claude-code: unknown "auto" usage: magpie claude-code"#
+        ));
+        assert!(is_unsupported_magpie_subcommand_err(
+            r#"magpie settings set signInLinkOnly on 执行失败: magpie: no setting "signInLinkOnly""#
+        ));
+        assert!(!is_unsupported_magpie_subcommand_err(
+            "执行 magpie claude-code auto off 失败: Permission denied"
+        ));
+
+        let dir = std::env::temp_dir().join(format!("cph-mg-settings-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.json");
+
+        // Works when settings.json does not exist yet
+        set_magpie_settings_bool_at(&settings_path, "claudeCodeNoDownload", true).unwrap();
+        let v1: Value = serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(v1["claudeCodeNoDownload"], json!(true));
+
+        // Preserves existing keys when updating an existing settings.json
+        fs::write(
+            &settings_path,
+            r#"{"theme":"system","lang":"zh","signInLinkOnly":false}"#,
+        )
+        .unwrap();
+        set_magpie_settings_bool_at(&settings_path, "claudeCodeNoDownload", true).unwrap();
+        set_magpie_settings_bool_at(&settings_path, "signInLinkOnly", true).unwrap();
+        let v2: Value = serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(v2["theme"], json!("system"));
+        assert_eq!(v2["lang"], json!("zh"));
+        assert_eq!(v2["claudeCodeNoDownload"], json!(true));
+        assert_eq!(v2["signInLinkOnly"], json!(true));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
