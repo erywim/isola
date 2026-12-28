@@ -8,6 +8,7 @@ import type {
   BrowserMode,
   DownloadNetworkMode,
   EngineStatus,
+  ExportNodesResult,
   FullDiagnosticReport,
   GuardHealth,
   HardwareSlotComponentKey,
@@ -109,6 +110,10 @@ export const api = {
     invoke<BatchImportResult>("import_nodes_batch", {
       rawText,
       options: options ?? null,
+    }),
+  exportNodeLinks: (nodeIds?: string[] | null) =>
+    invoke<ExportNodesResult>("export_node_links", {
+      nodeIds: nodeIds && nodeIds.length > 0 ? nodeIds : null,
     }),
   addResidentialNode: (input: {
     name?: string | null;

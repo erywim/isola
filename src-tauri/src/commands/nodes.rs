@@ -27,7 +27,7 @@ use crate::models::{
     AccountKind, ActionFeedback, AppState, BatchImportResult, CustomCheckerSite, HardwareSlot,
     LegacyImportResult, NodeProbeResult, Protocol,
 };
-use crate::parser::{build_residential_proxy_node, parse_links_batch};
+use crate::parser::{build_residential_proxy_node, export_node_link, parse_links_batch};
 use crate::singbox::{
     check_url_via_local_proxy, is_live_config_in_sync, probe_node_ephemeral,
     restricted_region_name, switch_residential_protocol, terminate_inspector_process,
@@ -239,6 +239,62 @@ pub struct ImportBatchOptions {
     pub detour_port: Option<u16>,
     #[serde(default)]
     pub enable_local_socks: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedNodeItem {
+    pub id: String,
+    pub name: String,
+    pub protocol: Protocol,
+    pub link: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportNodesResult {
+    pub items: Vec<ExportedNodeItem>,
+    pub combined_text: String,
+    pub errors: Vec<String>,
+}
+
+#[tauri::command]
+pub fn export_node_links(
+    node_ids: Option<Vec<String>>,
+    mgr: State<'_, ManagedState>,
+) -> Result<ExportNodesResult, String> {
+    let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+    let selected: Vec<&crate::models::ProxyNode> = match node_ids {
+        Some(ids) if !ids.is_empty() => ids
+            .iter()
+            .filter_map(|id| guard.nodes.iter().find(|n| &n.id == id))
+            .collect(),
+        _ => guard.nodes.iter().collect(),
+    };
+
+    let mut items = Vec::with_capacity(selected.len());
+    let mut errors = Vec::new();
+    for node in selected {
+        match export_node_link(node) {
+            Ok(link) => items.push(ExportedNodeItem {
+                id: node.id.clone(),
+                name: node.name.clone(),
+                protocol: node.protocol.clone(),
+                link,
+            }),
+            Err(err) => errors.push(err),
+        }
+    }
+    let combined_text = items
+        .iter()
+        .map(|i| i.link.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(ExportNodesResult {
+        items,
+        combined_text,
+        errors,
+    })
 }
 
 #[tauri::command]

@@ -1173,6 +1173,7 @@ pub fn run() {
             stop_engine,
             get_logs,
             commands::nodes::import_nodes_batch,
+            commands::nodes::export_node_links,
             commands::nodes::add_residential_node,
             commands::nodes::toggle_node_local_socks,
             commands::nodes::test_node_local_socks,

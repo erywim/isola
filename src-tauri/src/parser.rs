@@ -1,6 +1,6 @@
 use base64::Engine;
 use chrono::Utc;
-use percent_encoding::percent_decode_str;
+use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -1294,6 +1294,440 @@ pub fn parse_links_batch(text: &str) -> (Vec<ProxyNode>, Vec<String>) {
     (nodes, errors)
 }
 
+const USERINFO_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+const FRAGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+fn format_url_host(server: &str) -> String {
+    let trimmed = server.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.contains(':') {
+        format!("[{trimmed}]")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn export_vmess_link(node: &ProxyNode) -> Result<String, String> {
+    let ob = node
+        .outbound_json
+        .as_object()
+        .ok_or_else(|| format!("节点「{}」缺少出站配置，无法导出", node.name))?;
+    let server = ob
+        .get("server")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(node.server.as_str());
+    let port = ob
+        .get("server_port")
+        .and_then(|v| v.as_u64())
+        .map(|p| p as u16)
+        .filter(|p| *p > 0)
+        .unwrap_or(node.server_port);
+    let uuid = ob
+        .get("uuid")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("VMess 节点「{}」缺少 UUID", node.name))?;
+    let aid = ob.get("alter_id").and_then(|v| v.as_u64()).unwrap_or(0);
+    let scy = ob
+        .get("security")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto");
+
+    let tls_obj = ob.get("tls").and_then(|v| v.as_object());
+    let tls_enabled = tls_obj
+        .and_then(|t| t.get("enabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let sni = if tls_enabled {
+        tls_obj
+            .and_then(|t| t.get("server_name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+    } else {
+        ""
+    };
+    let alpn = if tls_enabled {
+        tls_obj
+            .and_then(|t| t.get("alpn"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let fp = if tls_enabled {
+        tls_obj
+            .and_then(|t| t.get("utls"))
+            .and_then(|v| v.as_object())
+            .filter(|u| u.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false))
+            .and_then(|u| u.get("fingerprint"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+    } else {
+        ""
+    };
+
+    let mut net = "tcp";
+    let mut hdr_type = "none";
+    let mut host = String::new();
+    let mut path = String::new();
+    if let Some(tr) = ob.get("transport").and_then(|v| v.as_object()) {
+        match tr.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+            "ws" => {
+                net = "ws";
+                path = tr
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("/")
+                    .to_string();
+                host = tr
+                    .get("headers")
+                    .and_then(|v| v.as_object())
+                    .and_then(|h| h.get("Host").or_else(|| h.get("host")))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+            }
+            "grpc" => {
+                net = "grpc";
+                path = tr
+                    .get("service_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+            }
+            "httpupgrade" => {
+                net = "httpupgrade";
+                path = tr
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("/")
+                    .to_string();
+                host = tr
+                    .get("host")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+            }
+            "http" => {
+                if tr.get("method").and_then(|v| v.as_str()) == Some("GET") {
+                    net = "tcp";
+                    hdr_type = "http";
+                } else {
+                    net = "h2";
+                }
+                path = tr
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("/")
+                    .to_string();
+                host = tr
+                    .get("host")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .or_else(|| tr.get("host").and_then(|v| v.as_str()).map(str::to_string))
+                    .unwrap_or_default();
+            }
+            _ => {}
+        }
+    }
+
+    let v2 = json!({
+        "v": "2",
+        "ps": node.name,
+        "add": server,
+        "port": port.to_string(),
+        "id": uuid,
+        "aid": aid.to_string(),
+        "scy": scy,
+        "net": net,
+        "type": hdr_type,
+        "host": host,
+        "path": path,
+        "tls": if tls_enabled { "tls" } else { "" },
+        "sni": sni,
+        "alpn": alpn,
+        "fp": fp,
+    });
+    let encoded = base64::engine::general_purpose::STANDARD.encode(v2.to_string());
+    Ok(format!("vmess://{encoded}"))
+}
+
+fn export_vless_link(node: &ProxyNode) -> Result<String, String> {
+    let ob = node
+        .outbound_json
+        .as_object()
+        .ok_or_else(|| format!("节点「{}」缺少出站配置，无法导出", node.name))?;
+    let server = ob
+        .get("server")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(node.server.as_str());
+    let port = ob
+        .get("server_port")
+        .and_then(|v| v.as_u64())
+        .map(|p| p as u16)
+        .filter(|p| *p > 0)
+        .unwrap_or(node.server_port);
+    let uuid = ob
+        .get("uuid")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("VLESS 节点「{}」缺少 UUID", node.name))?;
+
+    let host_part = format_url_host(server);
+    let base = format!(
+        "vless://{}@{}:{}",
+        utf8_percent_encode(uuid, USERINFO_ENCODE_SET),
+        host_part,
+        port
+    );
+    let mut url = Url::parse(&base).map_err(|e| format!("生成 VLESS 链接失败: {e}"))?;
+
+    let tls_obj = ob.get("tls").and_then(|v| v.as_object());
+    let tls_enabled = tls_obj
+        .and_then(|t| t.get("enabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let reality_obj = tls_obj
+        .and_then(|t| t.get("reality"))
+        .and_then(|v| v.as_object())
+        .filter(|r| r.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false));
+    let tr_obj = ob.get("transport").and_then(|v| v.as_object());
+    let tr_type = tr_obj
+        .and_then(|t| t.get("type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("tcp");
+
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("encryption", "none");
+        qp.append_pair("type", tr_type);
+
+        if let Some(reality) = reality_obj {
+            qp.append_pair("security", "reality");
+            if let Some(pbk) = reality
+                .get("public_key")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                qp.append_pair("pbk", pbk);
+            }
+            if let Some(sni) = tls_obj
+                .and_then(|t| t.get("server_name"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                qp.append_pair("sni", sni);
+            }
+            if let Some(fp) = tls_obj
+                .and_then(|t| t.get("utls"))
+                .and_then(|v| v.as_object())
+                .and_then(|u| u.get("fingerprint"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                qp.append_pair("fp", fp);
+            }
+            if let Some(sid) = reality
+                .get("short_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                qp.append_pair("sid", sid);
+            }
+        } else if tls_enabled {
+            qp.append_pair("security", "tls");
+            if let Some(sni) = tls_obj
+                .and_then(|t| t.get("server_name"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                qp.append_pair("sni", sni);
+            }
+            if let Some(fp) = tls_obj
+                .and_then(|t| t.get("utls"))
+                .and_then(|v| v.as_object())
+                .and_then(|u| u.get("fingerprint"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                qp.append_pair("fp", fp);
+            }
+            if let Some(alpns) = tls_obj
+                .and_then(|t| t.get("alpn"))
+                .and_then(|v| v.as_array())
+            {
+                let joined = alpns
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                if !joined.is_empty() {
+                    qp.append_pair("alpn", &joined);
+                }
+            }
+        }
+
+        if let Some(flow) = ob
+            .get("flow")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            qp.append_pair("flow", flow);
+        }
+
+        if let Some(tr) = tr_obj {
+            match tr_type {
+                "ws" => {
+                    if let Some(p) = tr.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        qp.append_pair("path", p);
+                    }
+                    if let Some(h) = tr
+                        .get("headers")
+                        .and_then(|v| v.as_object())
+                        .and_then(|m| m.get("Host").or_else(|| m.get("host")))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        qp.append_pair("host", h);
+                    }
+                }
+                "grpc" => {
+                    if let Some(sn) = tr
+                        .get("service_name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        qp.append_pair("serviceName", sn);
+                    }
+                }
+                "httpupgrade" => {
+                    if let Some(p) = tr.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        qp.append_pair("path", p);
+                    }
+                    if let Some(h) = tr.get("host").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        qp.append_pair("host", h);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let name = node.name.trim();
+    if !name.is_empty() {
+        let encoded_frag = utf8_percent_encode(name, FRAGMENT_ENCODE_SET).to_string();
+        url.set_fragment(Some(&encoded_frag));
+    }
+    Ok(url.to_string())
+}
+
+fn export_http_or_socks_link(node: &ProxyNode) -> Result<String, String> {
+    let ob = node
+        .outbound_json
+        .as_object()
+        .ok_or_else(|| format!("节点「{}」缺少出站配置，无法导出", node.name))?;
+    let server = ob
+        .get("server")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(node.server.as_str());
+    let port = ob
+        .get("server_port")
+        .and_then(|v| v.as_u64())
+        .map(|p| p as u16)
+        .filter(|p| *p > 0)
+        .unwrap_or(node.server_port);
+    let user = ob
+        .get("username")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let pass = ob
+        .get("password")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tls_enabled = ob
+        .get("tls")
+        .and_then(|v| v.as_object())
+        .and_then(|t| t.get("enabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let scheme = match node.protocol {
+        Protocol::Http => {
+            if tls_enabled {
+                "https"
+            } else {
+                "http"
+            }
+        }
+        Protocol::Socks => "socks5",
+        _ => return Err("不支持的代理协议".to_string()),
+    };
+
+    let auth = match (user, pass) {
+        (Some(u), Some(p)) => format!(
+            "{}:{}@",
+            utf8_percent_encode(u, USERINFO_ENCODE_SET),
+            utf8_percent_encode(p, USERINFO_ENCODE_SET)
+        ),
+        (Some(u), None) => format!("{}@", utf8_percent_encode(u, USERINFO_ENCODE_SET)),
+        (None, Some(p)) => format!(":{}@", utf8_percent_encode(p, USERINFO_ENCODE_SET)),
+        (None, None) => String::new(),
+    };
+    let host_part = format_url_host(server);
+    let name = node.name.trim();
+    if name.is_empty() {
+        Ok(format!("{scheme}://{auth}{host_part}:{port}"))
+    } else {
+        let frag = utf8_percent_encode(name, FRAGMENT_ENCODE_SET);
+        Ok(format!("{scheme}://{auth}{host_part}:{port}#{frag}"))
+    }
+}
+
+/// Serialize a stored `ProxyNode` back into a standard share URI (`vmess://`, `vless://`,
+/// `http://`, `https://`, `socks5://`) that `parse_link` / `parse_links_batch` accepts directly.
+pub fn export_node_link(node: &ProxyNode) -> Result<String, String> {
+    match node.protocol {
+        Protocol::Vmess => export_vmess_link(node),
+        Protocol::Vless => export_vless_link(node),
+        Protocol::Http | Protocol::Socks => export_http_or_socks_link(node),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1485,5 +1919,52 @@ mod tests {
         // Literal fc00::1 / 198.18.0.1 proxy server addresses are still rejected directly
         assert!(is_private_ip("fc00::1".parse().unwrap()));
         assert!(is_private_ip("198.18.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_export_node_link_roundtrips_all_protocols_into_parse_links_batch() {
+        let vless_orig = "vless://00000000-0000-4000-8000-000000000001@198.51.100.10:443?type=tcp&encryption=none&security=reality&pbk=EXAMPLE_PUBLIC_KEY_PLACEHOLDER_000000000001&fp=chrome&sni=www.example.com&sid=a1b2c3d4&flow=xtls-rprx-vision#US-Home-01";
+        let vmess_obj = json!({
+            "v": "2", "ps": "IP-082 住宅", "add": "203.0.113.20", "port": "30000",
+            "id": "00000000-0000-4000-8000-000000000002", "aid": "0", "scy": "auto",
+            "net": "ws", "type": "none", "host": "cdn.example.com", "path": "/ws",
+            "tls": "tls", "sni": "cdn.example.com", "alpn": "h2,http/1.1", "fp": "chrome"
+        });
+        let vmess_orig = format!(
+            "vmess://{}",
+            base64::engine::general_purpose::STANDARD.encode(vmess_obj.to_string())
+        );
+        let http_orig = "http://user%3A1:p%40ss%232@198.51.100.42:7365#HTTP%20Node";
+        let socks_orig = "socks5://alice:pw99@198.51.100.55:9050#US-Socks-01";
+
+        let mut nodes = vec![
+            parse_link(vless_orig).unwrap(),
+            parse_link(&vmess_orig).unwrap(),
+            parse_link(http_orig).unwrap(),
+            parse_link(socks_orig).unwrap(),
+        ];
+        // Also simulate a legacy/Clash-imported VMess TCP node with empty raw_link.
+        nodes[1].raw_link.clear();
+
+        let exported: Vec<String> = nodes
+            .iter()
+            .map(|n| export_node_link(n).expect("export must succeed"))
+            .collect();
+        assert!(exported[0].starts_with("vless://"));
+        assert!(exported[1].starts_with("vmess://"));
+        assert!(exported[2].starts_with("http://"));
+        assert!(exported[3].starts_with("socks5://"));
+
+        let combined = exported.join("\n");
+        let (reimported, errs) = parse_links_batch(&combined);
+        assert!(errs.is_empty(), "reimport errors: {errs:?}");
+        assert_eq!(reimported.len(), nodes.len());
+        for (orig, back) in nodes.iter().zip(reimported.iter()) {
+            assert_eq!(back.protocol, orig.protocol);
+            assert_eq!(back.name, orig.name);
+            assert_eq!(back.server, orig.server);
+            assert_eq!(back.server_port, orig.server_port);
+            assert_eq!(back.outbound_json, orig.outbound_json);
+        }
     }
 }

@@ -616,6 +616,19 @@ export interface BatchImportResult {
   errors: string[];
 }
 
+export interface ExportedNodeItem {
+  id: string;
+  name: string;
+  protocol: Protocol;
+  link: string;
+}
+
+export interface ExportNodesResult {
+  items: ExportedNodeItem[];
+  combinedText: string;
+  errors: string[];
+}
+
 export interface ActionFeedback {
   ok: boolean;
   message: string;

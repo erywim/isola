@@ -6,6 +6,7 @@ import {
   ArrowUp,
   ChevronDown,
   Copy,
+  Download,
   FileSearch,
   FolderInput,
   Globe,
@@ -23,6 +24,8 @@ import {
 import type {
   AppState,
   EngineStatus,
+  ExportedNodeItem,
+  ExportNodesResult,
   PortBinding,
   ProxyNode,
   TrafficSnapshot,
@@ -94,6 +97,7 @@ interface Props {
   onSwitchClashDetour?: (preferredProxy?: string | null) => Promise<void>;
   switchingClashDetour?: boolean;
   onCopyText: (text: string, label: string) => void;
+  onExportNodes: (nodeIds?: string[] | null) => Promise<ExportNodesResult>;
   onImportLegacy: () => Promise<void>;
   onProbeNode: (nodeId: string) => Promise<void>;
   onOpenCheckers: (nodeId: string, urls?: string[]) => Promise<void>;
@@ -310,6 +314,7 @@ export const NodesView: React.FC<Props> = React.memo(({
   onSwitchClashDetour,
   switchingClashDetour = false,
   onCopyText,
+  onExportNodes,
   onImportLegacy,
   onProbeNode,
   onOpenCheckers,
@@ -377,6 +382,12 @@ export const NodesView: React.FC<Props> = React.memo(({
   const [expandedNodeTrafficId, setExpandedNodeTrafficId] = useState<string | null>(null);
   const [confirmResetAll, setConfirmResetAll] = useState(false);
   const [resettingTraffic, setResettingTraffic] = useState(false);
+  const [exportingSingleId, setExportingSingleId] = useState<string | null>(null);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportLoading, setExportLoading] = useState(false);
+  const [exportedItems, setExportedItems] = useState<ExportedNodeItem[]>([]);
+  const [exportErrors, setExportErrors] = useState<string[]>([]);
+  const [selectedExportIds, setSelectedExportIds] = useState<Set<string>>(new Set());
 
   useEffect(() => {
     if (!focusNodeRequest) return;
@@ -384,13 +395,16 @@ export const NodesView: React.FC<Props> = React.memo(({
   }, [focusNodeRequest]);
 
   useEffect(() => {
-    if (!editing) return;
+    if (!editing && !exportModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setEditing(null);
+      if (e.key === "Escape") {
+        setEditing(null);
+        setExportModalOpen(false);
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [editing]);
+  }, [editing, exportModalOpen]);
 
   // Map nodeId -> structured per-provider occupancy badges (Claude / Antigravity / Hardware Slot / OpenAI)
   const boundMap = useMemo(() => {
@@ -693,6 +707,71 @@ export const NodesView: React.FC<Props> = React.memo(({
     ? state.nodes.find((n) => n.id === reportModal.nodeId) ?? null
     : null;
 
+  const handleExportSingle = async (node: ProxyNode) => {
+    setExportingSingleId(node.id);
+    try {
+      const res = await onExportNodes([node.id]);
+      const link = res.items[0]?.link;
+      if (link) {
+        onCopyText(link, `节点「${node.name}」链接`);
+      }
+    } finally {
+      setExportingSingleId(null);
+    }
+  };
+
+  const openBatchExport = async () => {
+    setExportModalOpen(true);
+    setExportLoading(true);
+    setExportedItems([]);
+    setExportErrors([]);
+    try {
+      const res = await onExportNodes(null);
+      setExportedItems(res.items);
+      setExportErrors(res.errors);
+      const visibleIds = new Set(filteredNodes.map((n) => n.id));
+      const initialIds = res.items
+        .filter((item) => visibleIds.size === 0 || visibleIds.has(item.id))
+        .map((item) => item.id);
+      setSelectedExportIds(new Set(initialIds));
+    } finally {
+      setExportLoading(false);
+    }
+  };
+
+  const selectedExportText = useMemo(
+    () =>
+      exportedItems
+        .filter((item) => selectedExportIds.has(item.id))
+        .map((item) => item.link)
+        .join("\n"),
+    [exportedItems, selectedExportIds]
+  );
+
+  const selectedExportCount = useMemo(
+    () => exportedItems.filter((item) => selectedExportIds.has(item.id)).length,
+    [exportedItems, selectedExportIds]
+  );
+
+  const handleDownloadExportFile = () => {
+    if (!selectedExportText) return;
+    const now = new Date();
+    const ymd = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}${String(
+      now.getDate()
+    ).padStart(2, "0")}`;
+    const blob = new Blob([`${selectedExportText}\n`], {
+      type: "text/plain;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `isola-nodes-${ymd}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
   const openEdit = (n: ProxyNode) => {
     setEditing(n);
     setEditName(n.name);
@@ -751,6 +830,16 @@ export const NodesView: React.FC<Props> = React.memo(({
         </div>
 
         <div className="flex items-center gap-2">
+          {state.nodes.length > 0 && (
+            <button
+              type="button"
+              onClick={() => void openBatchExport()}
+              className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-black/[0.04] hover:bg-black/[0.08] text-[#424245] text-[12.5px] font-medium"
+            >
+              <Download className="w-3.5 h-3.5" />
+              批量导出
+            </button>
+          )}
           {legacyAvailable && (
             <button
               type="button"
@@ -1995,6 +2084,18 @@ export const NodesView: React.FC<Props> = React.memo(({
                     <Globe className="w-4 h-4" />
                   </button>
                   <button
+                    onClick={() => void handleExportSingle(node)}
+                    disabled={exportingSingleId !== null}
+                    className="btn-press p-1.5 rounded-lg hover:bg-black/[0.05] text-[#6e6e73] hover:text-[#0071e3] disabled:opacity-45"
+                    title="导出节点链接（可直接导入）"
+                  >
+                    {exportingSingleId === node.id ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Download className="w-4 h-4" />
+                    )}
+                  </button>
+                  <button
                     onClick={() => openEdit(node)}
                     className="btn-press p-1.5 rounded-lg hover:bg-black/[0.05] text-[#86868b] hover:text-[#1d1d1f]"
                     title="备注、Clash 跳板与 SOCKS5 设置"
@@ -2088,6 +2189,143 @@ export const NodesView: React.FC<Props> = React.memo(({
           onToggleCheckerSite={onToggleCheckerSite}
           onDeleteCheckerSite={onDeleteCheckerSite}
         />
+      )}
+
+      {/* Batch Export Nodes Modal */}
+      {exportModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/25 backdrop-blur-[2px] flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setExportModalOpen(false);
+          }}
+        >
+          <div className="mac-card modal-enter w-full max-w-xl rounded-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-[15px] font-semibold text-[#1d1d1f] flex items-center gap-2">
+                <Download className="w-4 h-4 text-[#0071e3]" />
+                批量导出节点
+              </h3>
+              <button
+                type="button"
+                onClick={() => setExportModalOpen(false)}
+                className="p-1 rounded-lg hover:bg-black/[0.05] text-[#86868b]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {exportLoading ? (
+              <div className="py-10 flex items-center justify-center gap-2 text-[13px] text-[#6e6e73]">
+                <Loader2 className="w-4 h-4 animate-spin text-[#0071e3]" />
+                正在生成可导入链接...
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between text-[12px] text-[#6e6e73]">
+                  <span>已选 {selectedExportCount} / {exportedItems.length} 个节点（每行一条，可直接批量导入）</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSelectedExportIds(new Set(exportedItems.map((i) => i.id)))
+                      }
+                      className="text-[#0071e3] hover:underline font-medium"
+                    >
+                      全选
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedExportIds(new Set())}
+                      className="text-[#6e6e73] hover:text-[#1d1d1f]"
+                    >
+                      清空
+                    </button>
+                  </div>
+                </div>
+
+                <div className="max-h-44 overflow-y-auto rounded-xl border border-black/[0.08] divide-y divide-black/[0.05]">
+                  {exportedItems.map((item) => {
+                    const checked = selectedExportIds.has(item.id);
+                    const node = state.nodes.find((n) => n.id === item.id);
+                    return (
+                      <label
+                        key={item.id}
+                        className="px-3 py-2 flex items-center justify-between gap-3 text-[12.5px] cursor-pointer hover:bg-black/[0.02]"
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              setSelectedExportIds((prev) => {
+                                const next = new Set(prev);
+                                if (e.target.checked) next.add(item.id);
+                                else next.delete(item.id);
+                                return next;
+                              });
+                            }}
+                          />
+                          <span className="font-medium text-[#1d1d1f] truncate">
+                            {item.name}
+                          </span>
+                          <span className="text-[11px] uppercase font-mono text-[#86868b] shrink-0">
+                            {item.protocol}
+                          </span>
+                        </span>
+                        {node && (
+                          <span className="font-mono text-[11.5px] text-[#86868b] shrink-0">
+                            {node.server}:{node.serverPort}
+                          </span>
+                        )}
+                      </label>
+                    );
+                  })}
+                </div>
+
+                {exportErrors.length > 0 && (
+                  <div className="text-[11.5px] text-rose-600">
+                    {exportErrors.join("；")}
+                  </div>
+                )}
+
+                <textarea
+                  readOnly
+                  rows={5}
+                  value={selectedExportText}
+                  placeholder="请至少选择一个节点"
+                  className="w-full rounded-xl border border-black/[0.1] bg-[#fafafa] px-3 py-2 text-[11.5px] font-mono text-[#1d1d1f] focus:outline-none selectable"
+                />
+
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={!selectedExportText}
+                    onClick={handleDownloadExportFile}
+                    className="btn-press inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-black/[0.05] hover:bg-black/[0.09] text-[#1d1d1f] text-[12.5px] font-medium disabled:opacity-40"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    导出 .txt
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!selectedExportText}
+                    onClick={() => {
+                      onCopyText(
+                        selectedExportText,
+                        `${selectedExportCount} 个节点链接`
+                      );
+                      setExportModalOpen(false);
+                    }}
+                    className="btn-press inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-[12.5px] font-medium disabled:opacity-40"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    复制全部 ({selectedExportCount})
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
       )}
 
       {/* Node Settings Modal */}

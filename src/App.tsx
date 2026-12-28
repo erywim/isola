@@ -1715,11 +1715,32 @@ export function App() {
       void navigator.clipboard
         .writeText(text)
         .then(() => {
-          showToast(true, `已复制${label}`, text);
+          const preview = text.includes("\n")
+            ? `共 ${text.split("\n").filter(Boolean).length} 条链接`
+            : text.length > 72
+            ? `${text.slice(0, 72)}…`
+            : text;
+          showToast(true, `已复制${label}`, preview);
         })
         .catch((err) => {
           showToast(false, `复制${label}失败`, String(err));
         });
+    },
+    [showToast]
+  );
+
+  const handleExportNodes = useCallback(
+    async (nodeIds?: string[] | null) => {
+      try {
+        const res = await api.exportNodeLinks(nodeIds);
+        if (res.items.length === 0 && res.errors.length > 0) {
+          showToast(false, "导出节点失败", res.errors.join("；"));
+        }
+        return res;
+      } catch (err) {
+        showToast(false, "导出节点失败", String(err));
+        throw err;
+      }
     },
     [showToast]
   );
@@ -3203,6 +3224,7 @@ export function App() {
               switchingClashDetour={switchingClashDetour}
               onTestNodeLocalSocks={handleTestNodeLocalSocks}
               onCopyText={handleCopyText}
+              onExportNodes={handleExportNodes}
               onImportLegacy={handleImportLegacy}
               onProbeNode={handleProbeNode}
               onOpenCheckers={handleOpenCheckers}
