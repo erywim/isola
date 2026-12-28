@@ -1,6 +1,6 @@
 use serde_json::Value;
 use std::collections::HashSet;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -10,6 +10,104 @@ use crate::models::{
 use crate::singbox::{restricted_region_name, trust_score_label};
 
 const NEUTRAL_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/// Extract the IPv4 `/24` prefix (e.g. `203.0.113.0/24`) for same-subnet anti-correlation checks.
+pub fn ipv4_slash24(ip: &str) -> Option<String> {
+    let addr: Ipv4Addr = ip.trim().parse().ok()?;
+    let [a, b, c, _] = addr.octets();
+    Some(format!("{a}.{b}.{c}.0/24"))
+}
+
+/// Local offline ISP classification used as a defense-in-depth floor when remote IP databases
+/// misclassify notorious datacenter / transit / proxy-farm ASNs as residential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyIspTier {
+    Unknown,
+    DatacenterHighRisk,
+}
+
+const DATACENTER_HIGH_RISK_PATTERNS: &[&str] = &[
+    "cogent",
+    "dmit cloud",
+    "dmit inc",
+    "dmit.io",
+    "zenlayer",
+    "oxylabs",
+    "code200",
+    "gtt communications",
+    "m247",
+    "datacamp",
+    "choopa",
+    "vultr",
+    "hetzner",
+    "digitalocean",
+    "linode",
+    "akamai connected cloud",
+    "ovh sas",
+    "ovhcloud",
+    "ovh hosting",
+    "ovh us",
+    "leaseweb",
+    "psychz",
+    "quadranet",
+    "contabo",
+    "colocrossing",
+    "amazon web services",
+    "amazon data services",
+    "amazon technologies",
+    "google cloud",
+    "microsoft azure",
+    "oracle cloud",
+    "alibaba cloud",
+    "tencent cloud",
+    "cloudflare",
+    "frantech",
+    "buyvm",
+    "hostinger",
+    "ionos se",
+    "ionos inc",
+    "scaleway",
+    "kamatera",
+    "equinix metal",
+    "sharktech",
+    "multacom",
+    "racknerd",
+    "bandwagon",
+    "it7 networks",
+    "hosthatch",
+    "greencloud",
+    "bright data",
+    "luminati",
+    "smartproxy",
+    "iproyal",
+    "packetstream",
+    "soax",
+    "netnut",
+    "packethub",
+    "tzulo",
+    "hostwinds",
+    "ramnode",
+    "dedipath",
+    "servermania",
+    "melbikomas",
+    "fdcservers",
+    "gcore",
+    "cdn77",
+];
+
+pub fn classify_isp_tier(isp_or_org: &str) -> ProxyIspTier {
+    let lower = isp_or_org.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return ProxyIspTier::Unknown;
+    }
+    if DATACENTER_HIGH_RISK_PATTERNS
+        .iter()
+        .any(|pat| lower.contains(pat))
+    {
+        return ProxyIspTier::DatacenterHighRisk;
+    }
+    ProxyIspTier::Unknown
+}
 
 /// Convert `NetCoffeeCheckResult` into a normalized `IpProviderResult` for unified multi-source aggregation.
 pub fn netcoffee_to_provider_result(
@@ -711,6 +809,30 @@ pub fn build_aggregated_report(
         risk_flags.push("DNS 泄露受限地区".to_string());
     }
 
+    // Local offline high-risk datacenter / proxy-farm ISP floor: prevents notorious DC/transit
+    // ASNs from sneaking past as "safe residential" if a remote API misclassifies them.
+    let mut high_risk_dc_isp: Option<String> = None;
+    for candidate in nc
+        .as_organization
+        .as_deref()
+        .into_iter()
+        .chain(nc.company_name.as_deref())
+        .chain(nc.asn.as_deref())
+        .chain(ok_providers.iter().filter_map(|p| p.org.as_deref()))
+        .chain(ok_providers.iter().filter_map(|p| p.asn.as_deref()))
+    {
+        if classify_isp_tier(candidate) == ProxyIspTier::DatacenterHighRisk {
+            high_risk_dc_isp = Some(candidate.trim().to_string());
+            break;
+        }
+    }
+    if let Some(ref matched_isp) = high_risk_dc_isp {
+        risk_flags.push(format!("高危机房/代理商 ISP ({matched_isp})"));
+        if dc_voters.is_empty() {
+            dc_voters.push("本地高危机房库".to_string());
+        }
+    }
+
     // 3. IP type consensus & disagreement analysis
     let mut disagreements: Vec<String> = Vec::new();
     let ip_type_consensus = match (res_voters.is_empty(), dc_voters.is_empty()) {
@@ -766,6 +888,9 @@ pub fn build_aggregated_report(
         }
         if proxy_vpn_hits >= 2 || abuser_hits >= 2 {
             avg = avg.min(40);
+        }
+        if high_risk_dc_isp.is_some() {
+            avg = avg.min(55);
         }
         Some(avg)
     } else {
@@ -947,5 +1072,46 @@ mod tests {
         assert_eq!(agg_mixed.ip_type_consensus, "mixed");
         assert!(agg_mixed.has_disagreement);
         assert_eq!(agg_mixed.verdict, "caution");
+    }
+
+    #[test]
+    fn test_ipv4_slash24_and_high_risk_dc_isp_floor() {
+        assert_eq!(ipv4_slash24("203.0.113.50").as_deref(), Some("203.0.113.0/24"));
+        assert_eq!(ipv4_slash24(" 198.51.100.1 ").as_deref(), Some("198.51.100.0/24"));
+        assert_eq!(ipv4_slash24("2607:6bc0::1"), None);
+        assert_eq!(ipv4_slash24("not-an-ip"), None);
+
+        // Notorious DC / proxy-farm ISPs are flagged; real residential ISPs (including Shaw / Google Fiber) are NOT.
+        for bad in ["M247 Europe SRL", "Cogent Communications", "Hetzner Online GmbH", "Vultr Holdings", "Bright Data Ltd"] {
+            assert_eq!(classify_isp_tier(bad), ProxyIspTier::DatacenterHighRisk, "must flag {bad}");
+        }
+        for good in ["Comcast Cable", "Shaw Communications", "Google Fiber Inc.", "AT&T Services", "NTT Communications", "Deutsche Telekom AG"] {
+            assert_ne!(classify_isp_tier(good), ProxyIspTier::DatacenterHighRisk, "must not false-flag {good}");
+        }
+
+        // Even if remote APIs misclassify M247 as 95-score residential, local floor caps score & prevents "safe".
+        let nc_misclassified = NetCoffeeCheckResult {
+            ok: true,
+            checked_ip: Some("203.0.113.99".into()),
+            trust_score: Some(95),
+            is_residential: Some(true),
+            is_datacenter: Some(false),
+            country_code: Some("US".into()),
+            as_organization: Some("M247 Europe SRL".into()),
+            dns_leaked: Some(false),
+            dns_status: Some("safe".into()),
+            ..Default::default()
+        };
+        let agg = build_aggregated_report(
+            Some("203.0.113.99".into()),
+            &nc_misclassified,
+            Some(100),
+            vec![],
+            vec![],
+            "2026-12-28T00:00:00Z".into(),
+        );
+        assert_ne!(agg.verdict, "safe");
+        assert!(agg.composite_score.unwrap() <= 55);
+        assert!(agg.risk_flags.iter().any(|f| f.contains("M247")));
     }
 }
