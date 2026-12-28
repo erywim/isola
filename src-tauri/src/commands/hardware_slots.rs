@@ -362,6 +362,11 @@ pub async fn upgrade_magpie_account_to_hardware_slot(
     .await
     .map_err(|e| format!("检查硬件槽组件线程异常: {e}"))?;
     if !components.docker_running {
+        crate::installer::record_middleware_demand(
+            "docker",
+            None,
+            "升级为硬件隔离槽需要运行 Docker / OrbStack",
+        );
         return Err("Docker / OrbStack 引擎未运行，请先启动后再升级为硬件隔离槽（当前本机 Claude 会话未受影响）。".to_string());
     }
     if !components.egress_image_ready || !components.slot_image_ready {
@@ -502,6 +507,11 @@ pub async fn switch_hardware_slot_mode(
     .await
     .map_err(|e| format!("检查硬件槽组件线程异常: {e}"))?;
     if !components.docker_running {
+        crate::installer::record_middleware_demand(
+            "docker",
+            None,
+            "启用硬件隔离槽需要运行 Docker / OrbStack",
+        );
         return Err("Docker / OrbStack 引擎未运行，请先启动后再启用硬件隔离槽（当前本机 Claude 会话未受影响）。".to_string());
     }
     if !components.egress_image_ready || !components.slot_image_ready {

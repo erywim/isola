@@ -1646,6 +1646,9 @@ export const NodesView: React.FC<Props> = React.memo(({
             const socksChecking = Boolean(
               socksBinding && socksBinding.listening && socksBinding.health === "checking"
             );
+            const socksStandby = Boolean(
+              socksBinding && socksBinding.listening && socksBinding.health === "standby"
+            );
             const socksHeartbeatTime = socksBinding?.lastHeartbeatAt
               ? HEARTBEAT_TIME_FMT.format(socksBinding.lastHeartbeatAt * 1000)
               : null;
@@ -1776,6 +1779,8 @@ export const NodesView: React.FC<Props> = React.memo(({
                             ? "bg-rose-50 hover:bg-rose-100/80 text-rose-800 border border-rose-200/90"
                             : socksChecking
                             ? "bg-amber-50 hover:bg-amber-100/80 text-amber-800 border border-amber-200/80"
+                            : socksStandby
+                            ? "bg-black/[0.04] hover:bg-black/[0.07] text-[#515154] border border-black/[0.08]"
                             : "bg-emerald-50 hover:bg-emerald-100/80 text-emerald-800"
                         }`}
                         title={
@@ -1783,6 +1788,8 @@ export const NodesView: React.FC<Props> = React.memo(({
                             ? socksBinding?.healthDetail ?? "本地 SOCKS5 通道已掉线"
                             : socksChecking
                             ? "正在执行端到端心跳验证..."
+                            : socksStandby
+                            ? socksBinding?.healthDetail ?? "待命：当前未使用，使用前请开启 Clash"
                             : `点击复制 socks5://127.0.0.1:${node.localSocksPort}${
                                 socksHeartbeatTime
                                   ? `（最近心跳通过：${socksHeartbeatTime}${
@@ -1800,6 +1807,8 @@ export const NodesView: React.FC<Props> = React.memo(({
                               ? "bg-rose-500 animate-pulse"
                               : socksChecking
                               ? "bg-amber-400"
+                              : socksStandby
+                              ? "bg-slate-400"
                               : socksLive
                               ? "bg-emerald-500"
                               : "bg-amber-400"
@@ -1810,6 +1819,8 @@ export const NodesView: React.FC<Props> = React.memo(({
                           <span className="font-sans font-semibold text-[10.5px]">· 已掉线</span>
                         ) : socksChecking ? (
                           <span className="font-sans font-medium text-[10.5px]">· 检测中</span>
+                        ) : socksStandby ? (
+                          <span className="font-sans font-medium text-[10.5px]">· 待命</span>
                         ) : socksBinding?.latencyMs ? (
                           <span className="font-sans text-[10.5px] opacity-85">
                             · 在线 {socksBinding.latencyMs}ms

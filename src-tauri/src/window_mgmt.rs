@@ -460,6 +460,8 @@ pub(crate) fn watchdog_tick(handle: &AppHandle) {
     }
     // Every tick too: a replaced Antigravity launcher is put back (Google has no system-wide guard).
     reconcile_ag_and_note(&mgr, &st);
+    // Every 5s tick: verify required local middlewares (Clash / Magpie / Docker) are running.
+    crate::poll_required_middlewares_tick(handle, &st);
     if tick % 6 == 0 {
         let mut notes = crate::installer::redirect_ide_bundled_claude();
         notes.extend(crate::installer::repoint_global_shim_if_needed());

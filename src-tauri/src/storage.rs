@@ -112,6 +112,7 @@ pub fn ensure_hub_dirs() -> Result<(), String> {
         "logs",
         "runtime",
         "runtime/profiles",
+        "runtime/demand",
         "runtime/open-shim",
         "runtime/magpie-open-shim",
         "accounts",

@@ -1489,7 +1489,7 @@ fn is_live_claude_pid(pid: u32) -> bool {
         .is_some_and(|cmd| cmd.to_ascii_lowercase().contains("claude"))
 }
 
-fn get_account_active_pids_with_snapshot(
+pub(crate) fn get_account_active_pids_with_snapshot(
     acc: &AccountProfile,
     proc_snap: &[(u32, String)],
 ) -> (Vec<u32>, Vec<u32>) {
@@ -2597,6 +2597,21 @@ fn split_env_content(state: &AppState) -> String {
     let splits = crate::singbox::split_ports(state);
     let clash = crate::singbox::normal_clash_port(state);
     let ag = crate::singbox::antigravity_split_port(state);
+    let ag_detour_port = state
+        .antigravity
+        .active_account_id
+        .as_deref()
+        .and_then(|aid| {
+            state
+                .service_accounts
+                .iter()
+                .find(|a| a.id == aid && a.provider == ServiceProvider::Antigravity)
+        })
+        .and_then(|sa| sa.node_id.as_deref())
+        .and_then(|nid| state.nodes.iter().find(|n| n.id == nid))
+        .filter(|n| n.detour_enabled && n.detour_port != 0)
+        .map(|n| n.detour_port.to_string())
+        .unwrap_or_default();
     let account_splits: Vec<u16> = splits
         .iter()
         .copied()
@@ -2615,9 +2630,10 @@ fn split_env_content(state: &AppState) -> String {
     blocked.sort_unstable();
     blocked.dedup();
     format!(
-        "SPLIT_SHELL_PORT={}\nSPLIT_AG_PORT={}\nSPLIT_ACCOUNT_PORTS={}\nCLASH_PORT={}\nBLOCKED_PORTS={}\n",
+        "SPLIT_SHELL_PORT={}\nSPLIT_AG_PORT={}\nAG_DETOUR_PORT={}\nSPLIT_ACCOUNT_PORTS={}\nCLASH_PORT={}\nBLOCKED_PORTS={}\n",
         crate::guard_spec::SHELL_SPLIT_PORT,
         shell_quote(&ag.map(|p| p.to_string()).unwrap_or_default()),
+        shell_quote(&ag_detour_port),
         shell_quote(&port_list(&account_splits)),
         clash,
         shell_quote(&port_list(&blocked)),
@@ -2828,6 +2844,23 @@ loopback_url_port() {{
   fi
 }}
 
+check_local_clash_port() {{
+  local p="$1"
+  [[ "$p" =~ ^[1-9][0-9]*$ ]] || return 1
+  /usr/bin/nc -z -G 1 127.0.0.1 "$p" >/dev/null 2>&1
+}}
+
+record_middleware_demand() {{
+  local mw="$1" port="${{2:-0}}" reason="${{3:-}}"
+  local dir="$HUB_ROOT/runtime/demand"
+  [[ -d "$dir" ]] || /bin/mkdir -m 700 -p "$dir" 2>/dev/null || true
+  local tmp="$dir/$mw.tmp.$$"
+  if printf '%s\t%s\t%s\n' "$(/bin/date +%s)" "$port" "$reason" > "$tmp" 2>/dev/null; then
+    /bin/chmod 600 "$tmp" 2>/dev/null || true
+    /bin/mv -f "$tmp" "$dir/$mw" 2>/dev/null || /bin/rm -f "$tmp" 2>/dev/null || true
+  fi
+}}
+
 apply_common_antitelemetry() {{
   unset CLAUDE_HUB_ACTIVE_ALIAS
   unset CLAUDE_CODE_ENABLE_TELEMETRY CLAUDE_CODE_ENHANCED_TELEMETRY_BETA
@@ -2881,6 +2914,11 @@ exec_magpie_bound_backend() {{
   require_network_guard
   if ! require_hub_listener "$MB_PORT"; then
     printf '已阻止启动：Magpie 账号 "%s" 绑定的专属端口 (127.0.0.1:%s) 未由 Isola 内置代理引擎监听。\n请打开 Isola 启动内置代理引擎后再试。\n' "${{MB_NAME:-未知}}" "$MB_PORT" >&2
+    exit 1
+  fi
+  if [[ -n "${{MB_DETOUR_PORT:-}}" ]] && ! check_local_clash_port "$MB_DETOUR_PORT"; then
+    record_middleware_demand "clash" "$MB_DETOUR_PORT" "Magpie 后端账号「${{MB_NAME:-未知}}」需要 Clash 跳板"
+    printf '已阻止启动：Magpie 账号 "%s" 绑定的节点已开启 Clash 跳板，但本机 Clash (127.0.0.1:%s) 未运行。\n请先启动 Clash Verge（规则模式）后再试。\n' "${{MB_NAME:-未知}}" "$MB_DETOUR_PORT" >&2
     exit 1
   fi
 
@@ -3121,9 +3159,15 @@ if [[ "$PROFILE_KIND" == "magpie" ]]; then
   # Verify Magpie loopback port is actually listening
   magpie_port="$(loopback_url_port "$magpie_url")"
   if [[ -z "$magpie_port" ]] || ! /usr/bin/nc -z -G 1 127.0.0.1 "$magpie_port" >/dev/null 2>&1; then
+    record_middleware_demand "magpie" "${{magpie_port:-3425}}" "Claude CLI 正在请求连接 Magpie 服务"
     printf '已阻止启动：Magpie 本地服务 (127.0.0.1:%s) 未运行。请先启动 Magpie 或切到官方代理账号。\n' "$magpie_port" >&2
     exit 1
   fi
+
+  # Register Magpie frontend Claude PID so Isola knows a live Claude session actively relies on Magpie.
+  /bin/mkdir -m 700 -p "$HUB_ROOT/runtime/pids/magpie" 2>/dev/null || true
+  printf '%s\n' "$$" > "$HUB_ROOT/runtime/pids/magpie/$$.pid" 2>/dev/null || true
+  /bin/chmod 600 "$HUB_ROOT/runtime/pids/magpie/$$.pid" 2>/dev/null || true
 
   # Pin the Magpie base URL (model traffic) and clear official OAuth/API overrides.
   # Magpie frontend never contacts Anthropic directly (in-split-shell rejects Anthropic and real
@@ -3140,6 +3184,9 @@ if [[ "$PROFILE_KIND" == "magpie" ]]; then
 
   # Tools use the split port: Claude is refused there, everything else goes through Clash.
   if load_split_env && {{ already_confined || require_hub_listener "$SPLIT_SHELL_PORT"; }}; then
+    if ! already_confined && [[ -n "${{CLASH_PORT:-}}" ]] && ! check_local_clash_port "$CLASH_PORT"; then
+      printf '[Isola] 提示：未检测到本机 Clash (127.0.0.1:%s)；Magpie 对话不受影响，但本次会话内访问 GitHub / pnpm 等日常外网需要开启 Clash（规则模式）。\n' "$CLASH_PORT" >&2
+    fi
     proxy="http://127.0.0.1:$SPLIT_SHELL_PORT"
     export HTTP_PROXY="$proxy" HTTPS_PROXY="$proxy" ALL_PROXY="$proxy"
     export http_proxy="$proxy" https_proxy="$proxy" all_proxy="$proxy"
@@ -3188,6 +3235,14 @@ fi
 if ! already_confined && ! require_hub_listener "$split"; then
   printf '已阻止启动：账号 "%s" 对应的本地代理 (127.0.0.1:%s) 未由 Isola 内置代理引擎监听。\n请打开 Isola 启动代理引擎后再试。\n' "$PROFILE_NAME" "$split" >&2
   exit 1
+fi
+if ! already_confined && [[ -n "${{PROFILE_DETOUR_PORT:-}}" ]] && ! check_local_clash_port "$PROFILE_DETOUR_PORT"; then
+  record_middleware_demand "clash" "$PROFILE_DETOUR_PORT" "官方账号「$PROFILE_NAME」需要 Clash 跳板"
+  printf '已阻止启动：账号 "%s" 绑定的节点已开启 Clash 跳板，但本机 Clash (127.0.0.1:%s) 未运行。\n请先启动 Clash Verge（规则模式）后再试。\n' "$PROFILE_NAME" "$PROFILE_DETOUR_PORT" >&2
+  exit 1
+fi
+if ! already_confined && [[ -z "${{PROFILE_DETOUR_PORT:-}}" && -n "${{CLASH_PORT:-}}" ]] && ! check_local_clash_port "$CLASH_PORT"; then
+  printf '[Isola] 提示：未检测到本机 Clash (127.0.0.1:%s)；Claude 对话不受影响，但本次会话内访问 GitHub / pnpm 等日常外网需要开启 Clash（规则模式）。\n' "$CLASH_PORT" >&2
 fi
 
 mkdir -m 700 -p "$PROFILE_CONFIG_DIR" "$PROFILE_CONFIG_DIR/tmp" "$PROFILE_CONFIG_DIR/cache" "$HUB_ROOT/runtime/pids/$PROFILE_ID"

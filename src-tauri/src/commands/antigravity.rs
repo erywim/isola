@@ -428,6 +428,7 @@ pub async fn launch_service_account_browser(
         .ok_or_else(|| "该账号尚未分配本地代理端口".to_string())?;
     let singbox = Arc::clone(&mgr.singbox);
     tokio::task::spawn_blocking(move || {
+        crate::installer::ensure_node_clash_detour_listening(&node)?;
         if !is_live_config_in_sync(&snapshot) || !is_port_listening(port) {
             singbox.start_or_reload(&snapshot)?;
         }
@@ -741,7 +742,13 @@ pub async fn test_antigravity_gateway(
     let node_id_pre = node_id.clone();
     let label_pre = label.clone();
     let pre_res = tokio::task::spawn_blocking(move || -> Result<Option<ActionFeedback>, String> {
-        if detour_enabled && is_proxy_proto && !is_port_listening(detour_port) {
+        let _ = is_proxy_proto;
+        if detour_enabled && detour_port != 0 && !is_port_listening(detour_port) {
+            crate::installer::record_middleware_demand(
+                "clash",
+                Some(detour_port),
+                &format!("实测「{label_pre}」需要 Clash 跳板"),
+            );
             let msg = format!(
                 "未检测到本地 Clash 跳板端口 {detour_host}:{detour_port}，请先启动 Clash 后再测。"
             );

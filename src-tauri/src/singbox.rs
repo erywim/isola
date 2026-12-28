@@ -3886,14 +3886,21 @@ impl SingboxManager {
         }
         let app_mgmt = crate::installer::inspect_app_management_status();
 
-        // Live end-to-end health evaluation for EVERY active port (never show false green when
-        // Clash detour is dead/offline or sing-box.log is actively logging outbound EOF/timeouts!)
-        let any_active_detour = active_ports.iter().any(|b| {
+        // Lazy workload usage snapshot: only middlewares & detour ports actually in use (or
+        // recently demanded) raise required/unhealthy alerts; idle detour ports stay in standby.
+        let active_usage = crate::installer::inspect_active_workloads(state);
+        let any_used_detour = active_ports.iter().any(|b| {
             node_map
                 .get(b.node_id.as_str())
                 .is_some_and(|n| n.detour_enabled)
+                && active_usage.is_node_in_use(state, &b.node_id)
         });
-        let mut clash_detour = if any_active_detour {
+        let any_detour_port_up = active_ports.iter().any(|b| {
+            node_map
+                .get(b.node_id.as_str())
+                .is_some_and(|n| n.detour_enabled && n.detour_port != 0 && port_up(n.detour_port))
+        });
+        let mut clash_detour = if any_used_detour || any_detour_port_up {
             Some(crate::antigravity::inspect_clash_detour_health())
         } else {
             None
@@ -3981,11 +3988,19 @@ impl SingboxManager {
                         .entry(node.detour_port)
                         .or_insert_with(|| port_up(node.detour_port));
                     if !jump_up {
-                        b.health = "unhealthy".to_string();
-                        b.health_detail = Some(format!(
-                            "本地 Clash 跳板端口 {}:{} 未监听，请先启动 Clash Verge",
-                            node.detour_host, node.detour_port
-                        ));
+                        if active_usage.is_node_in_use(state, &b.node_id) {
+                            b.health = "unhealthy".to_string();
+                            b.health_detail = Some(format!(
+                                "本地 Clash 跳板端口 {}:{} 未监听，请先启动 Clash Verge",
+                                node.detour_host, node.detour_port
+                            ));
+                        } else {
+                            b.health = "standby".to_string();
+                            b.health_detail = Some(format!(
+                                "待命：当前未使用，使用前请开启 Clash（端口 {}）",
+                                node.detour_port
+                            ));
+                        }
                         continue;
                     }
                     if let Some(ref cd) = clash_detour {
@@ -4047,6 +4062,13 @@ impl SingboxManager {
             }
         }
 
+        let clash_requirement = Some(crate::installer::inspect_clash_requirement_with_usage(
+            state,
+            &active_usage,
+        ));
+        let middleware_statuses =
+            crate::installer::inspect_middleware_statuses_with_usage(state, &active_usage);
+
         EngineStatus {
             running,
             pid,
@@ -4068,6 +4090,8 @@ impl SingboxManager {
             app_management_state: app_mgmt.state.to_string(),
             app_bundle_path: app_mgmt.app_bundle_path,
             clash_detour,
+            clash_requirement,
+            middleware_statuses,
             monitor_last_sweep_at: self.monitor_last_sweep_at(),
             monitor_interval_secs: LIVE_MONITOR_INTERVAL_SECS,
         }

@@ -1130,6 +1130,9 @@ pub async fn probe_node(
             .ok_or_else(|| "未找到该节点".to_string())?
     };
 
+    // Fail fast with an actionable prompt when this node uses Clash detour and Clash is not running.
+    crate::installer::ensure_node_clash_detour_listening(&node)?;
+
     let mut result = probe_node_ephemeral(&node).await?;
     let mut upgraded_to_socks = false;
 

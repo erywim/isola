@@ -44,8 +44,9 @@ use crate::magpie_bridge::{
 use crate::models::{AccountKind, AppState, EngineStatus, PreflightReport, StartupPermissions};
 use crate::notifications::{
     build_clash_auto_switched_notification, macos_notifications, plan_health_notifications,
-    should_attempt_clash_auto_failover, ClashAutoSwitchEvent, MonitorNotifyRecord,
-    NotificationClickTarget, SweepNodeNotificationInput, CLASH_DETOUR_NOTIFY_KEY,
+    plan_middleware_notifications, should_attempt_clash_auto_failover, ClashAutoSwitchEvent,
+    MonitorNotifyRecord, NotificationClickTarget, SweepNodeNotificationInput,
+    CLASH_DETOUR_NOTIFY_KEY,
 };
 use crate::singbox::{
     auto_resolve_port_conflicts, read_log_tail, run_lightweight_heartbeat_via_port_async,
@@ -113,7 +114,7 @@ impl ManagedState {
     }
 }
 
-fn update_tray_health_indicator(app: &AppHandle, eng: &EngineStatus) {
+pub(crate) fn update_tray_health_indicator(app: &AppHandle, eng: &EngineStatus) {
     let total = eng.active_ports.len();
     let unhealthy: Vec<&crate::models::PortBinding> = eng
         .active_ports
@@ -124,8 +125,28 @@ fn update_tray_health_indicator(app: &AppHandle, eng: &EngineStatus) {
         .clash_detour
         .as_ref()
         .is_some_and(|c| c.checked && !c.ok);
+    let missing_strict_mw: Vec<&crate::models::MiddlewareHealthItem> = eng
+        .middleware_statuses
+        .iter()
+        .filter(|m| m.needed && m.strict_required && !m.running)
+        .collect();
+    let missing_soft_mw: Vec<&crate::models::MiddlewareHealthItem> = eng
+        .middleware_statuses
+        .iter()
+        .filter(|m| m.needed && !m.strict_required && !m.running)
+        .collect();
 
-    let (tooltip, menu_label) = if !eng.running {
+    let (tooltip, menu_label) = if !missing_strict_mw.is_empty() {
+        let names = missing_strict_mw
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect::<Vec<_>>()
+            .join(" / ");
+        (
+            format!("Isola · ⚠️ {names} 未运行"),
+            format!("⚠️ 需要开启：{names}"),
+        )
+    } else if !eng.running {
         (
             "Isola · 引擎已停止".to_string(),
             "○ 代理引擎已停止".to_string(),
@@ -155,23 +176,49 @@ fn update_tray_health_indicator(app: &AppHandle, eng: &EngineStatus) {
                 first.port
             ),
         )
+    } else if !missing_soft_mw.is_empty() {
+        let names = missing_soft_mw
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect::<Vec<_>>()
+            .join(" / ");
+        (
+            format!("Isola · 建议开启 {names}（日常分流）"),
+            format!("◐ 建议开启 {names}（GitHub/pnpm 分流）"),
+        )
     } else if total == 0 {
         (
             "Isola · 引擎待命（0 端口）".to_string(),
             "● 实时监控中 · 暂无活跃端口".to_string(),
         )
-    } else if eng.active_ports.iter().all(|p| p.health == "healthy") {
-        let min_lat = eng
+    } else if eng
+        .active_ports
+        .iter()
+        .all(|p| p.health == "healthy" || p.health == "standby")
+    {
+        let online_count = eng
             .active_ports
             .iter()
-            .filter_map(|p| p.latency_ms)
-            .min()
-            .map(|ms| format!(" · {ms}ms"))
-            .unwrap_or_default();
-        (
-            format!("Isola · {total} 个端口在线{min_lat}"),
-            format!("● 实时监控正常 · {total} 个端口在线{min_lat}"),
-        )
+            .filter(|p| p.health == "healthy")
+            .count();
+        if online_count == 0 {
+            (
+                format!("Isola · 引擎待命（{total} 端口待命）"),
+                format!("● 引擎待命 · {total} 个端口按需启用"),
+            )
+        } else {
+            let min_lat = eng
+                .active_ports
+                .iter()
+                .filter_map(|p| p.latency_ms)
+                .min()
+                .map(|ms| format!(" · {ms}ms"))
+                .unwrap_or_default();
+            (
+                format!("Isola · {online_count} 个端口在线{min_lat}"),
+                format!("● 实时监控正常 · {online_count} 个端口在线{min_lat}"),
+            )
+        }
     } else {
         (
             format!("Isola · 正在巡检 {total} 个端口"),
@@ -198,6 +245,68 @@ fn update_tray_health_indicator(app: &AppHandle, eng: &EngineStatus) {
     }
 }
 
+/// Fast 5-second background middleware liveness poll (Clash / Magpie / Docker).
+/// Runs 24/7 inside `watchdog_tick` even when Isola's window is closed/hidden:
+/// pushes UI updates immediately on any state transition, updates the macOS menu bar tray,
+/// fires edge-triggered desktop notifications (with 10-min cooldown), and wakes the active
+/// heartbeat sweep immediately when Clash comes back online.
+pub(crate) fn poll_required_middlewares_tick(app: &AppHandle, state: &AppState) {
+    sys_fast::invalidate_port_cache();
+    let items = crate::installer::inspect_middleware_statuses(state);
+    type MwSig = Vec<(String, bool, bool, bool, Option<u16>, Option<u16>)>;
+    let sig: MwSig = items
+        .iter()
+        .map(|m| {
+            (
+                m.id.clone(),
+                m.needed,
+                m.strict_required,
+                m.running,
+                m.expected_port,
+                m.detected_port,
+            )
+        })
+        .collect();
+
+    static LAST_MW_SIG: OnceLock<Mutex<Option<MwSig>>> = OnceLock::new();
+    let sig_lock = LAST_MW_SIG.get_or_init(|| Mutex::new(None));
+    let (changed, clash_just_recovered) = match sig_lock.lock() {
+        Ok(mut guard) => {
+            let prev_clash_down = guard
+                .as_ref()
+                .and_then(|prev| prev.iter().find(|x| x.0 == "clash"))
+                .is_some_and(|x| x.1 && !x.3);
+            let now_clash_up = sig
+                .iter()
+                .find(|x| x.0 == "clash")
+                .is_some_and(|x| x.1 && x.3);
+            let is_changed = guard.as_ref() != Some(&sig);
+            *guard = Some(sig);
+            (is_changed, prev_clash_down && now_clash_up)
+        }
+        Err(_) => (false, false),
+    };
+
+    let mgr = app.state::<ManagedState>();
+    let dispatches = if let Ok(mut n_map) = mgr.monitor_last_notified.lock() {
+        plan_middleware_notifications(Instant::now(), &mut n_map, &items)
+    } else {
+        Vec::new()
+    };
+    for dispatch in dispatches {
+        macos_notifications::send_health_notification(&dispatch);
+    }
+
+    if changed {
+        let eng = mgr.singbox.status(state);
+        update_tray_health_indicator(app, &eng);
+        let _ = app.emit("proxy-health-updated", &eng);
+        if clash_just_recovered {
+            mgr.wake_health_monitor();
+        }
+    }
+}
+
 /// Active end-to-end heartbeat sweep across every distinct active node currently mapped to a
 /// live `sing-box` port. Never touches Anthropic/Claude; uses 0-byte HTTP 204 endpoints with
 /// 1 retry, refreshes Clash mihomo live delay on detour failure, updates macOS tray + fires
@@ -210,6 +319,8 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
     };
 
     let mut pre_status = mgr.singbox.status(&snapshot);
+    // Sync middleware alerts on startup sweep too (so missing Clash/Magpie/Docker surfaces within 2s of launch).
+    poll_required_middlewares_tick(app, &snapshot);
     if !pre_status.running || pre_status.active_ports.is_empty() {
         mgr.singbox.set_monitor_last_sweep_now();
         pre_status.monitor_last_sweep_at = mgr.singbox.monitor_last_sweep_at();
@@ -218,7 +329,10 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
         return pre_status;
     }
 
-    // Deduplicate active ports by node_id (prioritize local SOCKS5 ports first so browser gateways check first)
+    // Deduplicate active ports by node_id (prioritize local SOCKS5 ports first so browser gateways check first).
+    // Lazy skip: detour nodes that are NOT currently in use while Clash is closed stay in standby
+    // (never triggering false drop alerts or desktop notifications).
+    let active_usage = crate::installer::inspect_active_workloads(&snapshot);
     let mut targets: Vec<(crate::models::ProxyNode, u16, String, bool)> = Vec::new();
     let mut seen_nodes: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut ordered_ports = pre_status.active_ports.clone();
@@ -229,6 +343,13 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
             continue;
         }
         if let Some(node) = snapshot.nodes.iter().find(|n| n.id == pb.node_id) {
+            if node.detour_enabled
+                && node.detour_port != 0
+                && !is_port_listening(node.detour_port)
+                && !active_usage.is_node_in_use(&snapshot, &node.id)
+            {
+                continue;
+            }
             // `pb.listening` in `pre_status` was ALREADY verified against `foreign_held_ports`!
             targets.push((node.clone(), pb.port, pb.account_name.clone(), pb.listening));
         }
@@ -1201,6 +1322,9 @@ pub fn run() {
             commands::accounts::get_pending_login_url,
             commands::accounts::dismiss_pending_login_url,
             commands::accounts::execute_preflight_action,
+            commands::accounts::launch_clash_app,
+            commands::accounts::launch_middleware_app,
+            commands::accounts::dismiss_middleware_demand,
             commands::accounts::run_diagnostics,
             commands::accounts::audit_multi_account_isolation,
             commands::accounts::get_security_guards,

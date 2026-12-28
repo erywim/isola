@@ -677,6 +677,29 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
     items.push(build_pf_guard_item(&pf_guard));
     let clash_guard = clash_guard_status();
     items.push(build_clash_guard_item(&clash_guard));
+    for mw in inspect_middleware_statuses(state) {
+        if mw.needed && !mw.running {
+            let (id, title, action_id) = match mw.id.as_str() {
+                "clash" => ("clash_running", "Clash 运行状态", "launch_clash_app"),
+                "magpie" => ("magpie_running", "Magpie 运行状态", "launch_magpie_app"),
+                "docker" => ("docker_running", "Docker / OrbStack 运行状态", "launch_docker_app"),
+                _ => continue,
+            };
+            let btn_label = mw
+                .app_name
+                .as_deref()
+                .map(|n| format!("启动 {n}"))
+                .unwrap_or_else(|| format!("启动 {}", mw.name));
+            items.push(preflight_item(
+                id,
+                title,
+                CheckStatus::Warning,
+                mw.summary,
+                mw.can_launch.then_some((action_id, btn_label.as_str())),
+                None,
+            ));
+        }
+    }
     let (singbox_sandbox_active, singbox_sandbox_can_reload, singbox_sandbox_detail) =
         inspect_singbox_sandbox_status(state);
     items.push(build_singbox_sandbox_item(
@@ -3843,6 +3866,872 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::
     None
 }
 
+fn find_installed_clash_app() -> Option<(String, PathBuf)> {
+    let candidates: &[(&[&str], &str)] = &[
+        (&["Clash Verge.app"], "Clash Verge"),
+        (&["Mihomo Party.app", "Clash Party.app"], "Mihomo Party"),
+        (&["FlClash.app"], "FlClash"),
+        (&["ClashX Pro.app", "ClashX.app"], "ClashX"),
+        (&["Surge.app"], "Surge"),
+    ];
+    for (bundles, label) in candidates {
+        if let Some(path) = find_app_bundle(bundles) {
+            return Some(((*label).to_string(), path));
+        }
+    }
+    None
+}
+
+/// Transient user-triggered middleware demand TTL (5 minutes).
+/// Prevents nagging when the user only probed/invoked once and moved on, while still giving
+/// an immediate banner + notification + 1-click launch right after a failed on-demand attempt.
+const MIDDLEWARE_DEMAND_TTL_SECS: i64 = 300;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MiddlewareDemand {
+    pub recorded_at: i64,
+    pub port: Option<u16>,
+    pub reason: String,
+}
+
+fn middleware_demand_path(id: &str) -> Option<PathBuf> {
+    let clean = id.trim().to_ascii_lowercase();
+    if clean.is_empty()
+        || clean.len() > 32
+        || !clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    Some(hub_root().join("runtime").join("demand").join(clean))
+}
+
+/// Record an on-demand request for a local middleware (`"clash"` | `"magpie"` | `"docker"` | `"antigravity"`).
+/// Written atomically to `runtime/demand/<id>` so both bash shims and Rust IPC commands share
+/// one zero-dependency lazy-demand channel.
+pub fn record_middleware_demand(id: &str, port: Option<u16>, reason: &str) {
+    let Some(path) = middleware_demand_path(id) else {
+        return;
+    };
+    let clean_reason: String = reason
+        .chars()
+        .map(|c| if matches!(c, '\t' | '\r' | '\n') { ' ' } else { c })
+        .collect();
+    let payload = format!(
+        "{}\t{}\t{}\n",
+        Utc::now().timestamp(),
+        port.unwrap_or(0),
+        clean_reason.trim()
+    );
+    let _ = crate::storage::atomic_write_fast(&path, payload.as_bytes(), 0o600);
+}
+
+pub fn clear_middleware_demand(id: &str) {
+    if let Some(path) = middleware_demand_path(id) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+pub fn read_active_middleware_demand(id: &str) -> Option<MiddlewareDemand> {
+    read_active_middleware_demand_at(id, Utc::now().timestamp())
+}
+
+fn read_active_middleware_demand_at(id: &str, now_unix: i64) -> Option<MiddlewareDemand> {
+    let path = middleware_demand_path(id)?;
+    let raw = fs::read_to_string(&path).ok()?;
+    let line = raw.lines().next()?.trim();
+    let mut parts = line.splitn(3, '\t');
+    let recorded_at = parts.next()?.trim().parse::<i64>().ok()?;
+    let port_raw = parts.next().unwrap_or("0").trim().parse::<u16>().unwrap_or(0);
+    let reason = parts.next().unwrap_or("").trim().to_string();
+    let age = now_unix - recorded_at;
+    if age > MIDDLEWARE_DEMAND_TTL_SECS || age < -60 {
+        let _ = fs::remove_file(&path);
+        return None;
+    }
+    Some(MiddlewareDemand {
+        recorded_at,
+        port: (port_raw > 0).then_some(port_raw),
+        reason,
+    })
+}
+
+/// Snapshot of which Isola workloads are ACTUALLY in use right now (running processes, open
+/// isolated browsers, active sign-in slots, or fresh on-demand attempts).
+///
+/// Lazy-loading invariant: static configuration in `state.json` alone NEVER marks a local
+/// middleware (`clash`, `magpie`, `docker`) as required. Only active or just-demanded workloads do.
+#[derive(Debug, Clone, Default)]
+pub struct ActiveWorkloadUsage {
+    pub active_official_account_ids: std::collections::HashSet<String>,
+    pub magpie_live_session: bool,
+    pub magpie_active_binding_ids: std::collections::HashSet<String>,
+    pub magpie_demand: Option<MiddlewareDemand>,
+    pub active_hardware_slot_ids: std::collections::HashSet<String>,
+    pub docker_live_session: bool,
+    pub docker_demand: Option<MiddlewareDemand>,
+    pub antigravity_live: bool,
+    pub antigravity_demand: Option<MiddlewareDemand>,
+    pub active_service_account_ids: std::collections::HashSet<String>,
+    pub active_local_socks_node_ids: std::collections::HashSet<String>,
+    pub clash_demand: Option<MiddlewareDemand>,
+}
+
+impl ActiveWorkloadUsage {
+    pub fn magpie_active(&self) -> bool {
+        self.magpie_live_session || self.magpie_demand.is_some()
+    }
+
+    pub fn antigravity_active(&self) -> bool {
+        self.antigravity_live || self.antigravity_demand.is_some()
+    }
+
+    /// True if `node_id` is currently referenced by any active/demanded workload.
+    pub fn is_node_in_use(&self, state: &AppState, node_id: &str) -> bool {
+        if self.active_local_socks_node_ids.contains(node_id) {
+            return true;
+        }
+        for acc in &state.accounts {
+            if acc.kind == AccountKind::Official
+                && self.active_official_account_ids.contains(&acc.id)
+                && acc.node_id.as_deref() == Some(node_id)
+            {
+                return true;
+            }
+        }
+        if self.magpie_active() {
+            if self.magpie_active_binding_ids.is_empty() {
+                if state
+                    .magpie_bindings
+                    .iter()
+                    .any(|b| b.node_id.as_deref() == Some(node_id))
+                {
+                    return true;
+                }
+            } else if state.magpie_bindings.iter().any(|b| {
+                self.magpie_active_binding_ids.contains(&b.id)
+                    && b.node_id.as_deref() == Some(node_id)
+            }) {
+                return true;
+            }
+        }
+        if let Some(ref slot) = state.magpie_signin_slot {
+            if slot.expires_at_unix > Utc::now().timestamp() && slot.node_id == node_id {
+                return true;
+            }
+        }
+        if self.antigravity_active() {
+            if let Some(active_ag) = state.antigravity.active_account_id.as_deref() {
+                if state.service_accounts.iter().any(|a| {
+                    a.id == active_ag
+                        && a.provider == crate::models::ServiceProvider::Antigravity
+                        && a.node_id.as_deref() == Some(node_id)
+                }) {
+                    return true;
+                }
+            }
+        }
+        for sa in &state.service_accounts {
+            if self.active_service_account_ids.contains(&sa.id)
+                && sa.node_id.as_deref() == Some(node_id)
+            {
+                return true;
+            }
+        }
+        for s in &state.hardware_slots {
+            if s.enabled
+                && self.active_hardware_slot_ids.contains(&s.id)
+                && s.node_id.as_deref() == Some(node_id)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn read_live_claude_pids_in_dir(dir_name: &str, proc_snap: &[(u32, String)]) -> Vec<u32> {
+    let dir = hub_root().join("runtime").join("pids").join(dir_name);
+    let mut pids = Vec::new();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if let Ok(raw) = fs::read_to_string(&p) {
+                if let Ok(pid) = raw.trim().parse::<u32>() {
+                    let live = proc_snap
+                        .iter()
+                        .find(|(pp, _)| *pp == pid)
+                        .map(|(_, cmd)| cmd.to_ascii_lowercase().contains("claude"))
+                        .unwrap_or_else(|| {
+                            sys_fast::pid_command_line(pid)
+                                .is_some_and(|c| c.to_ascii_lowercase().contains("claude"))
+                        });
+                    if live {
+                        pids.push(pid);
+                        continue;
+                    }
+                }
+            }
+            let _ = fs::remove_file(&p);
+        }
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+fn is_antigravity_process_entry(
+    pid: u32,
+    exe_path: Option<&Path>,
+    cmd: &str,
+    extra_names: &[String],
+) -> bool {
+    if pid == std::process::id() {
+        return false;
+    }
+    let exe_str = exe_path
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| cmd.split_whitespace().next().unwrap_or("").to_string());
+    let exe_base = exe_path
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or_else(|| exe_str.rsplit('/').next().unwrap_or(&exe_str))
+        .to_ascii_lowercase();
+    if exe_base == "claude-proxy-hub" {
+        return false;
+    }
+    if exe_str.contains("/Antigravity.app/Contents/") {
+        return true;
+    }
+    if exe_base == "antigravity"
+        || exe_base == "agy"
+        || exe_base.starts_with("agy.")
+        || exe_base.starts_with("agy-")
+        || exe_base.starts_with("agy_")
+    {
+        return true;
+    }
+    if exe_base.starts_with("language_server") {
+        let exe_lower = exe_str.to_ascii_lowercase();
+        let cmd_lower = cmd.to_ascii_lowercase();
+        if exe_lower.contains("antigravity")
+            || cmd_lower.contains("/agy-sessions/")
+            || cmd_lower.contains("antigravity")
+        {
+            return true;
+        }
+    }
+    if cmd.contains("isola-ag-launch") || cmd.contains("/antigravity/agy") {
+        return true;
+    }
+    extra_names
+        .iter()
+        .any(|n| !n.trim().is_empty() && exe_base == n.trim().to_ascii_lowercase())
+}
+
+fn is_real_claude_cli_entry(
+    pid: u32,
+    exe_path: Option<&Path>,
+    real_claude_bin: Option<&Path>,
+) -> bool {
+    if pid == std::process::id() {
+        return false;
+    }
+    let Some(exe) = exe_path else {
+        return false;
+    };
+    if real_claude_bin.is_some_and(|rc| rc == exe) {
+        return true;
+    }
+    let s = exe.to_string_lossy();
+    s.contains("/.local/share/claude/versions/")
+        || (s.contains("/anthropic.claude-code-") && s.contains("/resources/native-binar"))
+}
+
+/// Inspect which Isola workloads are actively running or recently demanded right now.
+/// Uses a single shared `sys_fast::process_snapshot()` (~1ms, zero subprocess forks).
+pub fn inspect_active_workloads(state: &AppState) -> ActiveWorkloadUsage {
+    use std::collections::{HashMap, HashSet};
+    let mut usage = ActiveWorkloadUsage::default();
+    let now_unix = Utc::now().timestamp();
+    let proc_snap = sys_fast::process_snapshot();
+
+    // 1. Official Claude accounts (live CLI PIDs or isolated Chrome)
+    let mut official_claude_pids: HashSet<u32> = HashSet::new();
+    for acc in &state.accounts {
+        if acc.kind != AccountKind::Official {
+            continue;
+        }
+        let (claude_pids, chrome_pids) =
+            crate::accounts::get_account_active_pids_with_snapshot(acc, &proc_snap);
+        for p in &claude_pids {
+            official_claude_pids.insert(*p);
+        }
+        if !claude_pids.is_empty() || !chrome_pids.is_empty() {
+            usage.active_official_account_ids.insert(acc.id.clone());
+        }
+    }
+
+    // 2. Magpie Claude sessions (frontend PIDs, backend binding PIDs, sign-in PIDs / slot, or
+    //    already-running real `claude` CLI not belonging to an Official account when default=magpie)
+    let mut magpie_frontend_pids = read_live_claude_pids_in_dir("magpie", &proc_snap);
+    let signin_pids = read_live_claude_pids_in_dir("signin", &proc_snap);
+    let active_signin_slot = state
+        .magpie_signin_slot
+        .as_ref()
+        .is_some_and(|s| s.expires_at_unix > now_unix);
+    for b in &state.magpie_bindings {
+        let bpids = crate::magpie_bridge::get_binding_active_claude_pids_with_snapshot(
+            &b.id, &proc_snap,
+        );
+        if !bpids.is_empty() {
+            usage.magpie_active_binding_ids.insert(b.id.clone());
+        }
+    }
+    let check_untracked_magpie_claude = state.default_account_id == "magpie"
+        && magpie_frontend_pids.is_empty()
+        && usage.magpie_active_binding_ids.is_empty();
+    let real_claude_bin = if check_untracked_magpie_claude {
+        resolve_real_claude_bin()
+    } else {
+        None
+    };
+
+    // 3. Single pass over process snapshot for Antigravity processes + untracked Magpie Claude
+    let extra_ag = &state.antigravity.extra_process_names;
+    for (pid, cmd) in proc_snap.iter() {
+        let exe_path = sys_fast::pid_exe_path(*pid);
+        if !usage.antigravity_live
+            && is_antigravity_process_entry(*pid, exe_path.as_deref(), cmd, extra_ag)
+        {
+            usage.antigravity_live = true;
+        }
+        if check_untracked_magpie_claude
+            && !official_claude_pids.contains(pid)
+            && is_real_claude_cli_entry(*pid, exe_path.as_deref(), real_claude_bin.as_deref())
+        {
+            magpie_frontend_pids.push(*pid);
+        }
+    }
+
+    usage.magpie_live_session = !magpie_frontend_pids.is_empty()
+        || !usage.magpie_active_binding_ids.is_empty()
+        || !signin_pids.is_empty()
+        || active_signin_slot;
+    usage.magpie_demand = read_active_middleware_demand_at("magpie", now_unix);
+
+    // 4. Service accounts' isolated Chrome windows (Antigravity & future OpenAI)
+    for sa in &state.service_accounts {
+        let chrome_pids =
+            crate::antigravity::get_service_account_chrome_pids_with_snapshot(sa, &proc_snap);
+        if !chrome_pids.is_empty() {
+            usage.active_service_account_ids.insert(sa.id.clone());
+            if sa.provider == crate::models::ServiceProvider::Antigravity {
+                usage.antigravity_live = true;
+            }
+        }
+    }
+    usage.antigravity_demand = read_active_middleware_demand_at("antigravity", now_unix);
+
+    // 5. Docker hardware isolation slots (live slot Chrome, active slot sign-in, or Magpie Claude
+    //    running while host Magpie is installed and enabled slots are registered in it)
+    let active_slot_signins = crate::hardware_slots::active_hardware_slot_signin_ids();
+    let magpie_installed = find_app_bundle(&["magpie.app", "Magpie.app"]).is_some()
+        || crate::magpie_bridge::magpie_binary_path().is_some();
+    for s in &state.hardware_slots {
+        if !s.enabled {
+            continue;
+        }
+        let chrome_needle = format!(
+            "--user-data-dir={}",
+            crate::storage::slot_dir(&s.id).join("chrome").display()
+        );
+        let chrome_live = proc_snap.iter().any(|(_, cmd)| {
+            cmd.contains(&chrome_needle) && !cmd.contains("--type=") && !cmd.contains("pgrep")
+        });
+        let signin_live = active_slot_signins.contains(&s.id);
+        let served_for_active_claude = magpie_installed && usage.magpie_active();
+        if chrome_live || signin_live || served_for_active_claude {
+            usage.active_hardware_slot_ids.insert(s.id.clone());
+            usage.docker_live_session = true;
+        }
+    }
+    usage.docker_demand = read_active_middleware_demand_at("docker", now_unix);
+
+    // 6. Local SOCKS5 detour nodes that actually received client traffic and failed recently
+    let has_local_socks_detour = state
+        .nodes
+        .iter()
+        .any(|n| n.local_socks_enabled && n.local_socks_port.is_some() && n.detour_enabled);
+    if has_local_socks_detour {
+        let empty_cleared: HashMap<String, i64> = HashMap::new();
+        let recent_errors = crate::singbox::parse_recent_outbound_errors(
+            &crate::singbox::read_log_tail(200),
+            now_unix,
+            180,
+            &empty_cleared,
+        );
+        for n in &state.nodes {
+            if n.local_socks_enabled
+                && n.local_socks_port.is_some()
+                && n.detour_enabled
+                && recent_errors.contains_key(&n.id)
+            {
+                usage.active_local_socks_node_ids.insert(n.id.clone());
+            }
+        }
+    }
+
+    // 7. Explicit on-demand Clash request (e.g. failed CLI detour launch or node probe)
+    usage.clash_demand = read_active_middleware_demand_at("clash", now_unix);
+
+    usage
+}
+
+/// Evaluate whether the current Isola configuration needs a local Clash client running right now
+/// based on ACTUALLY ACTIVE / DEMANDED workloads (lazy-loaded).
+pub fn inspect_clash_requirement(state: &AppState) -> crate::models::ClashRequirementStatus {
+    let usage = inspect_active_workloads(state);
+    inspect_clash_requirement_with_usage(state, &usage)
+}
+
+pub fn inspect_clash_requirement_with_usage(
+    state: &AppState,
+    usage: &ActiveWorkloadUsage,
+) -> crate::models::ClashRequirementStatus {
+    use std::collections::{HashMap, HashSet};
+    let normal_port = crate::singbox::normal_clash_port(state);
+    let node_map: HashMap<&str, &crate::models::ProxyNode> =
+        state.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let now_unix = Utc::now().timestamp();
+
+    // Collect ONLY node IDs currently referenced by active or just-demanded workloads.
+    let mut active_node_ids: HashSet<&str> = HashSet::new();
+    let mut has_official_split = false;
+    for acc in &state.accounts {
+        if acc.kind == AccountKind::Official && usage.active_official_account_ids.contains(&acc.id)
+        {
+            if let Some(nid) = acc.node_id.as_deref() {
+                if node_map.contains_key(nid) {
+                    active_node_ids.insert(nid);
+                    has_official_split = true;
+                }
+            }
+        }
+    }
+    if usage.magpie_active() {
+        for b in &state.magpie_bindings {
+            if usage.magpie_active_binding_ids.is_empty()
+                || usage.magpie_active_binding_ids.contains(&b.id)
+            {
+                if let Some(nid) = b.node_id.as_deref() {
+                    if node_map.contains_key(nid) {
+                        active_node_ids.insert(nid);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ref slot) = state.magpie_signin_slot {
+        if slot.expires_at_unix > now_unix && node_map.contains_key(slot.node_id.as_str()) {
+            active_node_ids.insert(slot.node_id.as_str());
+        }
+    }
+    if usage.antigravity_active() {
+        if let Some(active_ag) = state.antigravity.active_account_id.as_deref() {
+            if let Some(sa) = state.service_accounts.iter().find(|a| {
+                a.id == active_ag && a.provider == crate::models::ServiceProvider::Antigravity
+            }) {
+                if let Some(nid) = sa.node_id.as_deref() {
+                    if node_map.contains_key(nid) {
+                        active_node_ids.insert(nid);
+                    }
+                }
+            }
+        }
+    }
+    for sa in &state.service_accounts {
+        if usage.active_service_account_ids.contains(&sa.id) {
+            if let Some(nid) = sa.node_id.as_deref() {
+                if node_map.contains_key(nid) {
+                    active_node_ids.insert(nid);
+                }
+            }
+        }
+    }
+    for s in &state.hardware_slots {
+        if s.enabled && usage.active_hardware_slot_ids.contains(&s.id) {
+            if let Some(nid) = s.node_id.as_deref() {
+                if node_map.contains_key(nid) {
+                    active_node_ids.insert(nid);
+                }
+            }
+        }
+    }
+    for nid in &usage.active_local_socks_node_ids {
+        if let Some(n) = node_map.get(nid.as_str()) {
+            active_node_ids.insert(n.id.as_str());
+        }
+    }
+
+    let mut detour_node_count = 0usize;
+    let mut detour_ports: Vec<u16> = Vec::new();
+    for nid in &active_node_ids {
+        if let Some(node) = node_map.get(nid) {
+            if node.detour_enabled && node.detour_port != 0 {
+                detour_node_count += 1;
+                if !detour_ports.contains(&node.detour_port) {
+                    detour_ports.push(node.detour_port);
+                }
+            }
+        }
+    }
+    if let Some(dp) = usage.clash_demand.as_ref().and_then(|d| d.port) {
+        if !detour_ports.contains(&dp) {
+            detour_ports.push(dp);
+        }
+    }
+    detour_ports.sort_unstable();
+
+    let has_ag_split =
+        usage.antigravity_active() && crate::singbox::antigravity_split_port(state).is_some();
+    let has_magpie_split = usage.magpie_active() && detect_magpie().0;
+    let has_split_traffic = has_official_split || has_ag_split || has_magpie_split;
+    let ag_clash_active = usage.antigravity_active() && state.antigravity.clash_routing_enabled;
+    let clash_demand_active = usage.clash_demand.is_some();
+
+    let strict_required = detour_node_count > 0 || ag_clash_active || clash_demand_active;
+    let needed = strict_required || has_split_traffic;
+
+    let missing_detour_port = detour_ports.iter().copied().find(|p| !is_port_listening(*p));
+    let normal_listening = is_port_listening(normal_port);
+    let expected_port = missing_detour_port.unwrap_or(normal_port);
+    let clash_listening = if detour_ports.is_empty() {
+        if needed {
+            normal_listening
+        } else {
+            detect_clash_local().is_some()
+        }
+    } else if has_split_traffic || ag_clash_active {
+        missing_detour_port.is_none() && normal_listening
+    } else {
+        missing_detour_port.is_none()
+    };
+    if clash_listening && clash_demand_active {
+        clear_middleware_demand("clash");
+    }
+    let detected_port = if clash_listening {
+        Some(expected_port)
+    } else {
+        detect_clash_local()
+    };
+    let clash_app_name = find_installed_clash_app().map(|(name, _)| name);
+
+    let mut reasons = Vec::new();
+    if detour_node_count > 0 {
+        reasons.push(format!("{detour_node_count} 个正在使用的节点已开启 Clash 跳板"));
+    }
+    if ag_clash_active {
+        reasons.push("Antigravity 正在运行且已开启 Clash 分流".to_string());
+    }
+    if let Some(ref d) = usage.clash_demand {
+        if !d.reason.is_empty() && !reasons.iter().any(|r| r == &d.reason) {
+            reasons.push(d.reason.clone());
+        }
+    }
+    if has_split_traffic {
+        reasons.push("会话内 GitHub / pnpm 等日常流量分流走 Clash".to_string());
+    }
+
+    let summary = if !needed {
+        "当前运行中的组件未依赖 Clash，无需开启。".to_string()
+    } else if clash_listening {
+        format!("Clash 已运行（127.0.0.1:{expected_port}）。")
+    } else if let Some(dp) = detected_port.filter(|&p| p != expected_port) {
+        format!(
+            "检测到本机代理运行在 {dp} 端口，但当前期望 {expected_port} 端口（{}），请核对端口。",
+            reasons.join("；")
+        )
+    } else if strict_required {
+        format!(
+            "{}，未开启 Clash（127.0.0.1:{expected_port}）将导致连接失败，请开启并保持「规则」模式。",
+            reasons.join("；")
+        )
+    } else if has_ag_split && !(has_official_split || has_magpie_split) {
+        format!(
+            "Antigravity 谷歌请求不受影响，但会话内访问 GitHub / pnpm 等日常流量需要开启 Clash（127.0.0.1:{expected_port}，规则模式）。"
+        )
+    } else if !has_ag_split {
+        format!(
+            "Claude 对话不受影响，但终端内访问 GitHub / pnpm 等日常流量需要开启 Clash（127.0.0.1:{expected_port}，规则模式）。"
+        )
+    } else {
+        format!(
+            "对话不受影响，但会话内访问 GitHub / pnpm 等日常流量需要开启 Clash（127.0.0.1:{expected_port}，规则模式）。"
+        )
+    };
+
+    crate::models::ClashRequirementStatus {
+        needed,
+        strict_required,
+        expected_port,
+        clash_listening,
+        detected_port,
+        clash_app_name,
+        reasons,
+        summary,
+    }
+}
+
+/// Inspect ALL local middlewares (`clash`, `magpie`, `docker`) using lazy / on-demand rules:
+/// ONLY middlewares required by currently running or recently demanded workloads are marked `needed`.
+pub fn inspect_middleware_statuses(state: &AppState) -> Vec<crate::models::MiddlewareHealthItem> {
+    let usage = inspect_active_workloads(state);
+    inspect_middleware_statuses_with_usage(state, &usage)
+}
+
+pub fn inspect_middleware_statuses_with_usage(
+    state: &AppState,
+    usage: &ActiveWorkloadUsage,
+) -> Vec<crate::models::MiddlewareHealthItem> {
+    let mut out = Vec::with_capacity(3);
+
+    // 1. Clash (only when an active/demanded workload uses detour, Antigravity Clash routing, or split traffic)
+    let clash_req = inspect_clash_requirement_with_usage(state, usage);
+    let clash_port_mismatch = clash_req
+        .detected_port
+        .is_some_and(|dp| dp != clash_req.expected_port);
+    let clash_dismissible = usage.clash_demand.is_some() && {
+        let mut live_only = usage.clone();
+        live_only.clash_demand = None;
+        !inspect_clash_requirement_with_usage(state, &live_only).needed
+    };
+    out.push(crate::models::MiddlewareHealthItem {
+        id: "clash".to_string(),
+        name: clash_req
+            .clash_app_name
+            .clone()
+            .unwrap_or_else(|| "Clash".to_string()),
+        needed: clash_req.needed,
+        strict_required: clash_req.strict_required,
+        running: clash_req.clash_listening,
+        expected_port: Some(clash_req.expected_port),
+        detected_port: clash_req.detected_port,
+        app_name: clash_req.clash_app_name.clone(),
+        can_launch: clash_req.clash_app_name.is_some() && !clash_port_mismatch,
+        dismissible: clash_dismissible,
+        target_tab: "nodes".to_string(),
+        summary: clash_req.summary,
+    });
+
+    // 2. Magpie (ONLY when a Magpie-mode Claude session is active or the user just attempted to use Magpie)
+    let magpie_needed = usage.magpie_active();
+    let magpie_port = usage
+        .magpie_demand
+        .as_ref()
+        .and_then(|d| d.port)
+        .or_else(crate::accounts::magpie_gateway_port)
+        .unwrap_or(3425);
+    let magpie_running = if magpie_needed {
+        is_port_listening(magpie_port)
+    } else {
+        false
+    };
+    if magpie_running && usage.magpie_demand.is_some() {
+        clear_middleware_demand("magpie");
+    }
+    let magpie_app = find_app_bundle(&["magpie.app", "Magpie.app"]).map(|_| "Magpie".to_string());
+    let magpie_dismissible = !usage.magpie_live_session && usage.magpie_demand.is_some();
+    let magpie_summary = if !magpie_needed {
+        "当前未使用 Claude（Magpie 模式），无需开启。".to_string()
+    } else if magpie_running {
+        format!("Magpie 已运行（127.0.0.1:{magpie_port}）。")
+    } else if usage.magpie_live_session {
+        format!(
+            "当前有运行中的 Claude 会话依赖本机 Magpie 服务，但 127.0.0.1:{magpie_port} 未运行，请启动 Magpie。"
+        )
+    } else if let Some(ref d) = usage.magpie_demand {
+        let prefix = if d.reason.is_empty() {
+            "刚才的 Claude 请求依赖本机 Magpie 服务".to_string()
+        } else {
+            d.reason.clone()
+        };
+        format!("{prefix}，但 127.0.0.1:{magpie_port} 未运行，请启动 Magpie。")
+    } else {
+        format!("本机 Magpie 服务（127.0.0.1:{magpie_port}）未运行，请启动 Magpie。")
+    };
+    out.push(crate::models::MiddlewareHealthItem {
+        id: "magpie".to_string(),
+        name: "Magpie".to_string(),
+        needed: magpie_needed,
+        strict_required: magpie_needed,
+        running: magpie_running,
+        expected_port: Some(magpie_port),
+        detected_port: magpie_running.then_some(magpie_port),
+        app_name: magpie_app.clone(),
+        can_launch: magpie_app.is_some(),
+        dismissible: magpie_dismissible,
+        target_tab: "claude".to_string(),
+        summary: magpie_summary,
+    });
+
+    // 3. Docker / OrbStack (ONLY when an enabled hardware slot is actively used or just demanded)
+    let docker_needed = usage.docker_live_session || usage.docker_demand.is_some();
+    let docker_running = if docker_needed {
+        crate::hardware_slots::is_docker_daemon_reachable_fast()
+    } else {
+        false
+    };
+    if docker_running && usage.docker_demand.is_some() {
+        clear_middleware_demand("docker");
+    }
+    let (_, docker_app) = if docker_needed {
+        detect_docker_environment()
+    } else {
+        (false, None)
+    };
+    let docker_can_launch = matches!(
+        docker_app.as_deref(),
+        Some("OrbStack") | Some("Docker Desktop")
+    );
+    let docker_name = docker_app.clone().unwrap_or_else(|| "Docker".to_string());
+    let docker_dismissible = !usage.docker_live_session && usage.docker_demand.is_some();
+    let active_slot_count = usage.active_hardware_slot_ids.len();
+    let docker_summary = if !docker_needed {
+        "当前未使用 Docker 硬件隔离槽，无需开启容器引擎。".to_string()
+    } else if docker_running {
+        format!("{docker_name} 已运行。")
+    } else if usage.docker_live_session {
+        format!(
+            "当前有 {active_slot_count} 个正在使用的硬件隔离槽依赖 {docker_name}，但容器引擎未运行，请先启动。"
+        )
+    } else if let Some(ref d) = usage.docker_demand {
+        let prefix = if d.reason.is_empty() {
+            "刚才的硬件隔离槽操作依赖容器引擎".to_string()
+        } else {
+            d.reason.clone()
+        };
+        format!("{prefix}，但 {docker_name} 未运行，请先启动。")
+    } else {
+        format!("{docker_name} 未运行，请先启动。")
+    };
+    out.push(crate::models::MiddlewareHealthItem {
+        id: "docker".to_string(),
+        name: docker_name,
+        needed: docker_needed,
+        strict_required: docker_needed,
+        running: docker_running,
+        expected_port: None,
+        detected_port: None,
+        app_name: docker_app,
+        can_launch: docker_can_launch,
+        dismissible: docker_dismissible,
+        target_tab: "claude".to_string(),
+        summary: docker_summary,
+    });
+
+    out
+}
+
+/// Launch Magpie.app and wait briefly for its loopback gateway port to start listening.
+pub fn launch_local_magpie_app(expected_port: u16) -> Result<ActionFeedback, String> {
+    let Some(app_path) = find_app_bundle(&["magpie.app", "Magpie.app"]) else {
+        return Err("未在本机检测到 Magpie.app，请先安装或手动启动 Magpie。".to_string());
+    };
+    launch_clash_verge_bundle(&app_path)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        crate::sys_fast::invalidate_port_cache();
+        if is_port_listening(expected_port) {
+            clear_middleware_demand("magpie");
+            return Ok(ActionFeedback {
+                ok: true,
+                message: format!("已启动 Magpie（端口 {expected_port} 已就绪）"),
+                detail: None,
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    crate::sys_fast::invalidate_port_cache();
+    Ok(ActionFeedback {
+        ok: true,
+        message: "已唤起 Magpie，正在等待本地网关启动...".to_string(),
+        detail: Some(format!("等待 127.0.0.1:{expected_port} 就绪中，请稍候。")),
+    })
+}
+
+/// Launch the installed Clash client (Clash Verge Rev / Mihomo Party / ClashX / Surge) and wait
+/// briefly for its proxy port to start listening.
+pub fn launch_local_clash_app(expected_port: Option<u16>) -> Result<ActionFeedback, String> {
+    let Some((app_name, app_path)) = find_installed_clash_app() else {
+        return Err(
+            "未在本机检测到 Clash Verge / Mihomo Party / ClashX / Surge，请先安装并启动 Clash（规则模式）。"
+                .to_string(),
+        );
+    };
+    launch_clash_verge_bundle(&app_path)?;
+    let target_port = expected_port.filter(|&p| p != 0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut ready_port: Option<u16> = None;
+    while std::time::Instant::now() < deadline {
+        crate::sys_fast::invalidate_port_cache();
+        if let Some(tp) = target_port {
+            if is_port_listening(tp) {
+                ready_port = Some(tp);
+                break;
+            }
+        } else if let Some(dp) = detect_clash_local() {
+            ready_port = Some(dp);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    crate::sys_fast::invalidate_port_cache();
+    if let Some(p) = ready_port {
+        clear_middleware_demand("clash");
+        Ok(ActionFeedback {
+            ok: true,
+            message: format!("已启动 {app_name}（端口 {p} 已就绪）"),
+            detail: Some("请确认 Clash 处于「规则」模式，不要切到全局/直连模式。".to_string()),
+        })
+    } else {
+        Ok(ActionFeedback {
+            ok: true,
+            message: format!("已唤起 {app_name}，正在等待代理端口启动..."),
+            detail: Some("若几秒后仍提示未就绪，请检查 Clash 是否开启代理并处于「规则」模式。".to_string()),
+        })
+    }
+}
+
+/// Fail-closed check for an individual node that has `detour_enabled = true`: returns a crisp,
+/// actionable Chinese error immediately when its local Clash jump port is not listening, and
+/// records a lazy `clash` demand so Isola's banner offers one-click Clash launch.
+pub fn ensure_node_clash_detour_listening(node: &crate::models::ProxyNode) -> Result<(), String> {
+    if !node.detour_enabled || node.detour_port == 0 {
+        return Ok(());
+    }
+    if is_port_listening(node.detour_port) {
+        return Ok(());
+    }
+    record_middleware_demand(
+        "clash",
+        Some(node.detour_port),
+        &format!("节点「{}」已开启 Clash 跳板", node.name),
+    );
+    let detected = detect_clash_local();
+    if let Some(dp) = detected.filter(|&p| p != node.detour_port) {
+        return Err(format!(
+            "节点「{}」已开启 Clash 跳板（端口 {}），但当前只检测到 Clash 运行在 {} 端口。请在节点配置中更新跳板端口，或调整 Clash 端口后重试。",
+            node.name, node.detour_port, dp
+        ));
+    }
+    Err(format!(
+        "节点「{}」已开启 Clash 跳板，但本地 Clash（{}:{}）未运行。请先启动 Clash Verge（规则模式）后再试。",
+        node.name, node.detour_host, node.detour_port
+    ))
+}
+
 fn launch_clash_verge_bundle(app_path: &Path) -> Result<(), String> {
     let out1 = Command::new("/usr/bin/open")
         .arg("-a")
@@ -5432,5 +6321,230 @@ mod tests {
             ),
             Some(PathBuf::from("/Applications/Clash Verge.app"))
         );
+    }
+
+    #[test]
+    fn scan_etc_hosts_flags_claude_and_telemetry_entries_only() {
+        let sample = "\
+# Standard macOS hosts
+127.0.0.1 localhost
+::1 localhost
+127.0.0.1 dev.myapp.local
+0.0.0.0 sentry.io
+0.0.0.0 bun.report
+# 127.0.0.1 api.anthropic.com (commented out)
+127.0.0.1 api.anthropic.com claude.ai # inline comment
+0.0.0.0 statsig.anthropic.com
+0.0.0.0 o1158394.ingest.us.sentry.io
+";
+        let hits = scan_hosts_file_for_claude_entries(sample);
+        assert_eq!(
+            hits,
+            vec![
+                "127.0.0.1 api.anthropic.com",
+                "127.0.0.1 claude.ai",
+                "0.0.0.0 statsig.anthropic.com",
+                "0.0.0.0 o1158394.ingest.us.sentry.io",
+            ]
+        );
+    }
+
+    #[test]
+    fn lazy_middleware_detection_only_requires_actively_used_components() {
+        // Build a fully configured state (Magpie default + binding + Official account + enabled
+        // hardware slot + Antigravity Clash routing + detour local SOCKS5) to prove static config
+        // NEVER forces middlewares to start when nothing is running!
+        let mut st = crate::storage::default_state();
+        st.default_account_id = "magpie".into();
+        let mut node_direct = crate::parser::parse_link("https://u:p@203.0.113.10:8443").unwrap();
+        node_direct.detour_enabled = false;
+        let nid_direct = node_direct.id.clone();
+
+        let mut node_detour = crate::parser::parse_link("https://u:p@203.0.113.20:8443").unwrap();
+        node_detour.detour_enabled = true;
+        node_detour.detour_port = 19997; // guaranteed closed ephemeral test port
+        node_detour.local_socks_enabled = true;
+        node_detour.local_socks_port = Some(19996);
+        let nid_detour = node_detour.id.clone();
+
+        st.nodes.push(node_direct);
+        st.nodes.push(node_detour);
+        st.accounts.push(crate::models::AccountProfile {
+            id: "a1".into(),
+            name: "US-1".into(),
+            kind: AccountKind::Official,
+            alias: "us1".into(),
+            node_id: Some(nid_direct.clone()),
+            local_port: Some(2081),
+            browser_mode: Default::default(),
+            timezone: None,
+            share_skills: false,
+            share_claude_md: false,
+            share_agents: false,
+            config_dir: None,
+            chrome_profile_dir: None,
+            created_at: String::new(),
+        });
+        st.magpie_bindings.push(crate::models::MagpieAccountBinding {
+            id: "mb-1".into(),
+            email: "test@example.com".into(),
+            dir_hash: "abc123".into(),
+            label: "MG-1".into(),
+            node_id: Some(nid_direct.clone()),
+            local_port: Some(2082),
+            timezone: None,
+            created_at: String::new(),
+        });
+        st.service_accounts.push(crate::models::ServiceAccount {
+            id: "ag-1".into(),
+            provider: crate::models::ServiceProvider::Antigravity,
+            name: "AG-1".into(),
+            note: None,
+            email_masked: None,
+            email_hash: None,
+            node_id: Some(nid_direct.clone()),
+            local_port: Some(2201),
+            timezone: None,
+            chrome_profile_dir: None,
+            created_at: String::new(),
+        });
+        st.antigravity.active_account_id = Some("ag-1".into());
+        st.antigravity.gateway_port = Some(2200);
+        st.antigravity.clash_routing_enabled = true;
+        st.hardware_slots.push(crate::models::HardwareSlot {
+            id: "hw-1".into(),
+            name: "Slot 1".into(),
+            alias: "slot1".into(),
+            node_id: Some(nid_direct.clone()),
+            gateway_port: Some(13425),
+            subnet_octet: 20,
+            timezone: None,
+            browser_mode: Default::default(),
+            fingerprint: crate::hardware_slots::generate_hardware_fingerprint(&[], "slot1"),
+            gateway_key: "sk-cph-slot-test".into(),
+            magpie_provider_id: "cph-slot-slot1".into(),
+            magpie_group_id: None,
+            hide_single_provider: false,
+            source_magpie_dir_hash: None,
+            source_magpie_email: None,
+            enabled: true,
+            created_at: String::new(),
+        });
+
+        let by_id = |items: &[crate::models::MiddlewareHealthItem], id: &str| {
+            items.iter().find(|m| m.id == id).unwrap().clone()
+        };
+
+        // 1. Idle (nothing running): ZERO middlewares required despite everything being configured!
+        let idle = ActiveWorkloadUsage::default();
+        let mws_idle = inspect_middleware_statuses_with_usage(&st, &idle);
+        assert!(!by_id(&mws_idle, "clash").needed);
+        assert!(!by_id(&mws_idle, "magpie").needed);
+        assert!(!by_id(&mws_idle, "docker").needed);
+        assert!(!idle.is_node_in_use(&st, &nid_detour));
+
+        // 2. ONLY Antigravity active (NOT using Claude): Clash IS required (clash_routing_enabled),
+        //    Magpie & Docker are NOT required!
+        let mut ag_only = ActiveWorkloadUsage::default();
+        ag_only.antigravity_live = true;
+        let mws_ag = inspect_middleware_statuses_with_usage(&st, &ag_only);
+        assert!(by_id(&mws_ag, "clash").needed && by_id(&mws_ag, "clash").strict_required);
+        assert!(!by_id(&mws_ag, "magpie").needed, "Antigravity alone must NOT demand Magpie");
+        assert!(!by_id(&mws_ag, "docker").needed, "Antigravity alone must NOT demand Docker");
+
+        // 3. ONLY Official Claude active on direct node: Clash is soft-needed (split traffic),
+        //    Magpie & Docker are NOT required!
+        let mut off_direct = ActiveWorkloadUsage::default();
+        off_direct.active_official_account_ids.insert("a1".into());
+        let req_off_direct = inspect_clash_requirement_with_usage(&st, &off_direct);
+        assert!(req_off_direct.needed);
+        assert!(!req_off_direct.strict_required);
+        assert!(req_off_direct.reasons.iter().any(|r| r.contains("日常流量")));
+        let mws_off_direct = inspect_middleware_statuses_with_usage(&st, &off_direct);
+        assert!(!by_id(&mws_off_direct, "magpie").needed);
+        assert!(!by_id(&mws_off_direct, "docker").needed);
+
+        // 4. Official Claude active on detour node -> Clash strict_required = true on exact detour port
+        st.accounts[1].node_id = Some(nid_detour.clone());
+        let req_off_detour = inspect_clash_requirement_with_usage(&st, &off_direct);
+        assert!(req_off_detour.needed && req_off_detour.strict_required);
+        assert_eq!(req_off_detour.expected_port, 19997);
+        assert!(!req_off_detour.clash_listening);
+        assert!(req_off_detour.reasons.iter().any(|r| r.contains("Clash 跳板")));
+        assert!(off_direct.is_node_in_use(&st, &nid_detour));
+
+        // 5. Magpie demand recorded (e.g. user ran `claude` in Magpie mode while Magpie was closed):
+        //    Magpie becomes strict_required AND dismissible; Docker only activates if live/demanded
+        let mut mg_demand = ActiveWorkloadUsage::default();
+        mg_demand.magpie_demand = Some(MiddlewareDemand {
+            recorded_at: Utc::now().timestamp(),
+            port: Some(19995),
+            reason: "Claude CLI 正在请求连接 Magpie 服务".into(),
+        });
+        let mws_mg = inspect_middleware_statuses_with_usage(&st, &mg_demand);
+        let mg_item = by_id(&mws_mg, "magpie");
+        assert!(mg_item.needed && mg_item.strict_required && !mg_item.running);
+        assert!(mg_item.dismissible);
+        assert_eq!(mg_item.expected_port, Some(19995));
+        assert!(!by_id(&mws_mg, "docker").needed);
+
+        // 6. Live Magpie session + live hardware slot -> BOTH Magpie & Docker required and non-dismissible
+        let mut live_slot = ActiveWorkloadUsage::default();
+        live_slot.magpie_live_session = true;
+        live_slot.docker_live_session = true;
+        live_slot.active_hardware_slot_ids.insert("hw-1".into());
+        let mws_live_slot = inspect_middleware_statuses_with_usage(&st, &live_slot);
+        let mg2 = by_id(&mws_live_slot, "magpie");
+        let dk2 = by_id(&mws_live_slot, "docker");
+        assert!(mg2.needed && mg2.strict_required && !mg2.dismissible);
+        assert!(dk2.needed && dk2.strict_required && !dk2.dismissible);
+
+        // 7. ensure_node_clash_detour_listening fails closed for detour node and passes for direct
+        let err = ensure_node_clash_detour_listening(&st.nodes[1]).unwrap_err();
+        assert!(err.contains("Clash 跳板") && err.contains("19997"), "{err}");
+        clear_middleware_demand("clash");
+        assert!(ensure_node_clash_detour_listening(&st.nodes[0]).is_ok());
+
+        // 8. Process classifier precision: matches Antigravity/agy/Orca agy-sessions, rejects Isola & unrelated tools
+        assert!(is_antigravity_process_entry(
+            999999,
+            Some(Path::new("/Applications/Antigravity.app/Contents/MacOS/Antigravity")),
+            "/Applications/Antigravity.app/Contents/MacOS/Antigravity",
+            &[],
+        ));
+        assert!(is_antigravity_process_entry(
+            999999,
+            Some(Path::new("/Users/x/Library/Application Support/ClaudeProxyHub/antigravity/agy")),
+            "/Users/x/Library/Application Support/ClaudeProxyHub/antigravity/agy",
+            &[],
+        ));
+        assert!(is_antigravity_process_entry(
+            999999,
+            Some(Path::new("/Applications/Orca.app/Contents/Resources/bin/language_server_macos_arm64")),
+            "language_server_macos_arm64 --app_data_dir /Users/x/Library/Application Support/orca/agy-sessions/abc",
+            &[],
+        ));
+        assert!(!is_antigravity_process_entry(
+            999999,
+            Some(Path::new("/Applications/Isola.app/Contents/MacOS/claude-proxy-hub")),
+            "/Applications/Isola.app/Contents/MacOS/claude-proxy-hub",
+            &[],
+        ));
+        assert!(!is_antigravity_process_entry(
+            999999,
+            Some(Path::new("/Users/x/.local/bin/switch-antigravity")),
+            "/Users/x/.local/bin/switch-antigravity",
+            &[],
+        ));
+        assert!(is_real_claude_cli_entry(
+            999999,
+            Some(Path::new("/Users/x/.local/share/claude/versions/2.1.100")),
+            None,
+        ));
+        assert!(!is_real_claude_cli_entry(
+            999999,
+            Some(Path::new("/Applications/Isola.app/Contents/MacOS/claude-proxy-hub")),
+            None,
+        ));
     }
 }

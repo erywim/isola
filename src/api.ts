@@ -382,6 +382,11 @@ export const api = {
     invoke<ActionFeedback>("disable_antigravity_clash_routing"),
   restartClashVergeForAntigravity: () =>
     invoke<ActionFeedback>("restart_clash_verge_for_antigravity"),
+  launchClashApp: () => invoke<ActionFeedback>("launch_clash_app"),
+  launchMiddlewareApp: (middlewareId: string) =>
+    invoke<ActionFeedback>("launch_middleware_app", { middlewareId }),
+  dismissMiddlewareDemand: (middlewareId: string) =>
+    invoke<EngineStatus>("dismiss_middleware_demand", { middlewareId }),
   testAntigravityGateway: (accountId?: string | null) =>
     invoke<ActionFeedback>("test_antigravity_gateway", {
       accountId: accountId ?? null,

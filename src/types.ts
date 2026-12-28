@@ -446,12 +446,38 @@ export interface PortBinding {
   nodeName: string;
   port: number;
   listening: boolean;
-  health?: "healthy" | "checking" | "degraded" | "unhealthy" | string;
+  health?: "healthy" | "checking" | "standby" | "degraded" | "unhealthy" | string;
   healthDetail?: string | null;
   recentErrorCount?: number;
   latencyMs?: number | null;
   lastHeartbeatAt?: number | null;
   consecutiveFailures?: number;
+}
+
+export interface ClashRequirementStatus {
+  needed: boolean;
+  strictRequired: boolean;
+  expectedPort: number;
+  clashListening: boolean;
+  detectedPort: number | null;
+  clashAppName: string | null;
+  reasons: string[];
+  summary: string;
+}
+
+export interface MiddlewareHealthItem {
+  id: "clash" | "magpie" | "docker" | string;
+  name: string;
+  needed: boolean;
+  strictRequired: boolean;
+  running: boolean;
+  expectedPort: number | null;
+  detectedPort: number | null;
+  appName: string | null;
+  canLaunch: boolean;
+  dismissible?: boolean;
+  targetTab: string;
+  summary: string;
 }
 
 export interface EngineStatus {
@@ -473,6 +499,8 @@ export interface EngineStatus {
   appManagementState: "granted" | "denied" | "unknown" | string;
   appBundlePath: string | null;
   clashDetour?: ClashDetourHealth | null;
+  clashRequirement?: ClashRequirementStatus | null;
+  middlewareStatuses?: MiddlewareHealthItem[];
   monitorLastSweepAt?: number | null;
   monitorIntervalSecs?: number;
   lastError: string | null;

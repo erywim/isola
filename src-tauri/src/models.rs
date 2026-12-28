@@ -781,6 +781,39 @@ pub struct PortBinding {
     pub consecutive_failures: u32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClashRequirementStatus {
+    pub needed: bool,
+    pub strict_required: bool,
+    pub expected_port: u16,
+    pub clash_listening: bool,
+    pub detected_port: Option<u16>,
+    pub clash_app_name: Option<String>,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MiddlewareHealthItem {
+    /// Stable identifier: `"clash"` | `"magpie"` | `"docker"`.
+    pub id: String,
+    pub name: String,
+    pub needed: bool,
+    pub strict_required: bool,
+    pub running: bool,
+    pub expected_port: Option<u16>,
+    pub detected_port: Option<u16>,
+    pub app_name: Option<String>,
+    pub can_launch: bool,
+    #[serde(default)]
+    pub dismissible: bool,
+    pub target_tab: String,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineStatus {
@@ -814,6 +847,10 @@ pub struct EngineStatus {
     pub app_bundle_path: Option<String>,
     #[serde(default)]
     pub clash_detour: Option<ClashDetourHealth>,
+    #[serde(default)]
+    pub clash_requirement: Option<ClashRequirementStatus>,
+    #[serde(default)]
+    pub middleware_statuses: Vec<MiddlewareHealthItem>,
     #[serde(default)]
     pub monitor_last_sweep_at: Option<i64>,
     #[serde(default)]

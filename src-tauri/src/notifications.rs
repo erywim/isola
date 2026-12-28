@@ -924,6 +924,149 @@ pub(crate) fn plan_health_notifications(
     dispatches
 }
 
+/// Edge-triggered + cooldown-throttled notifications for required local middlewares
+/// (`clash`, `magpie`, `docker`), evaluated by the 5-second background watchdog.
+pub(crate) fn plan_middleware_notifications(
+    now: Instant,
+    n_map: &mut HashMap<String, MonitorNotifyRecord>,
+    items: &[crate::models::MiddlewareHealthItem],
+) -> Vec<HealthNotificationDispatch> {
+    let mut dispatches = Vec::new();
+    for item in items {
+        let key = format!("__middleware_{}__", item.id);
+        if !item.needed {
+            // Silently clear stale down state when the user no longer depends on this middleware.
+            if n_map.get(&key).is_some_and(|r| !r.ok) {
+                n_map.insert(
+                    key,
+                    MonitorNotifyRecord {
+                        ok: true,
+                        sent_at: now,
+                        clash_detour: false,
+                    },
+                );
+            }
+            continue;
+        }
+
+        if item.running {
+            match n_map.get(&key).copied() {
+                None => {
+                    n_map.insert(
+                        key,
+                        MonitorNotifyRecord {
+                            ok: true,
+                            sent_at: now,
+                            clash_detour: false,
+                        },
+                    );
+                }
+                Some(prev) if !prev.ok => {
+                    n_map.insert(
+                        key,
+                        MonitorNotifyRecord {
+                            ok: true,
+                            sent_at: now,
+                            clash_detour: false,
+                        },
+                    );
+                    let port_note = item
+                        .expected_port
+                        .map(|p| format!("（端口 {p} 已就绪）"))
+                        .unwrap_or_default();
+                    dispatches.push(HealthNotificationDispatch {
+                        identifier: format!("isola-middleware-{}", item.id),
+                        title: format!("{} 已恢复运行", item.name),
+                        subtitle: format!("依赖链路已恢复{port_note}"),
+                        body: item.summary.clone(),
+                        target: NotificationClickTarget {
+                            nonce: 0,
+                            tab: item.target_tab.clone(),
+                            target_id: format!("middleware-alert-{}", item.id),
+                            kind: "middleware_recovered".to_string(),
+                            node_id: None,
+                            port: item.expected_port,
+                            clash_leaf: None,
+                            recommended_proxy: None,
+                        },
+                        category: None,
+                        urgent: false,
+                    });
+                }
+                Some(_) => {}
+            }
+            continue;
+        }
+
+        // Middleware is needed and NOT running.
+        let should_notify = match n_map.get(&key).copied() {
+            None => true,
+            Some(prev) => prev.ok || now.duration_since(prev.sent_at) >= NOTIFY_REMIND_INTERVAL,
+        };
+        if !should_notify {
+            continue;
+        }
+        n_map.insert(
+            key,
+            MonitorNotifyRecord {
+                ok: false,
+                sent_at: now,
+                clash_detour: item.id == "clash",
+            },
+        );
+        // Prevent the 30s detour sweep from firing a duplicate Clash notification right behind us.
+        if item.id == "clash" && item.strict_required {
+            n_map.insert(
+                CLASH_DETOUR_NOTIFY_KEY.to_string(),
+                MonitorNotifyRecord {
+                    ok: false,
+                    sent_at: now,
+                    clash_detour: true,
+                },
+            );
+        }
+
+        let port_mismatch = matches!(
+            (item.detected_port, item.expected_port),
+            (Some(dp), Some(ep)) if dp != ep
+        );
+        let title = if item.id == "clash" {
+            if port_mismatch {
+                "Clash 端口不匹配".to_string()
+            } else if item.strict_required {
+                "当前需要开启 Clash".to_string()
+            } else {
+                "日常分流建议开启 Clash".to_string()
+            }
+        } else {
+            format!("{} 未运行", item.name)
+        };
+        let subtitle = match item.expected_port {
+            Some(p) => format!("未检测到本地端口 127.0.0.1:{p} · 点击打开 Isola 一键启动"),
+            None => "点击打开 Isola 查看并一键启动".to_string(),
+        };
+        dispatches.push(HealthNotificationDispatch {
+            identifier: format!("isola-middleware-{}", item.id),
+            title,
+            subtitle,
+            body: item.summary.clone(),
+            target: NotificationClickTarget {
+                nonce: 0,
+                tab: item.target_tab.clone(),
+                target_id: format!("middleware-alert-{}", item.id),
+                kind: "middleware_down".to_string(),
+                node_id: None,
+                port: item.expected_port,
+                clash_leaf: None,
+                recommended_proxy: None,
+            },
+            category: None,
+            urgent: item.strict_required,
+        });
+    }
+    dispatches
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -948,6 +1091,52 @@ mod tests {
         assert_eq!(fallback.tab, "nodes");
         assert_eq!(fallback.target_id, "clash-detour-alert");
         assert_eq!(fallback.kind, "generic");
+    }
+
+    #[test]
+    fn middleware_notifications_fire_on_edges_respect_cooldown_and_recover() {
+        let mut map = HashMap::new();
+        let t0 = Instant::now();
+        let down = vec![crate::models::MiddlewareHealthItem {
+            id: "clash".into(),
+            name: "Clash Verge".into(),
+            needed: true,
+            strict_required: true,
+            running: false,
+            expected_port: Some(7897),
+            detected_port: None,
+            app_name: Some("Clash Verge".into()),
+            can_launch: true,
+            dismissible: false,
+            target_tab: "nodes".into(),
+            summary: "需要开启 Clash".into(),
+        }];
+
+        // 1. First detection when down -> emits 1 urgent notification
+        let d1 = plan_middleware_notifications(t0, &mut map, &down);
+        assert_eq!(d1.len(), 1);
+        assert_eq!(d1[0].title, "当前需要开启 Clash");
+        assert!(d1[0].urgent);
+
+        // 2. 5 seconds later still down -> throttled (no spam)
+        let d2 = plan_middleware_notifications(t0 + Duration::from_secs(5), &mut map, &down);
+        assert!(d2.is_empty());
+
+        // 3. After cooldown (600s) still down -> reminds once
+        let d3 = plan_middleware_notifications(t0 + Duration::from_secs(601), &mut map, &down);
+        assert_eq!(d3.len(), 1);
+
+        // 4. Middleware starts up -> emits 1 recovery notification
+        let mut up = down.clone();
+        up[0].running = true;
+        let d4 = plan_middleware_notifications(t0 + Duration::from_secs(610), &mut map, &up);
+        assert_eq!(d4.len(), 1);
+        assert!(d4[0].title.contains("已恢复运行"));
+        assert!(!d4[0].urgent);
+
+        // 5. Subsequent healthy ticks -> zero notifications
+        let d5 = plan_middleware_notifications(t0 + Duration::from_secs(615), &mut map, &up);
+        assert!(d5.is_empty());
     }
 
     #[test]

@@ -32,6 +32,16 @@ if ! require_hub_listener "$SPLIT_AG_PORT"; then
   printf '[Isola] 已阻止启动：端口 %s 未由 Isola 代理引擎监听，请打开 Isola 启动代理引擎。\n' "$SPLIT_AG_PORT" >&2
   exit 1
 fi
+if [[ -n "${AG_DETOUR_PORT:-}" ]] && ! /usr/bin/nc -z -G 1 127.0.0.1 "$AG_DETOUR_PORT" >/dev/null 2>&1; then
+  demand_dir="$HUB_ROOT/runtime/demand"
+  [[ -d "$demand_dir" ]] || /bin/mkdir -m 700 -p "$demand_dir" 2>/dev/null || true
+  if printf '%s\t%s\t%s\n' "$(/bin/date +%s)" "$AG_DETOUR_PORT" "Antigravity 节点需要 Clash 跳板" > "$demand_dir/clash.tmp.$$" 2>/dev/null; then
+    /bin/chmod 600 "$demand_dir/clash.tmp.$$" 2>/dev/null || true
+    /bin/mv -f "$demand_dir/clash.tmp.$$" "$demand_dir/clash" 2>/dev/null || /bin/rm -f "$demand_dir/clash.tmp.$$" 2>/dev/null || true
+  fi
+  printf '[Isola] 已阻止启动：Antigravity 绑定的节点已开启 Clash 跳板，但本机 Clash (127.0.0.1:%s) 未运行，请先启动 Clash Verge（规则模式）。\n' "$AG_DETOUR_PORT" >&2
+  exit 1
+fi
 deny="$(session_deny_ports "$SPLIT_AG_PORT $SPLIT_SHELL_PORT ${SPLIT_ACCOUNT_PORTS:-}")"
 sb="$(build_session_profile "$deny")" || exit 1
 # Only Antigravity's own requests have to stay on the node: containers stay usable, and commands

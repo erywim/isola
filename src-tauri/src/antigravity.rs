@@ -3613,7 +3613,7 @@ pub fn restart_clash_verge_and_verify(state: &AppState) -> Result<ActionFeedback
     }
 }
 
-fn get_service_account_chrome_pids_with_snapshot(
+pub(crate) fn get_service_account_chrome_pids_with_snapshot(
     acc: &ServiceAccount,
     proc_snap: &[(u32, String)],
 ) -> Vec<u32> {

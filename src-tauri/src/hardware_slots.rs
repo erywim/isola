@@ -560,6 +560,24 @@ fn find_docker_unix_socket() -> Option<PathBuf> {
         .find(|p| p.exists() && std::os::unix::net::UnixStream::connect(p).is_ok())
 }
 
+/// Fast zero-subprocess check (~1ms) verifying Docker / OrbStack daemon responds on its local
+/// Unix socket (`/_ping`). Used by the 5-second background middleware watchdog.
+pub(crate) fn is_docker_daemon_reachable_fast() -> bool {
+    let Some(sock) = find_docker_unix_socket() else {
+        return false;
+    };
+    sys_fast::http_unix_request(
+        &sock,
+        "GET",
+        "/_ping",
+        &[],
+        None,
+        Duration::from_millis(800),
+    )
+    .map(|(st, _)| (200..300).contains(&st))
+    .unwrap_or(false)
+}
+
 fn fetch_docker_snapshot_via_unix_socket(sock: &Path) -> Option<DockerEngineSnapshot> {
     let timeout = Duration::from_secs(2);
     let (st_info, body_info) =
@@ -2603,6 +2621,11 @@ pub async fn build_slot_images(
     ensure_hub_dirs()?;
     let (running, docker_arch, _) = docker_daemon_info();
     if !running {
+        crate::installer::record_middleware_demand(
+            "docker",
+            None,
+            "构建硬件隔离槽镜像需要运行 Docker / OrbStack",
+        );
         return Err("Docker 引擎未运行，请先启动 Docker Desktop 后再构建槽位镜像。".to_string());
     }
     let arch = normalized_host_linux_arch(docker_arch.as_deref());
@@ -3193,8 +3216,14 @@ pub async fn start_hardware_slot_containers(
     node: &ProxyNode,
 ) -> Result<(), String> {
     if !docker_daemon_info().0 {
+        crate::installer::record_middleware_demand(
+            "docker",
+            None,
+            &format!("启动硬件隔离槽「{}」需要运行 Docker / OrbStack", slot.name),
+        );
         return Err("Docker 引擎未运行，请先启动 Docker Desktop。".to_string());
     }
+    crate::installer::ensure_node_clash_detour_listening(node)?;
     if !docker_image_exists(EGRESS_IMAGE) || !docker_image_exists(SLOT_IMAGE) {
         return Err(
             "硬件槽本地镜像尚未构建，请先在「进阶组件准备」点击「一键准备全部组件」。".to_string(),
@@ -3979,6 +4008,14 @@ fn signin_sessions_map() -> &'static Mutex<HashMap<String, ActiveSlotSigninSessi
     ACTIVE_SLOT_SIGNIN_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub(crate) fn active_hardware_slot_signin_ids() -> HashSet<String> {
+    let Ok(mut map) = signin_sessions_map().lock() else {
+        return HashSet::new();
+    };
+    reap_expired_signin_sessions(&mut map);
+    map.keys().cloned().collect()
+}
+
 /// Strip ANSI CSI/OSC escape sequences so error messages from `magpie` render cleanly in the GUI.
 fn strip_ansi_escapes(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -4101,6 +4138,14 @@ pub fn start_hardware_slot_signin_session(
 ) -> Result<HardwareSlotSigninSessionInfo, String> {
     let slot_name = slot_container_name(&slot.alias);
     if !docker_container_running(&slot_name) {
+        if !is_docker_daemon_reachable_fast() {
+            crate::installer::record_middleware_demand(
+                "docker",
+                None,
+                &format!("登录硬件隔离槽「{}」需要运行 Docker / OrbStack", slot.name),
+            );
+            return Err("Docker / OrbStack 引擎未运行，请先启动后再登录硬件隔离槽。".to_string());
+        }
         return Err(format!("硬件隔离槽「{}」未在运行，请先启用启动该槽。", slot.name));
     }
     let docker_bin = find_docker_cli()
@@ -4398,6 +4443,14 @@ pub fn launch_hardware_slot_signin_terminal(
 ) -> Result<ActionFeedback, String> {
     let slot_name = slot_container_name(&slot.alias);
     if !docker_container_running(&slot_name) {
+        if !is_docker_daemon_reachable_fast() {
+            crate::installer::record_middleware_demand(
+                "docker",
+                None,
+                &format!("登录硬件隔离槽「{}」需要运行 Docker / OrbStack", slot.name),
+            );
+            return Err("Docker / OrbStack 引擎未运行，请先启动后再登录硬件隔离槽。".to_string());
+        }
         return Err(format!("硬件隔离槽「{}」未在运行，请先启用启动该槽。", slot.name));
     }
     let docker_bin = find_docker_cli()
@@ -4474,6 +4527,7 @@ pub fn open_hardware_slot_browser(
         return Err("已取消打开隔离浏览器。建议把链接复制到指纹浏览器打开。".to_string());
     }
     verify_firewall_ready_for_launch()?;
+    crate::installer::ensure_node_clash_detour_listening(node)?;
     let (port, pid, cfg_path) = singbox.spawn_inspector_proxy(node)?;
 
     let home_path = home_dir();
@@ -4595,6 +4649,14 @@ pub async fn run_hardware_slot_self_test(
         .await
         .unwrap_or(false);
     if !running {
+        if !is_docker_daemon_reachable_fast() {
+            crate::installer::record_middleware_demand(
+                "docker",
+                None,
+                &format!("实测硬件隔离槽「{}」需要运行 Docker / OrbStack", slot.name),
+            );
+            return Err("Docker / OrbStack 引擎未运行，请先启动后再实测硬件隔离槽。".to_string());
+        }
         return Err(format!("硬件隔离槽「{}」未在运行，无法实测。", slot.name));
     }
 

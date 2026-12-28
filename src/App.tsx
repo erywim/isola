@@ -298,8 +298,15 @@ const SidebarMonitorCard = React.memo<{
   const clashDetourBad = Boolean(
     engine?.clashDetour?.checked && !engine.clashDetour.ok
   );
+  const missingMiddlewares = (engine?.middlewareStatuses ?? []).filter(
+    (m) => m.needed && !m.running
+  );
+  const strictMissingMiddlewares = missingMiddlewares.filter((m) => m.strictRequired);
+  const mwMissing = missingMiddlewares.length > 0;
+  const mwStrictMissing = strictMissingMiddlewares.length > 0;
+  const firstMissingMw = strictMissingMiddlewares[0] ?? missingMiddlewares[0] ?? null;
   const hasChannelIssue = Boolean(
-    engine?.running && (unhealthyCount > 0 || clashDetourBad)
+    (engine?.running && (unhealthyCount > 0 || clashDetourBad)) || mwStrictMissing
   );
   const sweepAgo = engine?.monitorLastSweepAt
     ? Math.max(0, nowSec - engine.monitorLastSweepAt)
@@ -318,7 +325,13 @@ const SidebarMonitorCard = React.memo<{
   const totalPortCount = activePorts.length;
   const sortedPorts = [...activePorts].sort((a, b) => {
     const rank = (p: PortBinding) =>
-      !p.listening || p.health === "unhealthy" ? 0 : p.health === "checking" ? 1 : 2;
+      !p.listening || p.health === "unhealthy"
+        ? 0
+        : p.health === "checking"
+        ? 1
+        : p.health === "standby"
+        ? 3
+        : 2;
     return rank(a) - rank(b) || a.port - b.port;
   });
 
@@ -329,7 +342,7 @@ const SidebarMonitorCard = React.memo<{
           className={`inline-flex items-center gap-1.5 min-w-0 truncate ${
             hasChannelIssue
               ? "text-rose-700 font-medium"
-              : engine?.running && (!engine.configInSync || checkingCount > 0)
+              : (engine?.running && (!engine.configInSync || checkingCount > 0)) || mwMissing
               ? "text-amber-700 font-medium"
               : "text-[#515154]"
           }`}
@@ -339,10 +352,12 @@ const SidebarMonitorCard = React.memo<{
               !engine
                 ? "bg-[#0071e3]/60 animate-pulse"
                 : !engine.running
-                ? "bg-slate-300"
+                ? mwMissing
+                  ? "bg-amber-500"
+                  : "bg-slate-300"
                 : hasChannelIssue
                 ? "bg-rose-500 animate-pulse"
-                : !engine.configInSync || checkingCount > 0
+                : !engine.configInSync || checkingCount > 0 || mwMissing
                 ? "bg-amber-500"
                 : "bg-emerald-500"
             }`}
@@ -350,10 +365,14 @@ const SidebarMonitorCard = React.memo<{
           <span className="truncate">
             {!engine
               ? "正在同步引擎..."
+              : mwStrictMissing && firstMissingMw
+              ? `需要开启 ${firstMissingMw.name}`
               : !engine.running
               ? "引擎已停止"
               : hasChannelIssue
               ? "代理通道掉线"
+              : mwMissing && firstMissingMw
+              ? `建议开启 ${firstMissingMw.name}`
               : !engine.configInSync
               ? "配置待同步"
               : checkingCount > 0
@@ -435,6 +454,7 @@ const SidebarMonitorCard = React.memo<{
                 const dest = resolvePortDestination(p, state);
                 const isBad = !p.listening || p.health === "unhealthy";
                 const isChecking = p.listening && p.health === "checking";
+                const isStandby = p.listening && p.health === "standby";
                 const toneBadgeClass =
                   dest.kindTone === "node"
                     ? "bg-emerald-500/12 text-emerald-700"
@@ -470,6 +490,8 @@ const SidebarMonitorCard = React.memo<{
                               ? "bg-rose-500 animate-pulse"
                               : isChecking
                               ? "bg-amber-400"
+                              : isStandby
+                              ? "bg-slate-400"
                               : "bg-emerald-500"
                           }`}
                         />
@@ -493,6 +515,8 @@ const SidebarMonitorCard = React.memo<{
                               ? "text-rose-600 font-medium"
                               : isChecking
                               ? "text-amber-700"
+                              : isStandby
+                              ? "text-[#86868b]"
                               : "text-emerald-700"
                           }
                         >
@@ -502,6 +526,8 @@ const SidebarMonitorCard = React.memo<{
                             ? "通道异常"
                             : isChecking
                             ? "检测中"
+                            : isStandby
+                            ? "待命（需 Clash）"
                             : p.latencyMs
                             ? `在线 ${p.latencyMs}ms`
                             : "在线"}
@@ -549,7 +575,11 @@ const SidebarMonitorCard = React.memo<{
         </div>
       )}
       <div className="text-[11px] text-[#86868b] leading-tight">
-        {clashDetourBad
+        {firstMissingMw
+          ? firstMissingMw.expectedPort
+            ? `未检测到 ${firstMissingMw.name} :${firstMissingMw.expectedPort}（每 5s 自动检测）`
+            : `未检测到 ${firstMissingMw.name} 运行（每 5s 自动检测）`
+          : clashDetourBad
           ? `Clash 节点「${engine?.clashDetour?.leafProxy ?? "当前"}」已离线`
           : unhealthyCount > 0
           ? `${unhealthyCount} 个代理端口心跳失败`
@@ -605,6 +635,7 @@ export function App() {
   const [restarting, setRestarting] = useState(false);
   const [syncReloading, setSyncReloading] = useState(false);
   const [switchingClashDetour, setSwitchingClashDetour] = useState(false);
+  const [launchingMiddlewareId, setLaunchingMiddlewareId] = useState<string | null>(null);
   const [sweepingHealth, setSweepingHealth] = useState(false);
   const [engineChecked, setEngineChecked] = useState(false);
   const [gateBusy, setGateBusy] = useState(false);
@@ -942,6 +973,34 @@ export function App() {
       }
     },
     [refreshEngineAndState, showToast]
+  );
+
+  const handleLaunchMiddlewareApp = useCallback(
+    async (middlewareId: string, label: string) => {
+      setLaunchingMiddlewareId(middlewareId);
+      try {
+        const res = await api.launchMiddlewareApp(middlewareId);
+        await refreshEngineAndState();
+        showToast(res.ok, res.message, res.detail);
+      } catch (err) {
+        showToast(false, `启动 ${label} 失败`, String(err));
+      } finally {
+        setLaunchingMiddlewareId(null);
+      }
+    },
+    [refreshEngineAndState, showToast]
+  );
+
+  const handleDismissMiddlewareDemand = useCallback(
+    async (middlewareId: string) => {
+      try {
+        const eng = await api.dismissMiddlewareDemand(middlewareId);
+        commitEngine(eng);
+      } catch {
+        // ignore dismiss error
+      }
+    },
+    [commitEngine]
   );
 
   const handleSweepHealthNow = useCallback(async () => {
@@ -2945,8 +3004,103 @@ export function App() {
             </div>
           )}
 
+        {/* Unified Required Middleware Alerts (5s live background polling for Clash / Magpie / Docker) */}
+        {(engine?.middlewareStatuses ?? [])
+          .filter((m) => m.needed && !m.running)
+          .map((mw) => {
+            const isPortMismatch = Boolean(
+              mw.id === "clash" &&
+                mw.detectedPort &&
+                mw.expectedPort &&
+                mw.detectedPort !== mw.expectedPort
+            );
+            const heading = isPortMismatch
+              ? "Clash 端口不匹配："
+              : mw.strictRequired
+              ? `当前需要开启 ${mw.name}：`
+              : `日常分流需要 ${mw.name}：`;
+            const isLaunching = launchingMiddlewareId === mw.id;
+            return (
+              <div
+                key={mw.id}
+                data-focus-target={`middleware-alert-${mw.id}`}
+                className={`px-7 py-2.5 border-b flex items-center justify-between gap-4 shrink-0 ${
+                  mw.strictRequired
+                    ? "bg-rose-50 border-rose-200/90"
+                    : "bg-amber-50 border-amber-200/90"
+                }`}
+              >
+                <div
+                  className={`flex items-start gap-2.5 min-w-0 text-[12.5px] leading-relaxed ${
+                    mw.strictRequired ? "text-rose-950" : "text-amber-950"
+                  }`}
+                >
+                  {mw.strictRequired ? (
+                    <XCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  )}
+                  <div className="min-w-0">
+                    <span className="font-semibold">{heading}</span>
+                    {mw.summary}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {mw.canLaunch ? (
+                    <button
+                      onClick={() =>
+                        void handleLaunchMiddlewareApp(mw.id, mw.appName ?? mw.name)
+                      }
+                      disabled={isLaunching}
+                      className={`btn-press shrink-0 inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-white text-[12px] font-medium disabled:opacity-60 ${
+                        mw.strictRequired
+                          ? "bg-rose-600 hover:bg-rose-700"
+                          : "bg-amber-600 hover:bg-amber-700"
+                      }`}
+                    >
+                      {isLaunching ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Power className="w-3.5 h-3.5" />
+                      )}
+                      {isLaunching ? "启动中..." : `启动 ${mw.appName ?? mw.name}`}
+                    </button>
+                  ) : isPortMismatch && tab !== "nodes" ? (
+                    <button
+                      onClick={() => setTab("nodes")}
+                      className={`btn-press shrink-0 inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-white text-[12px] font-medium ${
+                        mw.strictRequired
+                          ? "bg-rose-600 hover:bg-rose-700"
+                          : "bg-amber-600 hover:bg-amber-700"
+                      }`}
+                    >
+                      去核对节点端口
+                    </button>
+                  ) : null}
+                  {mw.dismissible && (
+                    <button
+                      type="button"
+                      onClick={() => void handleDismissMiddlewareDemand(mw.id)}
+                      title="暂不开启，关闭本次提醒"
+                      aria-label="关闭提醒"
+                      className={`btn-press p-1 rounded-lg transition-colors ${
+                        mw.strictRequired
+                          ? "text-rose-700/70 hover:text-rose-900 hover:bg-rose-200/60"
+                          : "text-amber-700/70 hover:text-amber-900 hover:bg-amber-200/60"
+                      }`}
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+
         {/* Global Clash Detour Health Alert (catches dead Clash node like Taiwan-07 causing SOCKS5 EOF!) */}
-        {engine?.clashDetour?.checked && !engine.clashDetour.ok && (
+        {!(engine?.clashRequirement?.needed && !engine.clashRequirement.clashListening) &&
+          engine?.clashDetour?.checked &&
+          !engine.clashDetour.ok && (
           <div
             data-focus-target="clash-detour-alert"
             className={`px-7 py-2.5 bg-rose-50 border-b border-rose-200/90 flex items-center justify-between gap-4 shrink-0 transition-shadow ${
@@ -2999,7 +3153,12 @@ export function App() {
         )}
 
         {/* Global Unhealthy Active Port Alert (when Clash detour is OK, e.g. upstream residential IP EOF) */}
-        {!(engine?.clashDetour?.checked && !engine.clashDetour.ok) &&
+        {!(
+          engine?.clashRequirement?.needed &&
+          !engine.clashRequirement.clashListening &&
+          engine.clashRequirement.strictRequired
+        ) &&
+          !(engine?.clashDetour?.checked && !engine.clashDetour.ok) &&
           (engine?.activePorts ?? []).some((p) => p.health === "unhealthy") &&
           (() => {
             const unhealthyPorts = (engine?.activePorts ?? []).filter(

@@ -4,7 +4,7 @@ use chrono::Utc;
 use serde::Deserialize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
 
 use crate::accounts::{
@@ -295,13 +295,41 @@ pub fn launch_account_terminal(
         .iter()
         .find(|a| a.id == account_id)
         .ok_or_else(|| "未找到该账号".to_string())?;
+    let mut clash_split_hint: Option<String> = None;
     if acc.kind == AccountKind::Official {
-        if acc.node_id.is_none() {
+        let Some(nid) = acc.node_id.as_deref() else {
             return Err("请先为该账号绑定一个独立 IP 节点".to_string());
+        };
+        if let Some(node) = snapshot.nodes.iter().find(|n| n.id == nid) {
+            crate::installer::ensure_node_clash_detour_listening(node)?;
         }
         verify_firewall_ready_for_launch()?;
         if !mgr.singbox.is_running_fast() {
             mgr.singbox.start_or_reload(&snapshot)?;
+        }
+        let clash_port = crate::singbox::normal_clash_port(&snapshot);
+        if !crate::storage::is_port_listening(clash_port) {
+            clash_split_hint = Some(format!(
+                "提示：未检测到本机 Clash（端口 {clash_port}）；Claude 对话不受影响，但终端内访问 GitHub / pnpm 等日常流量需要开启 Clash（规则模式）。"
+            ));
+        }
+    } else if acc.kind == AccountKind::Magpie {
+        let magpie_port = crate::accounts::magpie_gateway_port().unwrap_or(3425);
+        if !crate::storage::is_port_listening(magpie_port) {
+            crate::installer::record_middleware_demand(
+                "magpie",
+                Some(magpie_port),
+                "打开 Magpie Claude 终端需要运行本机 Magpie 服务",
+            );
+            return Err(format!(
+                "Magpie 本地服务（127.0.0.1:{magpie_port}）未运行，请先启动 Magpie 再打开终端。"
+            ));
+        }
+        let clash_port = crate::singbox::normal_clash_port(&snapshot);
+        if !crate::storage::is_port_listening(clash_port) {
+            clash_split_hint = Some(format!(
+                "提示：未检测到本机 Clash（端口 {clash_port}）；Magpie 对话不受影响，但终端内访问 GitHub / pnpm 等日常流量需要开启 Clash（规则模式）。"
+            ));
         }
     }
     open_account_terminal(acc, for_login)?;
@@ -312,7 +340,7 @@ pub fn launch_account_terminal(
         } else {
             format!("已为「{}」启动独立 Claude 终端", acc.name)
         },
-        detail: None,
+        detail: clash_split_hint,
     })
 }
 
@@ -329,8 +357,11 @@ pub async fn launch_account_browser(
         .find(|a| a.id == account_id)
         .ok_or_else(|| "未找到该账号".to_string())?;
     if acc.kind == AccountKind::Official {
-        if acc.node_id.is_none() {
+        let Some(nid) = acc.node_id.as_deref() else {
             return Err("请先为该账号绑定一个独立 IP 节点".to_string());
+        };
+        if let Some(node) = snapshot.nodes.iter().find(|n| n.id == nid) {
+            crate::installer::ensure_node_clash_detour_listening(node)?;
         }
         verify_firewall_ready_for_launch()?;
         if !mgr.singbox.is_running_fast() {
@@ -375,6 +406,7 @@ pub async fn quick_setup_first_node(
         node.detour_host = "127.0.0.1".to_string();
         node.detour_port =
             clash_port.unwrap_or_else(|| crate::installer::detect_clash_local().unwrap_or(7897));
+        crate::installer::ensure_node_clash_detour_listening(&node)?;
     }
 
     let probe = probe_node_ephemeral(&node).await?;
@@ -555,6 +587,17 @@ pub async fn execute_preflight_action(
             "uninstall_pf_guard" => uninstall_pf_guard(),
             "apply_clash_guard" => apply_clash_guard(),
             "apply_and_restart_clash_guard" => apply_and_restart_clash_guard(&snapshot),
+            "launch_clash_app" => {
+                let expected = crate::installer::inspect_clash_requirement(&snapshot).expected_port;
+                crate::installer::launch_local_clash_app(Some(expected))
+            }
+            "launch_magpie_app" => {
+                let port = crate::accounts::magpie_gateway_port().unwrap_or(3425);
+                crate::installer::launch_local_magpie_app(port)
+            }
+            "launch_docker_app" => {
+                tauri::async_runtime::block_on(crate::hardware_slots::start_docker_desktop())
+            }
             "open_chrome_inspect" => crate::installer::open_chrome_remote_debugging_settings(),
             "open_chrome_download" => {
                 open_external_url("https://www.google.com/chrome/", "Chrome 下载页面")
@@ -591,6 +634,65 @@ pub async fn get_security_guards(
     tokio::task::spawn_blocking(move || inspect_security_guards(&snapshot))
         .await
         .map_err(|e| format!("读取安全守卫状态线程异常: {e}"))
+}
+
+#[tauri::command]
+pub async fn launch_clash_app(
+    mgr: State<'_, ManagedState>,
+) -> Result<ActionFeedback, String> {
+    launch_middleware_app("clash".to_string(), mgr).await
+}
+
+#[tauri::command]
+pub async fn launch_middleware_app(
+    middleware_id: String,
+    mgr: State<'_, ManagedState>,
+) -> Result<ActionFeedback, String> {
+    let id = middleware_id.trim().to_ascii_lowercase();
+    let res = match id.as_str() {
+        "clash" => {
+            let expected = {
+                let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+                Some(crate::installer::inspect_clash_requirement(&guard).expected_port)
+            };
+            tokio::task::spawn_blocking(move || crate::installer::launch_local_clash_app(expected))
+                .await
+                .map_err(|e| format!("启动 Clash 线程异常: {e}"))?
+        }
+        "magpie" => {
+            let port = crate::accounts::magpie_gateway_port().unwrap_or(3425);
+            tokio::task::spawn_blocking(move || crate::installer::launch_local_magpie_app(port))
+                .await
+                .map_err(|e| format!("启动 Magpie 线程异常: {e}"))?
+        }
+        "docker" => {
+            let r = crate::hardware_slots::start_docker_desktop().await;
+            if r.is_ok() && crate::hardware_slots::is_docker_daemon_reachable_fast() {
+                crate::installer::clear_middleware_demand("docker");
+            }
+            r
+        }
+        other => Err(format!("不支持的中间件启动项: {other}")),
+    };
+    if res.is_ok() {
+        mgr.wake_health_monitor();
+    }
+    res
+}
+
+#[tauri::command]
+pub fn dismiss_middleware_demand(
+    middleware_id: String,
+    app: AppHandle,
+    mgr: State<'_, ManagedState>,
+) -> Result<crate::models::EngineStatus, String> {
+    let id = middleware_id.trim().to_ascii_lowercase();
+    crate::installer::clear_middleware_demand(&id);
+    let snapshot = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
+    let eng = mgr.singbox.status(&snapshot);
+    crate::update_tray_health_indicator(&app, &eng);
+    let _ = app.emit("proxy-health-updated", &eng);
+    Ok(eng)
 }
 
 #[tauri::command]
@@ -946,8 +1048,16 @@ pub async fn start_magpie_safe_signin(
     timezone: Option<String>,
     mgr: State<'_, ManagedState>,
 ) -> Result<ActionFeedback, String> {
-    // 1. Fail-closed prerequisite checks: L2 pf + L3 Clash rule-mode guard AND our global shim mounted!
+    let selected_node = {
+        let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        guard.nodes.iter().find(|n| n.id == node_id).cloned()
+    };
+
+    // 1. Fail-closed prerequisite checks: L2 pf + L3 Clash rule-mode guard, Clash detour port, AND our global shim mounted!
     tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if let Some(ref n) = selected_node {
+            crate::installer::ensure_node_clash_detour_listening(n)?;
+        }
         verify_firewall_ready_for_launch()?;
         let cli_link = home_dir().join(".local").join("bin").join("claude");
         let shim_ok = std::fs::read_link(&cli_link)
