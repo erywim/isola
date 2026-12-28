@@ -2920,12 +2920,34 @@ fn parse_pf_status(text: &str) -> ParsedPfStatus {
 /// Unprivileged liveness probe: TCP connect to the TEST-NET canary must be refused
 /// immediately by kernel pf (`block return` -> RST -> `ErrorKind::ConnectionRefused`).
 /// Runs in-process in ~0.3ms (vs ~45ms spawning `/usr/bin/nc` + 40ms sleep loop).
+///
+/// When a TUN VPN (e.g. Clash Verge TUN `utun*` with `198.18.0.0 --> 198.18.0.0`) captures IPv4
+/// default routes, XNU `pf` still drops the outbound SYN, but `pf_send_tcp()` routes the
+/// synthesized RST to `198.18.0.0` out `en0` instead of `lo0`, causing an unbound connect to time
+/// out. Binding the probe source IP to a local non-TUN interface (e.g. `en0`) keeps the exact live
+/// `pf` check while letting XNU deliver the RST locally via `lo0` in <1ms.
 fn pf_canary_refused() -> bool {
-    let Ok(ip) = guard_spec::PF_CANARY_IP.parse::<std::net::IpAddr>() else {
+    let Ok(std::net::IpAddr::V4(v4)) = guard_spec::PF_CANARY_IP.parse::<std::net::IpAddr>() else {
         return false;
     };
-    let addr = std::net::SocketAddr::new(ip, guard_spec::PF_CANARY_PORT);
-    match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(600)) {
+    let timeout = Duration::from_millis(600);
+    let local_ips = sys_fast::non_tun_local_ipv4s();
+    for (_, src_ip) in local_ips.iter().take(2) {
+        if let Some(refused) =
+            sys_fast::tcp_connect_bound_ipv4_refused(*src_ip, v4, guard_spec::PF_CANARY_PORT, timeout)
+        {
+            if refused {
+                return true;
+            }
+            // Only try a second interface if the first failed to connect/timed out; stop after 2.
+            continue;
+        }
+    }
+    if !local_ips.is_empty() {
+        return false;
+    }
+    let addr = std::net::SocketAddr::new(std::net::IpAddr::V4(v4), guard_spec::PF_CANARY_PORT);
+    match std::net::TcpStream::connect_timeout(&addr, timeout) {
         Err(e) => e.kind() == std::io::ErrorKind::ConnectionRefused,
         Ok(_) => false,
     }

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -28,6 +28,20 @@ mod macos_ffi {
     pub const AF_INET6: i32 = 30;
     pub const TSI_S_LISTEN: i32 = 1;
 
+    pub const SOCK_STREAM: i32 = 1;
+    pub const SOL_SOCKET: i32 = 0xffff;
+    pub const SO_ERROR: i32 = 0x1007;
+    pub const F_GETFL: i32 = 3;
+    pub const F_SETFL: i32 = 4;
+    pub const O_NONBLOCK: i32 = 0x0004;
+    pub const POLLOUT: i16 = 0x0004;
+    pub const EINPROGRESS: i32 = 36;
+    pub const ECONNREFUSED: i32 = 61;
+    pub const IFF_UP: u32 = 0x1;
+    pub const IFF_LOOPBACK: u32 = 0x8;
+    pub const IFF_POINTOPOINT: u32 = 0x10;
+    pub const IFF_RUNNING: u32 = 0x40;
+
     // Exact XNU offsets verified against MacOSX.sdk <sys/proc_info.h>
     pub const SIZEOF_PROC_BSDINFO: usize = 136;
     pub const OFFSET_PBI_START_TVSEC: usize = 120;
@@ -47,9 +61,53 @@ mod macos_ffi {
         pub proc_fdtype: u32,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct SockAddrIn {
+        pub sin_len: u8,
+        pub sin_family: u8,
+        pub sin_port: u16,
+        pub sin_addr: u32,
+        pub sin_zero: [u8; 8],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct PollFd {
+        pub fd: i32,
+        pub events: i16,
+        pub revents: i16,
+    }
+
+    #[repr(C)]
+    pub struct IfAddrs {
+        pub ifa_next: *mut IfAddrs,
+        pub ifa_name: *mut std::ffi::c_char,
+        pub ifa_flags: u32,
+        pub ifa_addr: *mut c_void,
+        pub ifa_netmask: *mut c_void,
+        pub ifa_dstaddr: *mut c_void,
+        pub ifa_data: *mut c_void,
+    }
+
     extern "C" {
         pub fn getuid() -> u32;
         pub fn kill(pid: i32, sig: i32) -> i32;
+        pub fn getifaddrs(ifap: *mut *mut IfAddrs) -> i32;
+        pub fn freeifaddrs(ifa: *mut IfAddrs);
+        pub fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+        pub fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        pub fn bind(fd: i32, addr: *const c_void, addrlen: u32) -> i32;
+        pub fn connect(fd: i32, addr: *const c_void, addrlen: u32) -> i32;
+        pub fn poll(fds: *mut PollFd, nfds: u32, timeout: i32) -> i32;
+        pub fn getsockopt(
+            fd: i32,
+            level: i32,
+            optname: i32,
+            optval: *mut c_void,
+            optlen: *mut u32,
+        ) -> i32;
+        pub fn close(fd: i32) -> i32;
         pub fn sysctl(
             name: *mut i32,
             namelen: u32,
@@ -1211,6 +1269,176 @@ pub fn keychain_generic_password_exists(service: &str) -> bool {
     exists
 }
 
+/// Return active local IPv4 addresses on non-loopback, non-point-to-point (non-TUN) interfaces,
+/// ordered with physical `en*` interfaces first. Used so the `pf` canary probe binds a local source
+/// IP that has a `lo0` host route even when a TUN VPN (e.g. Clash Verge `utun*` 198.18.0.0) owns
+/// the IPv4 default routes.
+pub fn non_tun_local_ipv4s() -> Vec<(String, Ipv4Addr)> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut head: *mut macos_ffi::IfAddrs = std::ptr::null_mut();
+        if unsafe { macos_ffi::getifaddrs(&mut head) } != 0 || head.is_null() {
+            return Vec::new();
+        }
+        let mut out: Vec<(String, Ipv4Addr)> = Vec::new();
+        let mut cur = head;
+        while !cur.is_null() {
+            unsafe {
+                let ifa = &*cur;
+                let flags = ifa.ifa_flags;
+                let up_running = (flags & macos_ffi::IFF_UP) != 0
+                    && (flags & macos_ffi::IFF_RUNNING) != 0
+                    && (flags & macos_ffi::IFF_LOOPBACK) == 0
+                    && (flags & macos_ffi::IFF_POINTOPOINT) == 0;
+                if up_running && !ifa.ifa_addr.is_null() && !ifa.ifa_name.is_null() {
+                    let sin = &*(ifa.ifa_addr as *const macos_ffi::SockAddrIn);
+                    if sin.sin_family as i32 == macos_ffi::AF_INET {
+                        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr));
+                        let octets = ip.octets();
+                        let is_tun_bench = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+                        if !ip.is_loopback()
+                            && !ip.is_link_local()
+                            && !ip.is_unspecified()
+                            && !is_tun_bench
+                        {
+                            let name = std::ffi::CStr::from_ptr(ifa.ifa_name)
+                                .to_string_lossy()
+                                .to_string();
+                            if !out.iter().any(|(_, existing)| *existing == ip) {
+                                out.push((name, ip));
+                            }
+                        }
+                    }
+                }
+                cur = ifa.ifa_next;
+            }
+        }
+        unsafe { macos_ffi::freeifaddrs(head) };
+        out.sort_by(|(na, _), (nb, _)| {
+            let rank = |n: &str| if n.starts_with("en") { 0u8 } else { 1u8 };
+            rank(na).cmp(&rank(nb)).then_with(|| na.cmp(nb))
+        });
+        out
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Bind an IPv4 TCP socket to `local_ip:0` and perform a non-blocking connect to
+/// `remote_ip:remote_port` with `timeout`.
+/// Returns `Some(true)` ONLY when the kernel reports `ECONNREFUSED`, `Some(false)` when connected
+/// or timed out / other error, and `None` when `bind(local_ip:0)` itself failed.
+pub fn tcp_connect_bound_ipv4_refused(
+    local_ip: Ipv4Addr,
+    remote_ip: Ipv4Addr,
+    remote_port: u16,
+    timeout: Duration,
+) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        struct FdGuard(i32);
+        impl Drop for FdGuard {
+            fn drop(&mut self) {
+                if self.0 >= 0 {
+                    unsafe {
+                        macos_ffi::close(self.0);
+                    }
+                }
+            }
+        }
+
+        let fd = unsafe { macos_ffi::socket(macos_ffi::AF_INET, macos_ffi::SOCK_STREAM, 0) };
+        if fd < 0 {
+            return None;
+        }
+        let _guard = FdGuard(fd);
+
+        let flags = unsafe { macos_ffi::fcntl(fd, macos_ffi::F_GETFL) };
+        if flags < 0
+            || unsafe { macos_ffi::fcntl(fd, macos_ffi::F_SETFL, flags | macos_ffi::O_NONBLOCK) }
+                < 0
+        {
+            return None;
+        }
+
+        let local_sin = macos_ffi::SockAddrIn {
+            sin_len: std::mem::size_of::<macos_ffi::SockAddrIn>() as u8,
+            sin_family: macos_ffi::AF_INET as u8,
+            sin_port: 0,
+            sin_addr: u32::from(local_ip).to_be(),
+            sin_zero: [0; 8],
+        };
+        if unsafe {
+            macos_ffi::bind(
+                fd,
+                (&local_sin as *const macos_ffi::SockAddrIn).cast(),
+                std::mem::size_of::<macos_ffi::SockAddrIn>() as u32,
+            )
+        } != 0
+        {
+            return None;
+        }
+
+        let remote_sin = macos_ffi::SockAddrIn {
+            sin_len: std::mem::size_of::<macos_ffi::SockAddrIn>() as u8,
+            sin_family: macos_ffi::AF_INET as u8,
+            sin_port: remote_port.to_be(),
+            sin_addr: u32::from(remote_ip).to_be(),
+            sin_zero: [0; 8],
+        };
+        let rc = unsafe {
+            macos_ffi::connect(
+                fd,
+                (&remote_sin as *const macos_ffi::SockAddrIn).cast(),
+                std::mem::size_of::<macos_ffi::SockAddrIn>() as u32,
+            )
+        };
+        if rc == 0 {
+            return Some(false);
+        }
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if err == macos_ffi::ECONNREFUSED {
+            return Some(true);
+        }
+        if err != macos_ffi::EINPROGRESS {
+            return Some(false);
+        }
+
+        let timeout_ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let mut pfd = macos_ffi::PollFd {
+            fd,
+            events: macos_ffi::POLLOUT,
+            revents: 0,
+        };
+        let prc = unsafe { macos_ffi::poll(&mut pfd, 1, timeout_ms) };
+        if prc <= 0 {
+            return Some(false);
+        }
+        let mut so_err: i32 = 0;
+        let mut len = std::mem::size_of::<i32>() as u32;
+        if unsafe {
+            macos_ffi::getsockopt(
+                fd,
+                macos_ffi::SOL_SOCKET,
+                macos_ffi::SO_ERROR,
+                (&mut so_err as *mut i32).cast(),
+                &mut len,
+            )
+        } != 0
+        {
+            return Some(false);
+        }
+        Some(so_err == macos_ffi::ECONNREFUSED)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (local_ip, remote_ip, remote_port, timeout);
+        None
+    }
+}
+
 /// Invalidate all dynamic runtime caches after state-mutating system operations.
 pub fn invalidate_all_runtime_caches() {
     invalidate_process_cache();
@@ -1271,6 +1499,33 @@ mod tests {
         assert!(
             has_exact_process_name(&me_name),
             "has_exact_process_name must match current test binary {me_name}"
+        );
+    }
+
+    #[test]
+    fn test_bound_ipv4_connect_detects_refused_and_connected() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let port = listener.local_addr().unwrap().port();
+        // Live listener -> connected (NOT refused)
+        assert_eq!(
+            tcp_connect_bound_ipv4_refused(
+                Ipv4Addr::LOCALHOST,
+                Ipv4Addr::LOCALHOST,
+                port,
+                Duration::from_millis(300),
+            ),
+            Some(false)
+        );
+        // Closed port -> ECONNREFUSED
+        drop(listener);
+        assert_eq!(
+            tcp_connect_bound_ipv4_refused(
+                Ipv4Addr::LOCALHOST,
+                Ipv4Addr::LOCALHOST,
+                port,
+                Duration::from_millis(300),
+            ),
+            Some(true)
         );
     }
 }
