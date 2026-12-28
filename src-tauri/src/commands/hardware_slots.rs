@@ -160,11 +160,10 @@ pub async fn create_hardware_slot(
         if let Some(m) = input.memory_mb {
             fp.memory_mb = m.clamp(512, 8192);
         }
-        let tz = input
-            .timezone
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| node.last_probe.as_ref().and_then(|p| p.timezone.clone()));
+        let tz = crate::accounts::resolve_persisted_node_timezone(
+            input.timezone.as_deref(),
+            Some(&node),
+        );
         let slot = HardwareSlot {
             id: format!("hw-{}", &Uuid::new_v4().simple().to_string()[..10]),
             name: clean_name.clone(),
@@ -287,12 +286,16 @@ pub async fn upgrade_magpie_account_to_hardware_slot(
             .iter_mut()
             .find(|s| s.source_magpie_dir_hash.as_deref() == Some(dir_hash.as_str()))
         {
+            let node_changed = existing.node_id.as_deref() != Some(node.id.as_str());
             existing.node_id = Some(node.id.clone());
             if existing.timezone.is_none() {
-                existing.timezone = binding
-                    .timezone
-                    .clone()
-                    .or_else(|| node.last_probe.as_ref().and_then(|p| p.timezone.clone()));
+                existing.timezone = crate::accounts::resolve_persisted_node_timezone(
+                    binding.timezone.as_deref(),
+                    Some(&node),
+                );
+            }
+            if node_changed {
+                let _ = crate::installer::purge_hardware_slot_telemetry(&existing.id);
             }
             if existing.gateway_key.trim().is_empty()
                 || existing.gateway_key.starts_with("sk-magpie-")
@@ -606,7 +609,7 @@ pub async fn update_hardware_slot(
         return Err("硬件槽名称不能为空".to_string());
     }
 
-    let (slot, maybe_node, was_enabled, all_slots) = {
+    let (slot, maybe_node, was_enabled, node_changed, all_slots) = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
         let node = match input.node_id.as_deref() {
             Some(nid) if !nid.is_empty() => {
@@ -636,17 +639,14 @@ pub async fn update_hardware_slot(
             .find(|s| s.id == input.id)
             .ok_or_else(|| "未找到该硬件隔离槽".to_string())?;
         let was_enabled = slot.enabled;
+        let prev_node_id = slot.node_id.clone();
         slot.name = clean_name;
         slot.node_id = node.as_ref().map(|n| n.id.clone());
-        slot.timezone = input
-            .timezone
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                node.as_ref()
-                    .and_then(|n| n.last_probe.as_ref())
-                    .and_then(|p| p.timezone.clone())
-            });
+        let node_changed = prev_node_id != slot.node_id;
+        slot.timezone = crate::accounts::resolve_persisted_node_timezone(
+            input.timezone.as_deref(),
+            node.as_ref(),
+        );
         slot.browser_mode = input.browser_mode;
         slot.magpie_group_id = input
             .join_unified_group
@@ -663,10 +663,20 @@ pub async fn update_hardware_slot(
         }
         let cloned = slot.clone();
         save_state(&guard)?;
-        (cloned, node, was_enabled, guard.hardware_slots.clone())
+        (cloned, node, was_enabled, node_changed, guard.hardware_slots.clone())
     };
 
     if was_enabled {
+        // Stop old containers BEFORE purging queued telemetry so running Claude processes cannot
+        // enqueue new old-IP telemetry events after the purge and before restart.
+        if node_changed {
+            let slot_stop = slot.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                stop_hardware_slot_containers(&slot_stop);
+                let _ = crate::installer::purge_hardware_slot_telemetry(&slot_stop.id);
+            })
+            .await;
+        }
         if let Some(ref node) = maybe_node {
             start_hardware_slot_containers(&slot, node).await?;
             let slot_for_reg = slot.clone();
@@ -683,6 +693,7 @@ pub async fn update_hardware_slot(
             let slot_name = slot.name.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 stop_hardware_slot_containers(&slot);
+                let _ = crate::installer::purge_hardware_slot_telemetry(&slot.id);
                 unregister_slot_from_host_magpie(&slot, &all_slots);
             })
             .await;
@@ -692,6 +703,8 @@ pub async fn update_hardware_slot(
                 detail: None,
             });
         }
+    } else if node_changed {
+        let _ = crate::installer::purge_hardware_slot_telemetry(&slot.id);
     }
 
     Ok(ActionFeedback {

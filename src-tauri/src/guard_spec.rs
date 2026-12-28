@@ -48,7 +48,7 @@ pub const PF_CANARY_PORT: u16 = 7;
 /// Anthropic published inbound ranges (api.anthropic.com, claude.ai, console). No legitimate process
 /// on this Mac ever needs to connect to these directly: all Claude traffic goes to proxy servers.
 pub const ANTHROPIC_BLOCK_V4: &[&str] = &["160.79.104.0/23"];
-pub const ANTHROPIC_BLOCK_V6: &[&str] = &["2607:6bc0::/48"];
+pub const ANTHROPIC_BLOCK_V6: &[&str] = &["2607:6bc0::/48", "2607:6bc0:11::/48"];
 
 /// Out-of-sandbox browser broker (LaunchAgent watching the queue dir). Chrome cannot start inside the
 /// L1 sandbox (its own seatbelt init fails), so sandboxed Claude only enqueues login URLs.
@@ -78,12 +78,29 @@ pub fn split_port(port: u16) -> Option<u16> {
     port.checked_add(SPLIT_PORT_OFFSET)
 }
 
-/// Claude Code's telemetry intake hosts, refused on split inbounds. The two Datadog hosts are shared
-/// by all of that vendor's customers, so they are NOT added to the system-wide Clash rules.
+/// Claude Code's telemetry, crash-report, and Statsig feature-gate hosts, refused on split
+/// inbounds BEFORE Claude routing (`anthropic.com`) and BEFORE fallback to Clash (`via-clash`).
+/// Multi-tenant vendor hosts (Datadog / Statsig / Bun) are NOT added to the system-wide Clash
+/// rules so normal apps on the Mac keep working undisturbed.
 pub const CLAUDE_TELEMETRY_HOSTS: &[&str] = &[
     "statsig.anthropic.com",
+    "a-api.anthropic.com",
+    "a-cdn.anthropic.com",
     "http-intake.logs.us5.datadoghq.com",
     "browser-intake-us5-datadoghq.com",
+    "o1158394.ingest.us.sentry.io",
+    "bun.report",
+    "statsigapi.net",
+    "statsigcdn.com",
+    "featuregates.org",
+    "featureassets.org",
+    "prodregistryv2.org",
+    "beyondwickedmapping.org",
+];
+
+/// Anthropic-exclusive telemetry hosts outside `CLAUDE_REJECT_DOMAINS`: safe to REJECT
+/// system-wide in Clash without interfering with any non-Claude software on the Mac.
+pub const CLAUDE_EXCLUSIVE_TELEMETRY_HOSTS: &[&str] = &[
     "o1158394.ingest.us.sentry.io",
 ];
 

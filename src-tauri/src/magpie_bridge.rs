@@ -1,7 +1,7 @@
 use chrono::Utc;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -300,7 +300,7 @@ fn is_live_claude_pid(pid: u32) -> bool {
     })
 }
 
-fn get_binding_active_claude_pids_with_snapshot(
+pub(crate) fn get_binding_active_claude_pids_with_snapshot(
     binding_id: &str,
     proc_snap: &[(u32, String)],
 ) -> Vec<u32> {
@@ -412,45 +412,40 @@ pub fn inspect_magpie_bridge_status(state: &AppState) -> MagpieBridgeStatus {
         .map(|b| (b.dir_hash.as_str(), b))
         .collect();
 
-    // Build global IP / node usage map across BOTH standalone official accounts AND Magpie bindings
+    // Build global IP / node / /24 subnet usage map across standalone official accounts,
+    // Magpie bindings, and active hardware slots.
     let mut node_users: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut ip_users: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut subnet_users: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut record_claude_user = |nid: &str, key: String, label: String| {
+        node_users
+            .entry(nid.to_string())
+            .or_default()
+            .push((key.clone(), label.clone()));
+        if let Some(ip) = node_map
+            .get(nid)
+            .and_then(|n| n.last_probe.as_ref())
+            .and_then(|p| p.exit_ip.as_ref())
+        {
+            ip_users
+                .entry(ip.clone())
+                .or_default()
+                .push((key.clone(), label.clone()));
+            if let Some(sub) = crate::ip_checkers::ipv4_slash24(ip) {
+                subnet_users.entry(sub).or_default().push((key, label));
+            }
+        }
+    };
     for acc in &state.accounts {
         if acc.kind == AccountKind::Official {
             if let Some(nid) = &acc.node_id {
-                node_users
-                    .entry(nid.clone())
-                    .or_default()
-                    .push((acc.id.clone(), format!("独立账号 {}", acc.name)));
-                if let Some(ip) = node_map
-                    .get(nid.as_str())
-                    .and_then(|n| n.last_probe.as_ref())
-                    .and_then(|p| p.exit_ip.as_ref())
-                {
-                    ip_users
-                        .entry(ip.clone())
-                        .or_default()
-                        .push((acc.id.clone(), format!("独立账号 {}", acc.name)));
-                }
+                record_claude_user(nid, acc.id.clone(), format!("独立账号 {}", acc.name));
             }
         }
     }
     for b in &state.magpie_bindings {
         if let Some(nid) = &b.node_id {
-            node_users
-                .entry(nid.clone())
-                .or_default()
-                .push((b.id.clone(), format!("Magpie 账号 {}", mask_email(&b.email))));
-            if let Some(ip) = node_map
-                .get(nid.as_str())
-                .and_then(|n| n.last_probe.as_ref())
-                .and_then(|p| p.exit_ip.as_ref())
-            {
-                ip_users
-                    .entry(ip.clone())
-                    .or_default()
-                    .push((b.id.clone(), format!("Magpie 账号 {}", mask_email(&b.email))));
-            }
+            record_claude_user(nid, b.id.clone(), format!("Magpie 账号 {}", mask_email(&b.email)));
         }
     }
     for s in &state.hardware_slots {
@@ -468,18 +463,7 @@ pub fn inspect_magpie_bridge_status(state: &AppState) -> MagpieBridgeStatus {
                             .map(|mb| mb.id.clone())
                     })
                     .unwrap_or_else(|| s.id.clone());
-                let sname = format!("硬件槽 {}", s.name);
-                node_users
-                    .entry(nid.clone())
-                    .or_default()
-                    .push((key.clone(), sname.clone()));
-                if let Some(ip) = node_map
-                    .get(nid.as_str())
-                    .and_then(|n| n.last_probe.as_ref())
-                    .and_then(|p| p.exit_ip.as_ref())
-                {
-                    ip_users.entry(ip.clone()).or_default().push((key, sname));
-                }
+                record_claude_user(nid, key, format!("硬件槽 {}", s.name));
             }
         }
     }
@@ -575,11 +559,12 @@ pub fn inspect_magpie_bridge_status(state: &AppState) -> MagpieBridgeStatus {
 
         // Compute IP conflicts (same-provider Claude only) & cross-platform sharing info
         let mut ip_conflict_with = Vec::new();
+        let mut seen_conflict_ids: HashSet<String> = HashSet::new();
         let mut shared_with_other_providers = Vec::new();
         if let (Some(b), Some(nid)) = (binding, &node_id) {
             if let Some(list) = node_users.get(nid) {
                 for (uid, uname) in list {
-                    if uid != &b.id && !ip_conflict_with.contains(uname) {
+                    if uid != &b.id && seen_conflict_ids.insert(uid.clone()) && !ip_conflict_with.contains(uname) {
                         ip_conflict_with.push(uname.clone());
                     }
                 }
@@ -597,8 +582,17 @@ pub fn inspect_magpie_bridge_status(state: &AppState) -> MagpieBridgeStatus {
             {
                 if let Some(list) = ip_users.get(ip) {
                     for (uid, uname) in list {
-                        if uid != &b.id && !ip_conflict_with.contains(uname) {
+                        if uid != &b.id && seen_conflict_ids.insert(uid.clone()) {
                             ip_conflict_with.push(format!("{uname} (同出口 IP {ip})"));
+                        }
+                    }
+                }
+                if let Some(sub) = crate::ip_checkers::ipv4_slash24(ip) {
+                    if let Some(list) = subnet_users.get(&sub) {
+                        for (uid, uname) in list {
+                            if uid != &b.id && seen_conflict_ids.insert(uid.clone()) {
+                                ip_conflict_with.push(format!("{uname} (同 /24 网段 {sub})"));
+                            }
                         }
                     }
                 }

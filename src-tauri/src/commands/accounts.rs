@@ -165,6 +165,10 @@ pub fn update_account(
             }
             terminate_account_processes(&pre_acc)?;
         }
+        // Purge queued telemetry events from the old IP before any request runs under the new IP.
+        if let Some(cfg_dir) = pre_acc.config_dir.as_deref().filter(|s| !s.trim().is_empty()) {
+            let _ = crate::installer::purge_config_dir_telemetry(std::path::Path::new(cfg_dir));
+        }
     }
 
     let snapshot = {
@@ -820,6 +824,15 @@ pub async fn bind_magpie_account(
                     }
                     terminate_magpie_binding_processes(&existing.id)?;
                 }
+                // Purge queued telemetry events from the old IP before running under the new IP.
+                let cfg_dir = if existing.dir_hash == HELD_DEFAULT_KEY {
+                    home_dir().join(".claude")
+                } else {
+                    magpie_config_dir()
+                        .join("claude-accounts")
+                        .join(&existing.dir_hash)
+                };
+                let _ = crate::installer::purge_config_dir_telemetry(&cfg_dir);
                 Ok(())
             })
             .await
@@ -829,20 +842,15 @@ pub async fn bind_magpie_account(
 
     let (snapshot, before) = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
-        let clean_tz = input
-            .timezone
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                next_node_id.as_deref().and_then(|nid| {
-                    guard
-                        .nodes
-                        .iter()
-                        .find(|n| n.id == nid)
-                        .and_then(|n| n.last_probe.as_ref())
-                        .and_then(|p| p.timezone.clone())
-                })
-            });
+        let clean_tz = {
+            let target_node = next_node_id
+                .as_deref()
+                .and_then(|nid| guard.nodes.iter().find(|n| n.id == nid));
+            crate::accounts::resolve_persisted_node_timezone(
+                input.timezone.as_deref(),
+                target_node,
+            )
+        };
 
         let logins = read_magpie_claude_logins();
         let matched_login = if dir_hash == HELD_DEFAULT_KEY {

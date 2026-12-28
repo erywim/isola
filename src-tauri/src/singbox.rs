@@ -1080,6 +1080,12 @@ pub(crate) fn build_node_outbounds(node: &ProxyNode, target_tag: &str) -> Result
         .as_object_mut()
         .ok_or_else(|| format!("节点「{}」出站配置格式无效", node.name))?;
     m.insert("tag".into(), json!(target_tag));
+    // Keep long-lived Claude SSE / HTTP2 proxy tunnels alive across residential NAT idle timers
+    // without breaking user-specified overrides in outbound_json.
+    m.entry("tcp_keep_alive".to_string())
+        .or_insert_with(|| json!("15s"));
+    m.entry("tcp_keep_alive_interval".to_string())
+        .or_insert_with(|| json!("15s"));
     if !node.detour_enabled {
         m.remove("detour");
         return Ok(vec![base]);
@@ -1107,7 +1113,9 @@ pub(crate) fn build_node_outbounds(node: &ProxyNode, target_tag: &str) -> Result
         "type": "http",
         "tag": jump_tag,
         "server": jump_host,
-        "server_port": node.detour_port
+        "server_port": node.detour_port,
+        "tcp_keep_alive": "15s",
+        "tcp_keep_alive_interval": "15s"
     });
     // Non-jump outbound FIRST: sing-box's implicit default `final` is the first outbound.
     Ok(vec![base, ob_jump])
@@ -1707,7 +1715,7 @@ fn build_multi_account_config_parts(
     rules.push(telemetry);
     // Rule 2: Reject Anthropic IPv6 CIDRs (prevents 502 errors over IPv4-only residential proxies, per homeport)
     rules.push(json!({
-        "ip_cidr": ["2607:6bc0::/48", "2607:6bc0:11::/48"],
+        "ip_cidr": ANTHROPIC_BLOCK_V6,
         "action": "reject"
     }));
     // Rule 3: a claude.ai login through another provider's port would share the exit IP of a Claude
@@ -2401,7 +2409,7 @@ pub fn build_single_node_probe_config(node: &ProxyNode, port: u16) -> Result<Val
                     "action": "reject"
                 },
                 {
-                    "ip_cidr": ["2607:6bc0::/48", "2607:6bc0:11::/48"],
+                    "ip_cidr": ANTHROPIC_BLOCK_V6,
                     "action": "reject"
                 },
                 {
@@ -2646,17 +2654,24 @@ fn verify_split_rules(rules: &[Value], inbound_tags: &HashSet<&str>) -> bool {
             }
             continue;
         }
+        let mut telemetry_done = false;
         let mut claude_done = false;
         let mut google_done = *tag != ANTIGRAVITY_SPLIT_TAG;
         for r in rules.iter().filter(|r| applies(r, tag)) {
             let to_clash = r.get("outbound").and_then(|v| v.as_str()) == Some(NORMAL_OUTBOUND_TAG);
             if to_clash {
-                if !claude_done || !google_done {
+                if !telemetry_done || !claude_done || !google_done {
                     return false;
                 }
                 continue;
             }
+            if rule_action(r) == Some("reject") && covers(r, "domain_suffix", CLAUDE_TELEMETRY_HOSTS) {
+                telemetry_done = true;
+            }
             if covers(r, "domain_suffix", CLAUDE_REJECT_DOMAINS) && covers(r, "ip_cidr", &cidrs) {
+                if !telemetry_done {
+                    return false;
+                }
                 claude_done = true;
             }
             if covers(r, "domain_suffix", ANTIGRAVITY_DOMAINS) {
@@ -6201,5 +6216,153 @@ mod tests {
         assert!(!mgr.take_needs_health_recheck());
         mgr.request_health_recheck_debounced();
         assert!(!mgr.take_needs_health_recheck());
+    }
+
+    #[test]
+    fn test_split_telemetry_keepalive_ipv6_and_normal_dev_traffic_routing() {
+        let n1 = with_detour(test_vless_reality("203.0.113.88"), "127.0.0.1", 7897);
+        let mut st = hardened_test_state(vec![n1.clone()], &[]);
+        st.accounts = vec![crate::models::AccountProfile {
+            id: "a1".into(),
+            name: "work".into(),
+            kind: AccountKind::Official,
+            alias: "work".into(),
+            node_id: Some(n1.id.clone()),
+            local_port: Some(2082),
+            browser_mode: Default::default(),
+            timezone: None,
+            share_skills: false,
+            share_claude_md: false,
+            share_agents: false,
+            config_dir: None,
+            chrome_profile_dir: None,
+            created_at: String::new(),
+        }];
+
+        let cfg = build_multi_account_config(&st, None).expect("config builds");
+        assert!(verify_fail_closed(&cfg), "config must pass fail-closed verification");
+
+        // 1. Outbound + jump TCP keepalive enabled for long-lived Claude SSE stability.
+        for ob in cfg["outbounds"].as_array().unwrap() {
+            if ob["tag"] == NORMAL_OUTBOUND_TAG {
+                continue;
+            }
+            assert_eq!(ob["tcp_keep_alive"], "15s", "outbound keepalive missing: {ob}");
+            assert_eq!(
+                ob["tcp_keep_alive_interval"], "15s",
+                "outbound keepalive interval missing: {ob}"
+            );
+        }
+
+        // 2. Both Anthropic IPv6 CIDRs (including 2607:6bc0:11::/48) are covered everywhere.
+        assert!(ANTHROPIC_BLOCK_V6.contains(&"2607:6bc0::/48"));
+        assert!(ANTHROPIC_BLOCK_V6.contains(&"2607:6bc0:11::/48"));
+        assert!(is_anthropic_host("2607:6bc0:11::1"));
+
+        // 3. Split inbound rejects Claude/Bun/Statsig telemetry BEFORE Claude routing and BEFORE Clash,
+        //    while everyday dev traffic (github.com, registry.npmjs.org, crates.io) does NOT match
+        //    telemetry or Claude rules and flows to `via-clash` (0 bytes of residential traffic).
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        let split_rules: Vec<&Value> = rules
+            .iter()
+            .filter(|r| r["inbound"] == json!(["in-split-acc-work"]))
+            .collect();
+        assert_eq!(split_rules.len(), 3);
+        let tel_suffixes: Vec<&str> = split_rules[0]["domain_suffix"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for must_reject in [
+            "statsig.anthropic.com",
+            "a-api.anthropic.com",
+            "a-cdn.anthropic.com",
+            "bun.report",
+            "statsigapi.net",
+            "statsigcdn.com",
+            "featuregates.org",
+            "featureassets.org",
+            "prodregistryv2.org",
+            "beyondwickedmapping.org",
+            "o1158394.ingest.us.sentry.io",
+        ] {
+            assert!(
+                tel_suffixes.contains(&must_reject),
+                "split inbound must reject {must_reject}"
+            );
+        }
+        let claude_suffixes: Vec<&str> = split_rules[1]["domain_suffix"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        let claude_cidrs: Vec<&str> = split_rules[1]["ip_cidr"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(claude_cidrs.contains(&"2607:6bc0:11::/48"));
+        for normal_host in [
+            "github.com",
+            "api.github.com",
+            "registry.npmjs.org",
+            "registry.yarnpkg.com",
+            "crates.io",
+            "pypi.org",
+        ] {
+            let matches_suffix = |suffixes: &[&str]| {
+                suffixes.iter().any(|s| {
+                    let s = s.trim_end_matches('.');
+                    normal_host == s || normal_host.ends_with(&format!(".{s}"))
+                })
+            };
+            assert!(!matches_suffix(&tel_suffixes), "{normal_host} must not be rejected");
+            assert!(
+                !matches_suffix(&claude_suffixes),
+                "{normal_host} must not consume residential bandwidth"
+            );
+        }
+        assert_eq!(split_rules[2]["outbound"], NORMAL_OUTBOUND_TAG);
+
+        // 4. Swapping telemetry reject AFTER Claude routing must fail `verify_fail_closed`
+        //    (otherwise a-api.anthropic.com / statsig.anthropic.com would hit residential node).
+        let tel_idx = rules
+            .iter()
+            .position(|r| r["inbound"] == json!(["in-split-acc-work"]) && r["action"] == "reject")
+            .unwrap();
+        let claude_idx = rules
+            .iter()
+            .position(|r| {
+                r["inbound"] == json!(["in-split-acc-work"])
+                    && r["outbound"] == format!("node-{}", n1.id)
+            })
+            .unwrap();
+        let mut tampered = cfg.clone();
+        tampered["route"]["rules"]
+            .as_array_mut()
+            .unwrap()
+            .swap(tel_idx, claude_idx);
+        assert!(!verify_fail_closed(&tampered));
+
+        // 5. System-wide Clash rules include 2607:6bc0:11::/48 and Anthropic Sentry,
+        //    but do NOT globally reject shared multi-tenant Statsig/Datadog/Bun hosts.
+        let clash_rules = crate::installer::clash_guard_rules();
+        assert!(clash_rules.contains(&"IP-CIDR6,2607:6bc0:11::/48,REJECT,no-resolve".to_string()));
+        assert!(clash_rules.contains(&"DOMAIN,o1158394.ingest.us.sentry.io,REJECT".to_string()));
+        assert!(!clash_rules.iter().any(|r| r.contains("featuregates.org")));
+        assert!(!clash_rules.iter().any(|r| r.contains("datadoghq.com")));
+
+        // 6. Bundled sing-box binary validates generated config cleanly.
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/sing-box");
+        if bin.is_file() {
+            let tmp = std::env::temp_dir().join(format!("batch1-{}.json", Uuid::new_v4()));
+            fs::write(&tmp, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+            let res = check_config_with_singbox(&bin, &tmp);
+            let _ = fs::remove_file(&tmp);
+            assert!(res.is_ok(), "sing-box check failed: {res:?}");
+        }
     }
 }

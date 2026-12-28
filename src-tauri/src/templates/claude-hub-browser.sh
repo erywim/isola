@@ -79,9 +79,11 @@ AS
 CANCELLED_MSG='已取消打开隔离浏览器。建议把链接复制到指纹浏览器打开。'
 
 # Returns 2 when no Chromium-family browser is installed (caller falls back to copy mode).
-launch_chrome() { # $1 chrome profile dir, $2 port, $3 tz, $4... urls
-  local cdir="$1" port="$2" tz="$3" existing_pids first_pid existing_cmd app_bin="" candidate
-  shift 3
+launch_chrome() { # $1 chrome profile dir, $2 port, $3 tz, $4 lang, $5 apple_locale, $6... urls
+  local cdir="$1" port="$2" tz="$3" lang="${4:-en-US}" apple_locale="${5:-en_US}" existing_pids first_pid existing_cmd app_bin="" candidate
+  shift 5
+  [[ "$lang" =~ ^[a-zA-Z0-9_-]+$ ]] || lang="en-US"
+  [[ "$apple_locale" =~ ^[a-zA-Z0-9_-]+$ ]] || apple_locale="en_US"
   [[ -n "$cdir" ]] || fail '已阻止启动浏览器：隔离浏览器目录为空。'
   [[ "$port" =~ ^[0-9]+$ ]] || fail '已阻止启动浏览器：代理端口非法。'
   mkdir -m 700 -p "$cdir"
@@ -124,12 +126,12 @@ launch_chrome() { # $1 chrome profile dir, $2 port, $3 tz, $4... urls
     TZ="$tz" \
     LANG="en_US.UTF-8" \
     LC_ALL="en_US.UTF-8" \
-    LANGUAGE="en_US" \
+    LANGUAGE="$apple_locale" \
     "$app_bin" \
-    -AppleLanguages '<array><string>en-US</string></array>' \
-    -AppleLocale '<string>en_US</string>' \
+    -AppleLanguages "<array><string>${lang}</string></array>" \
+    -AppleLocale "<string>${apple_locale}</string>" \
     --user-data-dir="$cdir" \
-    --lang=en-US \
+    --lang="$lang" \
     --proxy-server="http://127.0.0.1:$port" \
     --proxy-bypass-list="127.0.0.1;localhost;[::1]" \
     --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost" \
@@ -174,7 +176,7 @@ launch_official() { # $1 alias, $2... urls (copy mode takes the first)
   source "$pfile"
   require_network_guard
   require_hub_listener "$PROFILE_PORT" || fail "已阻止启动浏览器：本地代理 (127.0.0.1:$PROFILE_PORT) 未由 Isola 内置代理引擎监听。"
-  launch_chrome "$PROFILE_CHROME_DIR" "$PROFILE_PORT" "${PROFILE_TZ:-America/Los_Angeles}" "$@" || rc=$?
+  launch_chrome "$PROFILE_CHROME_DIR" "$PROFILE_PORT" "${PROFILE_TZ:-America/Los_Angeles}" "${PROFILE_LANG:-en-US}" "${PROFILE_APPLE_LOCALE:-en_US}" "$@" || rc=$?
   if [[ "$rc" == "2" ]]; then
     printf '未找到 Chrome / Chromium / Brave，已改用隐秘复制链接模式，请在该账号专属 IP 的指纹浏览器中打开。\n' >&2
     # Several home pages were passed: hand over the Claude address, not the first check page.
@@ -203,7 +205,7 @@ launch_magpie_signin() { # $1 url
   confirm_claude_browser || fail "$CANCELLED_MSG"
   require_network_guard
   require_hub_listener "${SIGNIN_PORT:-}" || fail "[Isola] 安全拦截：登录通道端口 127.0.0.1:${SIGNIN_PORT:-?} 未由内置代理引擎监听，已阻止打开浏览器。"
-  launch_chrome "$SIGNIN_CHROME_DIR" "$SIGNIN_PORT" "${SIGNIN_TZ:-America/Los_Angeles}" "$url" || rc=$?
+  launch_chrome "$SIGNIN_CHROME_DIR" "$SIGNIN_PORT" "${SIGNIN_TZ:-America/Los_Angeles}" "${SIGNIN_LANG:-en-US}" "${SIGNIN_APPLE_LOCALE:-en_US}" "$url" || rc=$?
   if [[ "$rc" == "2" ]]; then
     copy_concealed_and_record "magpie-signin" "Magpie 安全登录 (${SIGNIN_NODE_NAME:-节点})" "$url"
   elif [[ "$rc" != "0" ]]; then

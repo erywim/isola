@@ -35,7 +35,7 @@ use tar::Archive;
 use url::Url;
 use uuid::Uuid;
 
-use crate::accounts::{run_terminal_script_safely, sanitize_alias, seed_hardened_chrome_profile};
+use crate::accounts::{run_terminal_script_safely, sanitize_alias};
 use crate::installer::{
     validate_github_asset_url, validate_proxy_url, verify_firewall_ready_for_launch,
 };
@@ -93,6 +93,42 @@ const WORKSTATION_CATALOG: &[WorkstationTemplate] = &[
         serial_prefix: "PF4K",
     },
     WorkstationTemplate {
+        host_prefix: "thinkpad-t14s",
+        oui: "48:2a:e3",
+        sys_vendor: "LENOVO",
+        product_name: "21F6002JUS",
+        board_vendor: "LENOVO",
+        board_name: "21F6002JUS",
+        bios_vendor: "LENOVO",
+        bios_version: "N3UET31W (1.18 )",
+        bios_date: "09/10/2025",
+        serial_prefix: "PF5T",
+    },
+    WorkstationTemplate {
+        host_prefix: "thinkpad-p14s",
+        oui: "c8:5b:76",
+        sys_vendor: "LENOVO",
+        product_name: "21J50013US",
+        board_vendor: "LENOVO",
+        board_name: "21J50013US",
+        bios_vendor: "LENOVO",
+        bios_version: "R23ET76W (1.52 )",
+        bios_date: "10/21/2025",
+        serial_prefix: "PF4P",
+    },
+    WorkstationTemplate {
+        host_prefix: "thinkcentre",
+        oui: "00:21:cc",
+        sys_vendor: "LENOVO",
+        product_name: "12CD0008US",
+        board_vendor: "LENOVO",
+        board_name: "330C",
+        bios_vendor: "LENOVO",
+        bios_version: "M4NKT45A",
+        bios_date: "07/18/2025",
+        serial_prefix: "MJ0R",
+    },
+    WorkstationTemplate {
         host_prefix: "dell-xps15",
         oui: "d4:be:d9",
         sys_vendor: "Dell Inc.",
@@ -103,6 +139,18 @@ const WORKSTATION_CATALOG: &[WorkstationTemplate] = &[
         bios_version: "1.18.0",
         bios_date: "11/12/2025",
         serial_prefix: "9H7B",
+    },
+    WorkstationTemplate {
+        host_prefix: "dell-xps13",
+        oui: "b0:83:fe",
+        sys_vendor: "Dell Inc.",
+        product_name: "XPS 13 9340",
+        board_vendor: "Dell Inc.",
+        board_name: "0F5X1K",
+        bios_vendor: "Dell Inc.",
+        bios_version: "1.12.1",
+        bios_date: "12/03/2025",
+        serial_prefix: "4K8N",
     },
     WorkstationTemplate {
         host_prefix: "lat-7440",
@@ -117,6 +165,42 @@ const WORKSTATION_CATALOG: &[WorkstationTemplate] = &[
         serial_prefix: "7M3Q",
     },
     WorkstationTemplate {
+        host_prefix: "lat-5440",
+        oui: "f8:b1:56",
+        sys_vendor: "Dell Inc.",
+        product_name: "Latitude 5440",
+        board_vendor: "Dell Inc.",
+        board_name: "08K9V2",
+        bios_vendor: "Dell Inc.",
+        bios_version: "1.19.0",
+        bios_date: "11/02/2025",
+        serial_prefix: "3G6L",
+    },
+    WorkstationTemplate {
+        host_prefix: "prec-5680",
+        oui: "5c:f9:dd",
+        sys_vendor: "Dell Inc.",
+        product_name: "Precision 5680",
+        board_vendor: "Dell Inc.",
+        board_name: "0P2M7W",
+        bios_vendor: "Dell Inc.",
+        bios_version: "1.15.0",
+        bios_date: "09/28/2025",
+        serial_prefix: "8W2D",
+    },
+    WorkstationTemplate {
+        host_prefix: "optiplex-7010",
+        oui: "14:fe:b5",
+        sys_vendor: "Dell Inc.",
+        product_name: "OptiPlex Micro 7010",
+        board_vendor: "Dell Inc.",
+        board_name: "0R7T4H",
+        bios_vendor: "Dell Inc.",
+        bios_version: "1.21.0",
+        bios_date: "08/30/2025",
+        serial_prefix: "6C9J",
+    },
+    WorkstationTemplate {
         host_prefix: "elitebook-840",
         oui: "94:57:a5",
         sys_vendor: "HP",
@@ -129,7 +213,43 @@ const WORKSTATION_CATALOG: &[WorkstationTemplate] = &[
         serial_prefix: "5CG4",
     },
     WorkstationTemplate {
-        host_prefix: "fw13-dev",
+        host_prefix: "elitebook-860",
+        oui: "30:e1:71",
+        sys_vendor: "HP",
+        product_name: "HP EliteBook 860 16 inch G11 Notebook PC",
+        board_vendor: "HP",
+        board_name: "8C63",
+        bios_vendor: "HP",
+        bios_version: "W72 Ver. 01.05.00",
+        bios_date: "11/19/2025",
+        serial_prefix: "5CG5",
+    },
+    WorkstationTemplate {
+        host_prefix: "zbook-g10",
+        oui: "d8:9d:67",
+        sys_vendor: "HP",
+        product_name: "HP ZBook Firefly 14 inch G10 Mobile Workstation PC",
+        board_vendor: "HP",
+        board_name: "8B42",
+        bios_vendor: "HP",
+        bios_version: "V70 Ver. 01.08.00",
+        bios_date: "12/08/2025",
+        serial_prefix: "5CG3",
+    },
+    WorkstationTemplate {
+        host_prefix: "probook-450",
+        oui: "64:51:06",
+        sys_vendor: "HP",
+        product_name: "HP ProBook 450 15.6 inch G10 Notebook PC",
+        board_vendor: "HP",
+        board_name: "8B7C",
+        bios_vendor: "HP",
+        bios_version: "V72 Ver. 01.06.02",
+        bios_date: "10/14/2025",
+        serial_prefix: "5CD4",
+    },
+    WorkstationTemplate {
+        host_prefix: "fw13-amd",
         oui: "70:85:c2",
         sys_vendor: "Framework",
         product_name: "Laptop 13 (AMD Ryzen 7040Series)",
@@ -141,20 +261,72 @@ const WORKSTATION_CATALOG: &[WorkstationTemplate] = &[
         serial_prefix: "FRAN",
     },
     WorkstationTemplate {
-        host_prefix: "thinkcentre",
-        oui: "00:21:cc",
-        sys_vendor: "LENOVO",
-        product_name: "12CD0008US",
-        board_vendor: "LENOVO",
-        board_name: "330C",
-        bios_vendor: "LENOVO",
-        bios_version: "M4NKT45A",
-        bios_date: "07/18/2025",
-        serial_prefix: "MJ0R",
+        host_prefix: "fw16-dev",
+        oui: "a8:a1:59",
+        sys_vendor: "Framework",
+        product_name: "Laptop 16 (AMD Ryzen 7040 Series)",
+        board_vendor: "Framework",
+        board_name: "FRANMZCP09",
+        bios_vendor: "INSYDE Corp.",
+        bios_version: "03.05",
+        bios_date: "11/25/2025",
+        serial_prefix: "FRAM",
+    },
+    WorkstationTemplate {
+        host_prefix: "zenbook-14",
+        oui: "04:d4:c4",
+        sys_vendor: "ASUSTeK COMPUTER INC.",
+        product_name: "Zenbook 14 OLED UX3405MA",
+        board_vendor: "ASUSTeK COMPUTER INC.",
+        board_name: "UX3405MA",
+        bios_vendor: "American Megatrends International, LLC.",
+        bios_version: "UX3405MA.309",
+        bios_date: "10/30/2025",
+        serial_prefix: "R9N0",
+    },
+    WorkstationTemplate {
+        host_prefix: "lemur-pro",
+        oui: "80:fa:5b",
+        sys_vendor: "System76",
+        product_name: "Lemur Pro",
+        board_vendor: "System76",
+        board_name: "lemp13",
+        bios_vendor: "coreboot",
+        bios_version: "2025-10-18_a8c4e12",
+        bios_date: "10/18/2025",
+        serial_prefix: "S76L",
+    },
+    WorkstationTemplate {
+        host_prefix: "prestige-14",
+        oui: "d8:cb:8a",
+        sys_vendor: "Micro-Star International Co., Ltd.",
+        product_name: "Prestige 14 AI Evo C1MG",
+        board_vendor: "Micro-Star International Co., Ltd.",
+        board_name: "MS-14N1",
+        bios_vendor: "American Megatrends International, LLC.",
+        bios_version: "E14N1IMS.10C",
+        bios_date: "09/17/2025",
+        serial_prefix: "K240",
+    },
+    WorkstationTemplate {
+        host_prefix: "swift-go14",
+        oui: "98:28:a6",
+        sys_vendor: "Acer",
+        product_name: "Swift SFG14-73",
+        board_vendor: "Acer",
+        board_name: "MTP_LNL",
+        bios_vendor: "Insyde Corp.",
+        bios_version: "V1.14",
+        bios_date: "11/06/2025",
+        serial_prefix: "NXKP",
     },
 ];
 
-const LINUX_USERNAMES: &[&str] = &["alex", "jordan", "morgan", "taylor", "casey", "riley", "devon", "quinn"];
+const LINUX_USERNAMES: &[&str] = &[
+    "alex", "jordan", "morgan", "taylor", "casey", "riley", "devon", "quinn",
+    "sam", "jamie", "drew", "cameron", "parker", "avery", "blake", "hayden",
+    "logan", "skyler",
+];
 
 // ============================================================================
 // Naming & Path Helpers
@@ -778,35 +950,155 @@ pub fn generate_hardware_fingerprint(
     }
 }
 
+fn safe_slot_linux_user(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let valid = !lower.is_empty()
+        && lower.len() <= 24
+        && lower.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+        && lower
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+        && lower != "root"
+        && lower != "nobody"
+        && lower != "daemon"
+        && lower != "devuser";
+    if valid {
+        lower
+    } else {
+        "alex1".to_string()
+    }
+}
+
+fn host_zoneinfo_file_for_tz(tz: &str) -> Option<PathBuf> {
+    let trimmed = tz.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.contains("..")
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+' | '.'))
+    {
+        return None;
+    }
+    let root = fs::canonicalize("/usr/share/zoneinfo").ok()?;
+    let candidate = fs::canonicalize(root.join(trimmed)).ok()?;
+    if candidate.starts_with(&root) && candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
 pub fn materialize_slot_identity_files(slot: &HardwareSlot) -> Result<PathBuf, String> {
+    materialize_slot_identity_files_for_tz(slot, slot.timezone.as_deref())
+}
+
+pub fn materialize_slot_identity_files_for_tz(
+    slot: &HardwareSlot,
+    effective_tz: Option<&str>,
+) -> Result<PathBuf, String> {
     ensure_hub_dirs()?;
     let root = slot_dir(&slot.id);
+    write_slot_identity_files_at(&root, slot, effective_tz)?;
+    Ok(root)
+}
+
+fn write_slot_identity_files_at(
+    root: &Path,
+    slot: &HardwareSlot,
+    effective_tz: Option<&str>,
+) -> Result<(), String> {
     let identity_dir = root.join("identity");
     let dmi_dir = identity_dir.join("dmi");
     let config_dir = root.join("config");
+    let config_home_dir = config_dir.join("home");
     let secrets_dir = root.join("secrets");
 
-    for dir in [&root, &identity_dir, &dmi_dir, &secrets_dir] {
+    for dir in [root, &identity_dir, &dmi_dir, &secrets_dir] {
         if !dir.is_dir() {
             fs::create_dir_all(dir)
                 .map_err(|e| format!("创建硬件槽目录失败 {}: {e}", dir.display()))?;
         }
         let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     }
-    if !config_dir.is_dir() {
-        fs::create_dir_all(&config_dir)
-            .map_err(|e| format!("创建硬件槽目录失败 {}: {e}", config_dir.display()))?;
+    for dir in [&config_dir, &config_home_dir] {
+        if !dir.is_dir() {
+            fs::create_dir_all(dir)
+                .map_err(|e| format!("创建硬件槽目录失败 {}: {e}", dir.display()))?;
+        }
+        // `root` (`slots/<id>`) is 0o700 (strictly private to this macOS user on host), while
+        // `config_dir` & `config_home_dir` are bind-mounted inside the non-root container
+        // (`--cap-drop=ALL`). 0o777 guarantees writeability across Docker Desktop, OrbStack, and Colima.
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o777));
     }
-    // `root` (`slots/<id>`) is 0o700 (strictly private to this macOS user on host), while
-    // `config_dir` is bind-mounted as `/config` inside the container (`devuser` with `--cap-drop=ALL`).
-    // Allowing 0o777 on the inner mount dir guarantees writeability across Docker Desktop, OrbStack,
-    // and Colima regardless of host UID (501) vs container UID (1000) VirtioFS mapping.
-    let _ = fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o777));
 
     let fp = &slot.fingerprint;
+    let slot_user = safe_slot_linux_user(&fp.linux_user);
+    let uid = sys_fast::current_uid();
+    let tz = effective_tz
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("America/Los_Angeles");
+
     atomic_write_if_changed(
         &identity_dir.join("machine-id"),
         format!("{}\n", fp.machine_id).as_bytes(),
+        0o644,
+        false,
+    )?;
+    atomic_write_if_changed(
+        &identity_dir.join("hostname"),
+        format!("{}\n", fp.hostname).as_bytes(),
+        0o644,
+        false,
+    )?;
+    atomic_write_if_changed(
+        &identity_dir.join("timezone"),
+        format!("{tz}\n").as_bytes(),
+        0o644,
+        false,
+    )?;
+
+    // Copy genuine binary TZif zoneinfo file from host so /etc/localtime aligns with TZ inside Linux.
+    let zone_src = host_zoneinfo_file_for_tz(tz)
+        .or_else(|| host_zoneinfo_file_for_tz("America/Los_Angeles"));
+    if let Some(src) = zone_src {
+        if let Ok(bytes) = fs::read(&src) {
+            let _ = atomic_write_if_changed(
+                &identity_dir.join("localtime"),
+                &bytes,
+                0o644,
+                false,
+            );
+        }
+    }
+
+    // Per-slot /etc/passwd and /etc/group mapping the container UID to the slot's realistic persona.
+    let mut passwd_content = format!(
+        "root:x:0:0:root:/root:/bin/bash\n\
+         daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n\
+         nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n\
+         {slot_user}:x:{uid}:{uid}:{slot_user}:/home/{slot_user}:/bin/bash\n"
+    );
+    let mut group_content = format!(
+        "root:x:0:\n\
+         daemon:x:1:\n\
+         nogroup:x:65534:\n\
+         {slot_user}:x:{uid}:\n"
+    );
+    if uid != 1000 {
+        passwd_content.push_str("devuser:x:1000:1000::/config/home:/bin/bash\n");
+        group_content.push_str("devuser:x:1000:\n");
+    }
+    atomic_write_if_changed(
+        &identity_dir.join("passwd"),
+        passwd_content.as_bytes(),
+        0o644,
+        false,
+    )?;
+    atomic_write_if_changed(
+        &identity_dir.join("group"),
+        group_content.as_bytes(),
         0o644,
         false,
     )?;
@@ -828,7 +1120,7 @@ pub fn materialize_slot_identity_files(slot: &HardwareSlot) -> Result<PathBuf, S
 
     if !slot.gateway_key.trim().is_empty() {
         // Parent `secrets_dir` is 0o700 on host (zero access for other macOS users); 0o644 on the
-        // inner file lets the container's non-root `devuser` (`--cap-drop=ALL`) read the bind mount
+        // inner file lets the container's non-root user (`--cap-drop=ALL`) read the bind mount
         // cleanly on OrbStack / Colima where host UID 501 is preserved inside Linux.
         atomic_write_if_changed(
             &secrets_dir.join("gateway.key"),
@@ -838,7 +1130,7 @@ pub fn materialize_slot_identity_files(slot: &HardwareSlot) -> Result<PathBuf, S
         )?;
     }
 
-    Ok(root)
+    Ok(())
 }
 
 // ============================================================================
@@ -2243,6 +2535,16 @@ const SLOT_ENTRYPOINT_SH: &str = r#"#!/usr/bin/env bash
 set -euo pipefail
 umask 077
 
+# Upgrade runtime locale to en_US.UTF-8 whenever the slot image has generated it (safe on older images).
+if command -v locale >/dev/null 2>&1; then
+  case "$(locale -a 2>/dev/null || true)" in
+    *en_US.utf*|*en_US.UTF*)
+      export LANG="en_US.UTF-8"
+      export LC_ALL="en_US.UTF-8"
+      ;;
+  esac
+fi
+
 mkdir -p /config/home /config/magpie /config/cache /config/data /config/state
 chmod 700 /config/home /config/magpie /config/cache /config/data /config/state 2>/dev/null || true
 
@@ -2372,7 +2674,9 @@ ARG HTTP_PROXY
 ARG HTTPS_PROXY
 ARG HOST_UID=1000
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl iproute2 tzdata \
+    && apt-get install -y --no-install-recommends ca-certificates curl iproute2 locales tzdata \
+    && sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen \
+    && locale-gen en_US.UTF-8 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g ${HOST_UID} devuser 2>/dev/null || true \
     && useradd -u ${HOST_UID} -g ${HOST_UID} -m -d /config/home -s /bin/bash devuser 2>/dev/null \
@@ -2388,17 +2692,25 @@ ENV HOME=/config/home \
     XDG_DATA_HOME=/config/data \
     XDG_STATE_HOME=/config/state \
     MAGPIE_ADDR=0.0.0.0:3425 \
-    LANG=C.UTF-8 \
-    LC_ALL=C.UTF-8 \
+    LANG=en_US.UTF-8 \
+    LC_ALL=en_US.UTF-8 \
     DISABLE_TELEMETRY=1 \
     DISABLE_ERROR_REPORTING=1 \
     DISABLE_AUTOUPDATER=1 \
     DISABLE_UPDATES=1 \
+    DISABLE_BUG_COMMAND=1 \
+    DISABLE_FEEDBACK_COMMAND=1 \
+    DISABLE_INSTALLATION_CHECKS=1 \
     DISABLE_GROWTHBOOK=1 \
     CLAUDE_CODE_DISABLE_FEATURE_FLAGS=1 \
     CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1 \
+    CLAUDE_CODE_DISABLE_HOME_SETTINGS_SEED=1 \
+    CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL=1 \
     DO_NOT_TRACK=1 \
-    OTEL_SDK_DISABLED=true
+    OTEL_SDK_DISABLED=true \
+    OTEL_METRICS_EXPORTER=none \
+    OTEL_LOGS_EXPORTER=none \
+    OTEL_TRACES_EXPORTER=none
 EXPOSE 3425
 ENTRYPOINT ["/usr/local/bin/cph-slot-entrypoint.sh"]
 "#;
@@ -2669,7 +2981,7 @@ pub fn build_slot_egress_singbox_config_with_stats(
         // Rule 2: Reject Anthropic IPv6 CIDRs on slot proxy traffic (IPv4 residential proxy stability)
         json!({
             "inbound": ["in-slot-proxy"],
-            "ip_cidr": ["2607:6bc0::/48", "2607:6bc0:11::/48"],
+            "ip_cidr": crate::guard_spec::ANTHROPIC_BLOCK_V6,
             "action": "reject"
         }),
         // Rule 3: Strict 1:1 TCP-only egress for slot proxy
@@ -2895,7 +3207,8 @@ pub async fn start_hardware_slot_containers(
         return Err("硬件槽缺少 gatewayKey，请重新生成槽配置。".to_string());
     }
 
-    let root = materialize_slot_identity_files(slot)?;
+    let tz = crate::accounts::resolve_node_timezone(slot.timezone.as_deref(), Some(node));
+    let root = materialize_slot_identity_files_for_tz(slot, Some(&tz))?;
     let net_name = slot_network_name(&slot.alias);
     let egress_name = egress_container_name(&slot.alias);
     let slot_name = slot_container_name(&slot.alias);
@@ -3000,75 +3313,126 @@ pub async fn start_hardware_slot_containers(
 
     // 3. Start `cph-slot-<alias>` EXCLUSIVELY on the `--internal` network (NO default gateway!)
     let fp = &slot.fingerprint;
-    let tz = slot
-        .timezone
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| node.last_probe.as_ref().and_then(|p| p.timezone.as_deref()))
-        .unwrap_or("America/Los_Angeles");
+    let slot_user = safe_slot_linux_user(&fp.linux_user);
+    let slot_home = format!("/home/{slot_user}");
+    let uid = sys_fast::current_uid();
+    let uid_gid = format!("{uid}:{uid}");
     let internal_proxy = format!("http://{egress_ip}:2080");
-    let machine_id_file = root.join("identity").join("machine-id");
-    let dmi_dir = root.join("identity").join("dmi");
+    let identity_dir = root.join("identity");
+    let machine_id_file = identity_dir.join("machine-id");
+    let hostname_file = identity_dir.join("hostname");
+    let timezone_file = identity_dir.join("timezone");
+    let localtime_file = identity_dir.join("localtime");
+    let passwd_file = identity_dir.join("passwd");
+    let group_file = identity_dir.join("group");
+    let dmi_dir = identity_dir.join("dmi");
     let config_dir = root.join("config");
+    let config_home_dir = config_dir.join("home");
     let key_file = root.join("secrets").join("gateway.key");
 
     let cpus_str = format!("{:.1}", fp.cpus.clamp(0.5, 8.0));
     let mem_str = format!("{}m", fp.memory_mb.clamp(512, 8192));
 
+    let mut slot_args: Vec<String> = vec![
+        "run".into(),
+        "-d".into(),
+        "--name".into(),
+        slot_name.clone(),
+        "--restart".into(),
+        "unless-stopped".into(),
+        "--network".into(),
+        net_name.clone(),
+        "--ip".into(),
+        slot_ip.clone(),
+        "--hostname".into(),
+        fp.hostname.clone(),
+        "--add-host".into(),
+        format!("{}:127.0.1.1", fp.hostname),
+        "--mac-address".into(),
+        fp.mac_address.clone(),
+        "--user".into(),
+        uid_gid,
+        "--cap-drop=ALL".into(),
+        "--security-opt=no-new-privileges".into(),
+        "--pids-limit".into(),
+        "256".into(),
+        "--tmpfs".into(),
+        "/tmp:rw,nosuid,nodev,size=128m".into(),
+        "--cpus".into(),
+        cpus_str,
+        "--memory".into(),
+        mem_str,
+        "-e".into(),
+        format!("HOME={slot_home}"),
+        "-e".into(),
+        format!("USER={slot_user}"),
+        "-e".into(),
+        format!("LOGNAME={slot_user}"),
+        "-e".into(),
+        format!("TZ={tz}"),
+        "-e".into(),
+        format!("HTTP_PROXY={internal_proxy}"),
+        "-e".into(),
+        format!("HTTPS_PROXY={internal_proxy}"),
+        "-e".into(),
+        format!("ALL_PROXY={internal_proxy}"),
+        "-e".into(),
+        format!("http_proxy={internal_proxy}"),
+        "-e".into(),
+        format!("https_proxy={internal_proxy}"),
+        "-e".into(),
+        format!("all_proxy={internal_proxy}"),
+        "-e".into(),
+        "NO_PROXY=localhost,127.0.0.1,::1".into(),
+        "-e".into(),
+        "no_proxy=localhost,127.0.0.1,::1".into(),
+        "-e".into(),
+        format!("CPH_SLOT_USER={slot_user}"),
+        "-e".into(),
+        "DISABLE_BUG_COMMAND=1".into(),
+        "-e".into(),
+        "DISABLE_FEEDBACK_COMMAND=1".into(),
+        "-e".into(),
+        "DISABLE_INSTALLATION_CHECKS=1".into(),
+        "-e".into(),
+        "CLAUDE_CODE_DISABLE_HOME_SETTINGS_SEED=1".into(),
+        "-e".into(),
+        "CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL=1".into(),
+        "-e".into(),
+        "OTEL_METRICS_EXPORTER=none".into(),
+        "-e".into(),
+        "OTEL_LOGS_EXPORTER=none".into(),
+        "-e".into(),
+        "OTEL_TRACES_EXPORTER=none".into(),
+        "-v".into(),
+        format!("{}:/etc/machine-id:ro", machine_id_file.display()),
+        "-v".into(),
+        format!("{}:/var/lib/dbus/machine-id:ro", machine_id_file.display()),
+        "-v".into(),
+        format!("{}:/etc/hostname:ro", hostname_file.display()),
+        "-v".into(),
+        format!("{}:/etc/timezone:ro", timezone_file.display()),
+        "-v".into(),
+        format!("{}:/etc/passwd:ro", passwd_file.display()),
+        "-v".into(),
+        format!("{}:/etc/group:ro", group_file.display()),
+        "-v".into(),
+        format!("{}:/etc/cph-dmi:ro", dmi_dir.display()),
+        "-v".into(),
+        format!("{}:/run/cph-secret/gateway.key:ro", key_file.display()),
+        "-v".into(),
+        format!("{}:/config", config_dir.display()),
+        "-v".into(),
+        format!("{}:{slot_home}", config_home_dir.display()),
+    ];
+    if localtime_file.is_file() {
+        slot_args.push("-v".into());
+        slot_args.push(format!("{}:/etc/localtime:ro", localtime_file.display()));
+    }
+    slot_args.push(SLOT_IMAGE.into());
+
     let slot_out = docker_cmd()?
-        .args([
-            "run",
-            "-d",
-            "--name",
-            &slot_name,
-            "--restart",
-            "unless-stopped",
-            "--network",
-            &net_name,
-            "--ip",
-            &slot_ip,
-            "--hostname",
-            &fp.hostname,
-            "--mac-address",
-            &fp.mac_address,
-            "--cap-drop=ALL",
-            "--security-opt=no-new-privileges",
-            "--cpus",
-            &cpus_str,
-            "--memory",
-            &mem_str,
-            "-e",
-            &format!("TZ={tz}"),
-            "-e",
-            &format!("HTTP_PROXY={internal_proxy}"),
-            "-e",
-            &format!("HTTPS_PROXY={internal_proxy}"),
-            "-e",
-            &format!("ALL_PROXY={internal_proxy}"),
-            "-e",
-            &format!("http_proxy={internal_proxy}"),
-            "-e",
-            &format!("https_proxy={internal_proxy}"),
-            "-e",
-            &format!("all_proxy={internal_proxy}"),
-            "-e",
-            "NO_PROXY=localhost,127.0.0.1,::1",
-            "-e",
-            "no_proxy=localhost,127.0.0.1,::1",
-            "-e",
-            &format!("CPH_SLOT_USER={}", fp.linux_user),
-            "-v",
-            &format!("{}:/etc/machine-id:ro", machine_id_file.display()),
-            "-v",
-            &format!("{}:/var/lib/dbus/machine-id:ro", machine_id_file.display()),
-            "-v",
-            &format!("{}:/etc/cph-dmi:ro", dmi_dir.display()),
-            "-v",
-            &format!("{}:/run/cph-secret/gateway.key:ro", key_file.display()),
-            "-v",
-            &format!("{}:/config", config_dir.display()),
-            SLOT_IMAGE,
-        ])
+        .args(&slot_args)
         .output()
         .map_err(|e| format!("启动硬件隔离槽容器 {slot_name} 失败: {e}"))?;
 
@@ -3386,10 +3750,11 @@ pub fn inspect_hardware_slots_overview(state: &AppState) -> HardwareSlotsOvervie
     let node_map: HashMap<&str, &ProxyNode> =
         state.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
 
-    // Build same-provider Claude IP usage map across official accounts, local Magpie bindings,
-    // and OTHER active hardware slots (excluding a slot's own source_magpie_dir_hash!).
+    // Build same-provider Claude IP & /24 subnet usage map across official accounts, local Magpie
+    // bindings, and OTHER active hardware slots (excluding a slot's own source_magpie_dir_hash!).
     let mut claude_node_users: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut claude_ip_users: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut claude_subnet_users: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut push_user = |nid: &str, key: String, label: String| {
         claude_node_users
             .entry(nid.to_string())
@@ -3403,7 +3768,13 @@ pub fn inspect_hardware_slots_overview(state: &AppState) -> HardwareSlotsOvervie
             claude_ip_users
                 .entry(ip.clone())
                 .or_default()
-                .push((key, label));
+                .push((key.clone(), label.clone()));
+            if let Some(sub) = crate::ip_checkers::ipv4_slash24(ip) {
+                claude_subnet_users
+                    .entry(sub)
+                    .or_default()
+                    .push((key, label));
+            }
         }
     };
 
@@ -3473,6 +3844,7 @@ pub fn inspect_hardware_slots_overview(state: &AppState) -> HardwareSlotsOvervie
             .map(|h| format!("mb:{h}"));
 
         let mut ip_conflict_with = Vec::new();
+        let mut seen_conflict_keys: HashSet<String> = HashSet::new();
         let mut shared_with_other_providers = Vec::new();
         if s.enabled {
             if let Some(ref nid) = s.node_id {
@@ -3480,6 +3852,7 @@ pub fn inspect_hardware_slots_overview(state: &AppState) -> HardwareSlotsOvervie
                     for (k, lbl) in list {
                         if k != &self_key
                             && source_mb_key.as_deref() != Some(k.as_str())
+                            && seen_conflict_keys.insert(k.clone())
                             && !ip_conflict_with.contains(lbl)
                         {
                             ip_conflict_with.push(lbl.clone());
@@ -3494,9 +3867,21 @@ pub fn inspect_hardware_slots_overview(state: &AppState) -> HardwareSlotsOvervie
                         for (k, lbl) in list {
                             if k != &self_key
                                 && source_mb_key.as_deref() != Some(k.as_str())
-                                && !ip_conflict_with.contains(lbl)
+                                && seen_conflict_keys.insert(k.clone())
                             {
                                 ip_conflict_with.push(format!("{lbl} (同出口 IP {ip})"));
+                            }
+                        }
+                    }
+                    if let Some(sub) = crate::ip_checkers::ipv4_slash24(ip) {
+                        if let Some(list) = claude_subnet_users.get(&sub) {
+                            for (k, lbl) in list {
+                                if k != &self_key
+                                    && source_mb_key.as_deref() != Some(k.as_str())
+                                    && seen_conflict_keys.insert(k.clone())
+                                {
+                                    ip_conflict_with.push(format!("{lbl} (同 /24 网段 {sub})"));
+                                }
                             }
                         }
                     }
@@ -4108,21 +4493,26 @@ pub fn open_hardware_slot_browser(
         );
     };
 
+    let region_spec = crate::accounts::region_locale_for_country(
+        node.last_probe.as_ref().and_then(|p| p.country.as_deref()),
+    );
     let profile_dir = slot_dir(&slot.id).join("chrome-profile");
-    if let Err(e) = seed_hardened_chrome_profile(&profile_dir) {
+    if let Err(e) = crate::accounts::seed_hardened_chrome_profile_with_locale(
+        &profile_dir,
+        region_spec.accept_languages,
+    ) {
         crate::singbox::terminate_inspector_process(pid, &cfg_path);
         return Err(e);
     }
 
-    let tz = slot
-        .timezone
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| node.last_probe.as_ref().and_then(|p| p.timezone.as_deref()))
-        .unwrap_or("America/Los_Angeles");
+    let tz = crate::accounts::resolve_node_timezone(slot.timezone.as_deref(), Some(node));
     let home = home_dir().to_string_lossy().to_string();
     let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
     let tmpdir = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+
+    let apple_langs = format!("<array><string>{}</string></array>", region_spec.bcp47);
+    let apple_locale = format!("<string>{}</string>", region_spec.apple_locale);
+    let lang_flag = format!("--lang={}", region_spec.bcp47);
 
     let mut cmd = Command::new(app_bin);
     cmd.env_clear()
@@ -4130,17 +4520,17 @@ pub fn open_hardware_slot_browser(
         .env("USER", &user)
         .env("TMPDIR", &tmpdir)
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("TZ", tz)
+        .env("TZ", &tz)
         .env("LANG", "en_US.UTF-8")
         .env("LC_ALL", "en_US.UTF-8")
-        .env("LANGUAGE", "en_US")
+        .env("LANGUAGE", region_spec.apple_locale)
         .args([
             "-AppleLanguages",
-            "<array><string>en-US</string></array>",
+            apple_langs.as_str(),
             "-AppleLocale",
-            "<string>en_US</string>",
+            apple_locale.as_str(),
             &format!("--user-data-dir={}", profile_dir.to_string_lossy()),
-            "--lang=en-US",
+            lang_flag.as_str(),
             &format!("--proxy-server=http://127.0.0.1:{port}"),
             "--proxy-bypass-list=127.0.0.1;localhost;[::1]",
             "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost",
@@ -4571,5 +4961,85 @@ dns:
   port: 5353
 ";
         assert_eq!(parse_top_level_clash_ports(yaml), vec![7897, 7890]);
+    }
+
+    #[test]
+    fn test_slot_catalog_identity_files_zoneinfo_and_entrypoint_syntax() {
+        // 1. Expanded realistic catalog: >= 20 workstations, unique non-Docker OUIs
+        assert!(WORKSTATION_CATALOG.len() >= 20);
+        assert!(LINUX_USERNAMES.len() >= 18);
+        let ouis: HashSet<&str> = WORKSTATION_CATALOG.iter().map(|t| t.oui).collect();
+        assert_eq!(ouis.len(), WORKSTATION_CATALOG.len());
+        for t in WORKSTATION_CATALOG {
+            assert!(!t.oui.eq_ignore_ascii_case("02:42:ac"));
+        }
+
+        // 2. Username sanitizer & zoneinfo path traversal defense
+        assert_eq!(safe_slot_linux_user("Alex_9"), "alex_9");
+        assert_eq!(safe_slot_linux_user("root"), "alex1");
+        assert_eq!(safe_slot_linux_user("../bad"), "alex1");
+        assert!(host_zoneinfo_file_for_tz("America/Los_Angeles").is_some());
+        assert!(host_zoneinfo_file_for_tz("Asia/Tokyo").is_some());
+        assert!(host_zoneinfo_file_for_tz("../etc/passwd").is_none());
+        assert!(host_zoneinfo_file_for_tz("/etc/passwd").is_none());
+
+        // 3. SLOT_ENTRYPOINT_SH passes bash -n syntax validation
+        let tmp = std::env::temp_dir().join(format!("cph-slot-id-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let ep = tmp.join("entrypoint.sh");
+        fs::write(&ep, SLOT_ENTRYPOINT_SH).unwrap();
+        let syntax = Command::new("/bin/bash").arg("-n").arg(&ep).output().unwrap();
+        assert!(
+            syntax.status.success(),
+            "SLOT_ENTRYPOINT_SH syntax error: {}",
+            String::from_utf8_lossy(&syntax.stderr)
+        );
+
+        // 4. Identity file materialization creates passwd/group/hostname/timezone/localtime/machine-id/dmi
+        let fp = generate_hardware_fingerprint(&[], "slot-realism-test");
+        let slot = HardwareSlot {
+            id: "hw-test".into(),
+            name: "Test Slot".into(),
+            alias: "testslot".into(),
+            node_id: None,
+            gateway_port: Some(13425),
+            subnet_octet: 20,
+            timezone: Some("Asia/Tokyo".into()),
+            browser_mode: crate::models::BrowserMode::IsolatedChrome,
+            fingerprint: fp.clone(),
+            gateway_key: generate_slot_gateway_key(),
+            magpie_provider_id: "cph-slot-testslot".into(),
+            magpie_group_id: None,
+            hide_single_provider: false,
+            source_magpie_dir_hash: None,
+            source_magpie_email: None,
+            enabled: false,
+            created_at: Utc::now().to_rfc3339(),
+        };
+        let slot_root = tmp.join("slot-root");
+        write_slot_identity_files_at(&slot_root, &slot, Some("Asia/Tokyo")).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(slot_root.join("identity/machine-id")).unwrap().trim(),
+            fp.machine_id
+        );
+        assert_eq!(
+            fs::read_to_string(slot_root.join("identity/hostname")).unwrap().trim(),
+            fp.hostname
+        );
+        assert_eq!(
+            fs::read_to_string(slot_root.join("identity/timezone")).unwrap().trim(),
+            "Asia/Tokyo"
+        );
+        assert!(slot_root.join("identity/localtime").is_file());
+        let passwd = fs::read_to_string(slot_root.join("identity/passwd")).unwrap();
+        let expected_user = safe_slot_linux_user(&fp.linux_user);
+        assert!(passwd.contains(&format!("{expected_user}:x:")));
+        assert!(passwd.contains(&format!(":/home/{expected_user}:/bin/bash")));
+        let group = fs::read_to_string(slot_root.join("identity/group")).unwrap();
+        assert!(group.contains(&format!("{expected_user}:x:")));
+        assert!(slot_root.join("config/home").is_dir());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

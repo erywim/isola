@@ -249,9 +249,220 @@ fn keychain_entry_exists(service: &str) -> bool {
     sys_fast::keychain_generic_password_exists(service)
 }
 
+/// Region-aligned timezone and browser locale defaults for non-restricted exit countries.
+/// Keeps CLI `LANG`/`LC_ALL` on `en_US.UTF-8` (installed on every macOS / minimal Linux image)
+/// and keeps browser UI in readable English for non-English countries while aligning native
+/// English locales (`en-GB`, `en-CA`, `en-AU`, `en-NZ`, `en-IE`, `en-SG`) and IANA timezones
+/// to the node's country. Restricted regions always fall back to neutral US defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegionLocaleSpec {
+    pub default_tz: &'static str,
+    pub bcp47: &'static str,
+    pub apple_locale: &'static str,
+    pub accept_languages: &'static str,
+}
+
+const DEFAULT_REGION_LOCALE: RegionLocaleSpec = RegionLocaleSpec {
+    default_tz: "America/Los_Angeles",
+    bcp47: "en-US",
+    apple_locale: "en_US",
+    accept_languages: "en-US,en",
+};
+
+pub fn region_locale_for_country(country_code: Option<&str>) -> RegionLocaleSpec {
+    let Some(raw) = country_code else {
+        return DEFAULT_REGION_LOCALE;
+    };
+    let cc = raw.trim().to_ascii_uppercase();
+    if cc.is_empty() || crate::singbox::restricted_region_name(&cc).is_some() {
+        return DEFAULT_REGION_LOCALE;
+    }
+    match cc.as_str() {
+        "US" => DEFAULT_REGION_LOCALE,
+        "GB" | "UK" => RegionLocaleSpec {
+            default_tz: "Europe/London",
+            bcp47: "en-GB",
+            apple_locale: "en_GB",
+            accept_languages: "en-GB,en;q=0.9",
+        },
+        "CA" => RegionLocaleSpec {
+            default_tz: "America/Toronto",
+            bcp47: "en-CA",
+            apple_locale: "en_CA",
+            accept_languages: "en-CA,en;q=0.9",
+        },
+        "AU" => RegionLocaleSpec {
+            default_tz: "Australia/Sydney",
+            bcp47: "en-AU",
+            apple_locale: "en_AU",
+            accept_languages: "en-AU,en;q=0.9",
+        },
+        "NZ" => RegionLocaleSpec {
+            default_tz: "Pacific/Auckland",
+            bcp47: "en-NZ",
+            apple_locale: "en_NZ",
+            accept_languages: "en-NZ,en;q=0.9",
+        },
+        "IE" => RegionLocaleSpec {
+            default_tz: "Europe/Dublin",
+            bcp47: "en-IE",
+            apple_locale: "en_IE",
+            accept_languages: "en-IE,en;q=0.9",
+        },
+        "SG" => RegionLocaleSpec {
+            default_tz: "Asia/Singapore",
+            bcp47: "en-SG",
+            apple_locale: "en_SG",
+            accept_languages: "en-SG,en;q=0.9",
+        },
+        "JP" => RegionLocaleSpec {
+            default_tz: "Asia/Tokyo",
+            bcp47: "en-US",
+            apple_locale: "en_US",
+            accept_languages: "en-US,en;q=0.9,ja;q=0.8",
+        },
+        "KR" => RegionLocaleSpec {
+            default_tz: "Asia/Seoul",
+            bcp47: "en-US",
+            apple_locale: "en_US",
+            accept_languages: "en-US,en;q=0.9,ko;q=0.8",
+        },
+        "DE" => RegionLocaleSpec {
+            default_tz: "Europe/Berlin",
+            bcp47: "en-US",
+            apple_locale: "en_US",
+            accept_languages: "en-US,en;q=0.9,de;q=0.8",
+        },
+        "FR" => RegionLocaleSpec {
+            default_tz: "Europe/Paris",
+            bcp47: "en-US",
+            apple_locale: "en_US",
+            accept_languages: "en-US,en;q=0.9,fr;q=0.8",
+        },
+        "NL" => RegionLocaleSpec {
+            default_tz: "Europe/Amsterdam",
+            bcp47: "en-US",
+            apple_locale: "en_US",
+            accept_languages: "en-US,en;q=0.9,nl;q=0.8",
+        },
+        "CH" => RegionLocaleSpec {
+            default_tz: "Europe/Zurich",
+            bcp47: "en-US",
+            apple_locale: "en_US",
+            accept_languages: "en-US,en;q=0.9,de;q=0.8",
+        },
+        "SE" => RegionLocaleSpec {
+            default_tz: "Europe/Stockholm",
+            bcp47: "en-US",
+            apple_locale: "en_US",
+            accept_languages: "en-US,en;q=0.9,sv;q=0.8",
+        },
+        "NO" => RegionLocaleSpec {
+            default_tz: "Europe/Oslo",
+            bcp47: "en-US",
+            apple_locale: "en_US",
+            accept_languages: "en-US,en;q=0.9",
+        },
+        "DK" => RegionLocaleSpec {
+            default_tz: "Europe/Copenhagen",
+            bcp47: "en-US",
+            apple_locale: "en_US",
+            accept_languages: "en-US,en;q=0.9",
+        },
+        "FI" => RegionLocaleSpec {
+            default_tz: "Europe/Helsinki",
+            bcp47: "en-US",
+            apple_locale: "en_US",
+            accept_languages: "en-US,en;q=0.9",
+        },
+        "ES" => RegionLocaleSpec {
+            default_tz: "Europe/Madrid",
+            bcp47: "en-US",
+            apple_locale: "en_US",
+            accept_languages: "en-US,en;q=0.9,es;q=0.8",
+        },
+        "IT" => RegionLocaleSpec {
+            default_tz: "Europe/Rome",
+            bcp47: "en-US",
+            apple_locale: "en_US",
+            accept_languages: "en-US,en;q=0.9,it;q=0.8",
+        },
+        "PL" => RegionLocaleSpec {
+            default_tz: "Europe/Warsaw",
+            bcp47: "en-US",
+            apple_locale: "en_US",
+            accept_languages: "en-US,en;q=0.9",
+        },
+        "TW" => RegionLocaleSpec {
+            default_tz: "Asia/Taipei",
+            bcp47: "en-US",
+            apple_locale: "en_US",
+            accept_languages: "en-US,en;q=0.9",
+        },
+        "IN" => RegionLocaleSpec {
+            default_tz: "Asia/Kolkata",
+            bcp47: "en-US",
+            apple_locale: "en_US",
+            accept_languages: "en-US,en;q=0.9",
+        },
+        "BR" => RegionLocaleSpec {
+            default_tz: "America/Sao_Paulo",
+            bcp47: "en-US",
+            apple_locale: "en_US",
+            accept_languages: "en-US,en;q=0.9",
+        },
+        "MX" => RegionLocaleSpec {
+            default_tz: "America/Mexico_City",
+            bcp47: "en-US",
+            apple_locale: "en_US",
+            accept_languages: "en-US,en;q=0.9",
+        },
+        _ => DEFAULT_REGION_LOCALE,
+    }
+}
+
+/// Resolve an optional timezone suitable for persisting in `state.json`:
+/// returns `Some(...)` ONLY when explicitly specified or backed by an existing node probe
+/// (`probe.timezone` or non-restricted `probe.country`), keeping `None` for unprobed nodes so
+/// later probes auto-populate the right timezone without getting stuck on a hardcoded US fallback.
+pub fn resolve_persisted_node_timezone(
+    explicit_tz: Option<&str>,
+    node: Option<&crate::models::ProxyNode>,
+) -> Option<String> {
+    if let Some(tz) = explicit_tz.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(tz.to_string());
+    }
+    let probe = node.and_then(|n| n.last_probe.as_ref())?;
+    if let Some(tz) = probe.timezone.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(tz.to_string());
+    }
+    let cc = probe.country.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    if crate::singbox::restricted_region_name(cc).is_some() {
+        return None;
+    }
+    Some(region_locale_for_country(Some(cc)).default_tz.to_string())
+}
+
+/// Resolve the effective IANA timezone for a node-bound account/slot at runtime:
+/// explicit override -> probed timezone -> country-aligned default -> `America/Los_Angeles`.
+pub fn resolve_node_timezone(
+    explicit_tz: Option<&str>,
+    node: Option<&crate::models::ProxyNode>,
+) -> String {
+    resolve_persisted_node_timezone(explicit_tz, node)
+        .unwrap_or_else(|| DEFAULT_REGION_LOCALE.default_tz.to_string())
+}
+
 /// Hardened Chrome profile seeding: disables DoH, crash reporting, Safe Browsing,
-/// forces en-US Accept-Language & strict WebRTC non-proxied UDP disable in profile prefs.
+/// forces region-aligned Accept-Language & strict WebRTC non-proxied UDP disable in profile prefs.
 pub(crate) fn seed_hardened_chrome_profile(chrome_dir: &Path) -> Result<(), String> {
+    seed_hardened_chrome_profile_with_locale(chrome_dir, DEFAULT_REGION_LOCALE.accept_languages)
+}
+
+pub(crate) fn seed_hardened_chrome_profile_with_locale(
+    chrome_dir: &Path,
+    accept_languages: &str,
+) -> Result<(), String> {
     let default_dir = chrome_dir.join("Default");
     if !default_dir.is_dir() {
         fs::create_dir_all(&default_dir)
@@ -281,10 +492,15 @@ pub(crate) fn seed_hardened_chrome_profile(chrome_dir: &Path) -> Result<(), Stri
         }
     }
 
+    let lang_value = if accept_languages.trim().is_empty() {
+        DEFAULT_REGION_LOCALE.accept_languages
+    } else {
+        accept_languages.trim()
+    };
     let prefs_path = default_dir.join("Preferences");
     let expected_intl = json!({
-        "accept_languages": "en-US,en",
-        "selected_languages": "en-US,en"
+        "accept_languages": lang_value,
+        "selected_languages": lang_value
     });
     let expected_webrtc = json!({
         "ip_handling_policy": "disable_non_proxied_udp",
@@ -319,6 +535,13 @@ pub(crate) fn seed_hardened_chrome_profile(chrome_dir: &Path) -> Result<(), Stri
 }
 
 pub fn sync_account_shared_assets(acc: &AccountProfile) -> Result<(), String> {
+    sync_account_shared_assets_with_locale(acc, DEFAULT_REGION_LOCALE.accept_languages)
+}
+
+fn sync_account_shared_assets_with_locale(
+    acc: &AccountProfile,
+    accept_languages: &str,
+) -> Result<(), String> {
     if acc.kind != AccountKind::Official {
         return Ok(());
     }
@@ -337,7 +560,7 @@ pub fn sync_account_shared_assets(acc: &AccountProfile) -> Result<(), String> {
 
     if let Some(chrome_str) = &acc.chrome_profile_dir {
         let chrome_dir = PathBuf::from(chrome_str);
-        seed_hardened_chrome_profile(&chrome_dir)?;
+        seed_hardened_chrome_profile_with_locale(&chrome_dir, accept_languages)?;
     }
 
     let base_claude = home_dir().join(".claude");
@@ -437,7 +660,17 @@ pub fn sync_runtime_scripts(state: &AppState) -> Result<(), String> {
 
     // Write ALL active profile files first (no delete-before-write race!)
     for acc in &state.accounts {
-        sync_account_shared_assets(acc)?;
+        let bound_node = acc
+            .node_id
+            .as_deref()
+            .and_then(|nid| node_map.get(nid).copied());
+        let region_spec = region_locale_for_country(
+            bound_node
+                .and_then(|n| n.last_probe.as_ref())
+                .and_then(|p| p.country.as_deref()),
+        );
+        // Seed Chrome profile ONCE with the region-aligned locale (avoids transient en-US flip).
+        sync_account_shared_assets_with_locale(acc, region_spec.accept_languages)?;
         if acc.id == state.default_account_id {
             default_alias = acc.alias.clone();
         }
@@ -450,12 +683,7 @@ pub fn sync_runtime_scripts(state: &AppState) -> Result<(), String> {
             BrowserMode::IsolatedChrome => "isolated_chrome",
             BrowserMode::CopyUrl => "copy_url",
         };
-        let node_bound = acc.kind == AccountKind::Official
-            && acc
-                .node_id
-                .as_deref()
-                .map(|nid| node_map.contains_key(nid))
-                .unwrap_or(false);
+        let node_bound = acc.kind == AccountKind::Official && bound_node.is_some();
         let port_str = if node_bound {
             acc.local_port.map(|p| p.to_string()).unwrap_or_default()
         } else {
@@ -463,19 +691,10 @@ pub fn sync_runtime_scripts(state: &AppState) -> Result<(), String> {
         };
         let cfg_dir = acc.config_dir.clone().unwrap_or_default();
         let chrome_dir = acc.chrome_profile_dir.clone().unwrap_or_default();
-        // Only official accounts talk to Anthropic directly and need a node-matched timezone.
+        // Only official accounts talk to Anthropic directly and need a node-matched timezone/locale.
         // Magpie frontend sessions never contact Anthropic directly (bound backends set MB_TZ).
         let tz = if acc.kind == AccountKind::Official {
-            acc.timezone
-                .clone()
-                .or_else(|| {
-                    acc.node_id
-                        .as_deref()
-                        .and_then(|nid| node_map.get(nid))
-                        .and_then(|n| n.last_probe.as_ref())
-                        .and_then(|p| p.timezone.clone())
-                })
-                .unwrap_or_else(|| "America/Los_Angeles".to_string())
+            resolve_node_timezone(acc.timezone.as_deref(), bound_node)
         } else {
             String::new()
         };
@@ -486,8 +705,12 @@ pub fn sync_runtime_scripts(state: &AppState) -> Result<(), String> {
             .and_then(crate::guard_spec::split_port)
             .map(|p| p.to_string())
             .unwrap_or_default();
+        let detour_port_str = bound_node
+            .filter(|n| n.detour_enabled && n.detour_port != 0)
+            .map(|n| n.detour_port.to_string())
+            .unwrap_or_default();
         let env_content = format!(
-            "PROFILE_ID={}\nPROFILE_NAME={}\nPROFILE_ALIAS={}\nPROFILE_KIND={}\nPROFILE_NODE_BOUND={}\nPROFILE_PORT={}\nPROFILE_SPLIT_PORT={}\nPROFILE_CONFIG_DIR={}\nPROFILE_CHROME_DIR={}\nPROFILE_BROWSER_MODE={}\nPROFILE_TZ={}\n",
+            "PROFILE_ID={}\nPROFILE_NAME={}\nPROFILE_ALIAS={}\nPROFILE_KIND={}\nPROFILE_NODE_BOUND={}\nPROFILE_PORT={}\nPROFILE_SPLIT_PORT={}\nPROFILE_DETOUR_PORT={}\nPROFILE_CONFIG_DIR={}\nPROFILE_CHROME_DIR={}\nPROFILE_BROWSER_MODE={}\nPROFILE_TZ={}\nPROFILE_LANG={}\nPROFILE_APPLE_LOCALE={}\n",
             shell_quote(&acc.id),
             shell_quote(&acc.name),
             shell_quote(&acc.alias),
@@ -495,10 +718,13 @@ pub fn sync_runtime_scripts(state: &AppState) -> Result<(), String> {
             shell_quote(if node_bound { "1" } else { "0" }),
             shell_quote(&port_str),
             shell_quote(&split_str),
+            shell_quote(&detour_port_str),
             shell_quote(&cfg_dir),
             shell_quote(&chrome_dir),
             shell_quote(browser_mode_str),
             shell_quote(&tz),
+            shell_quote(region_spec.bcp47),
+            shell_quote(region_spec.apple_locale),
         );
 
         let fname = format!("{}.sh", acc.alias);
@@ -544,25 +770,24 @@ pub fn sync_runtime_scripts(state: &AppState) -> Result<(), String> {
         } else {
             String::new()
         };
-        let tz = b
-            .timezone
-            .clone()
-            .or_else(|| {
-                b.node_id
-                    .as_deref()
-                    .and_then(|nid| node_map.get(nid))
-                    .and_then(|n| n.last_probe.as_ref())
-                    .and_then(|p| p.timezone.clone())
-            })
-            .unwrap_or_else(|| "America/Los_Angeles".to_string());
+        let bound_node = b
+            .node_id
+            .as_deref()
+            .and_then(|nid| node_map.get(nid).copied());
+        let tz = resolve_node_timezone(b.timezone.as_deref(), bound_node);
 
+        let detour_port_str = bound_node
+            .filter(|n| n.detour_enabled && n.detour_port != 0)
+            .map(|n| n.detour_port.to_string())
+            .unwrap_or_default();
         let env_content = format!(
-            "MB_ID={}\nMB_NAME={}\nMB_DIR_HASH={}\nMB_NODE_BOUND={}\nMB_PORT={}\nMB_TZ={}\n",
+            "MB_ID={}\nMB_NAME={}\nMB_DIR_HASH={}\nMB_NODE_BOUND={}\nMB_PORT={}\nMB_DETOUR_PORT={}\nMB_TZ={}\n",
             shell_quote(&b.id),
             shell_quote(&b.label),
             shell_quote(&b.dir_hash),
             shell_quote(if node_bound { "1" } else { "0" }),
             shell_quote(&port_str),
+            shell_quote(&detour_port_str),
             shell_quote(&tz),
         );
         let fname = if b.dir_hash == crate::magpie_bridge::HELD_DEFAULT_KEY {
@@ -602,17 +827,28 @@ pub fn sync_runtime_scripts(state: &AppState) -> Result<(), String> {
                 BrowserMode::IsolatedChrome => "isolated_chrome",
                 BrowserMode::CopyUrl => "copy_url",
             };
-            let node_name = node_map
-                .get(slot.node_id.as_str())
-                .map(|n| n.name.as_str())
-                .unwrap_or("节点");
+            let node = node_map.get(slot.node_id.as_str()).copied();
+            let node_name = node.map(|n| n.name.as_str()).unwrap_or("节点");
+            let region_spec = region_locale_for_country(
+                node.and_then(|n| n.last_probe.as_ref())
+                    .and_then(|p| p.country.as_deref()),
+            );
+            let effective_tz = resolve_node_timezone(Some(slot.timezone.as_str()), node);
+            if !slot.chrome_profile_dir.trim().is_empty() {
+                let _ = seed_hardened_chrome_profile_with_locale(
+                    Path::new(&slot.chrome_profile_dir),
+                    region_spec.accept_languages,
+                );
+            }
             let content = format!(
-                "SIGNIN_NODE_ID={}\nSIGNIN_NODE_NAME={}\nSIGNIN_PORT={}\nSIGNIN_BROWSER_MODE={}\nSIGNIN_TZ={}\nSIGNIN_CHROME_DIR={}\nSIGNIN_EXPIRES={}\n",
+                "SIGNIN_NODE_ID={}\nSIGNIN_NODE_NAME={}\nSIGNIN_PORT={}\nSIGNIN_BROWSER_MODE={}\nSIGNIN_TZ={}\nSIGNIN_LANG={}\nSIGNIN_APPLE_LOCALE={}\nSIGNIN_CHROME_DIR={}\nSIGNIN_EXPIRES={}\n",
                 shell_quote(&slot.node_id),
                 shell_quote(node_name),
                 shell_quote(&slot.local_port.to_string()),
                 shell_quote(mode_str),
-                shell_quote(&slot.timezone),
+                shell_quote(&effective_tz),
+                shell_quote(region_spec.bcp47),
+                shell_quote(region_spec.apple_locale),
                 shell_quote(&slot.chrome_profile_dir),
                 shell_quote(&slot.expires_at_unix.to_string()),
             );
@@ -844,6 +1080,15 @@ fn sync_enforced_settings(state: &AppState) -> Result<(), String> {
             .map_err(|e| format!("序列化强制配置失败: {e}"))?;
         atomic_write_if_changed(&dir.join(&fname), &body, 0o600, false)?;
         keep.insert(fname);
+        // Official split ports also get a `/usage`-scoped variant (identical proxy & all 11
+        // anti-telemetry vars, omitting only CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).
+        if *official {
+            let usage_fname = format!("port-{port}-usage.json");
+            let usage_body = serde_json::to_vec_pretty(&enforced_settings_json(*port, false))
+                .map_err(|e| format!("序列化强制配置失败: {e}"))?;
+            atomic_write_if_changed(&dir.join(&usage_fname), &usage_body, 0o600, false)?;
+            keep.insert(usage_fname);
+        }
     }
     if let Ok(entries) = fs::read_dir(&dir) {
         for e in entries.flatten() {
@@ -1051,67 +1296,50 @@ pub fn get_accounts_runtime_info(state: &AppState) -> Vec<AccountRuntimeInfo> {
     let node_map: HashMap<&str, &crate::models::ProxyNode> =
         state.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
 
-    // Detect BOTH shared node_id AND shared exit_ip across official accounts!
+    // Detect shared node_id, shared exact exit_ip, AND shared IPv4 /24 subnet across Claude accounts!
     let mut node_to_accounts: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut ip_to_accounts: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut subnet_to_accounts: HashMap<String, Vec<(String, String)>> = HashMap::new();
+
+    let mut record_claude_user = |nid: &str, id: String, name: String| {
+        node_to_accounts
+            .entry(nid.to_string())
+            .or_default()
+            .push((id.clone(), name.clone()));
+        if let Some(ip) = node_map
+            .get(nid)
+            .and_then(|n| n.last_probe.as_ref())
+            .and_then(|p| p.exit_ip.as_ref())
+        {
+            ip_to_accounts
+                .entry(ip.clone())
+                .or_default()
+                .push((id.clone(), name.clone()));
+            if let Some(sub) = crate::ip_checkers::ipv4_slash24(ip) {
+                subnet_to_accounts
+                    .entry(sub)
+                    .or_default()
+                    .push((id, name));
+            }
+        }
+    };
 
     for acc in &state.accounts {
         if acc.kind == AccountKind::Official {
             if let Some(nid) = &acc.node_id {
-                node_to_accounts
-                    .entry(nid.clone())
-                    .or_default()
-                    .push((acc.id.clone(), acc.name.clone()));
-                if let Some(ip) = node_map
-                    .get(nid.as_str())
-                    .and_then(|n| n.last_probe.as_ref())
-                    .and_then(|p| p.exit_ip.as_ref())
-                {
-                    ip_to_accounts
-                        .entry(ip.clone())
-                        .or_default()
-                        .push((acc.id.clone(), acc.name.clone()));
-                }
+                record_claude_user(nid, acc.id.clone(), acc.name.clone());
             }
         }
     }
     for b in &state.magpie_bindings {
         if let Some(nid) = &b.node_id {
-            let bname = format!("Magpie · {}", b.label);
-            node_to_accounts
-                .entry(nid.clone())
-                .or_default()
-                .push((b.id.clone(), bname.clone()));
-            if let Some(ip) = node_map
-                .get(nid.as_str())
-                .and_then(|n| n.last_probe.as_ref())
-                .and_then(|p| p.exit_ip.as_ref())
-            {
-                ip_to_accounts
-                    .entry(ip.clone())
-                    .or_default()
-                    .push((b.id.clone(), bname));
-            }
+            record_claude_user(nid, b.id.clone(), format!("Magpie · {}", b.label));
         }
     }
     for s in &state.hardware_slots {
         if s.enabled {
             if let Some(nid) = &s.node_id {
-                let sname = format!("硬件槽 · {}", s.name);
-                node_to_accounts
-                    .entry(nid.clone())
-                    .or_default()
-                    .push((s.id.clone(), sname.clone()));
-                if let Some(ip) = node_map
-                    .get(nid.as_str())
-                    .and_then(|n| n.last_probe.as_ref())
-                    .and_then(|p| p.exit_ip.as_ref())
-                {
-                    ip_to_accounts
-                        .entry(ip.clone())
-                        .or_default()
-                        .push((s.id.clone(), sname));
-                }
+                record_claude_user(nid, s.id.clone(), format!("硬件槽 · {}", s.name));
             }
         }
     }
@@ -1178,12 +1406,13 @@ pub fn get_accounts_runtime_info(state: &AppState) -> Vec<AccountRuntimeInfo> {
             };
 
             let mut conflicts: Vec<String> = Vec::new();
+            let mut seen_conflict_ids: HashSet<String> = HashSet::new();
             let mut shared_others: Vec<String> = Vec::new();
             if acc.kind == AccountKind::Official {
                 if let Some(nid) = &acc.node_id {
                     if let Some(list) = node_to_accounts.get(nid) {
                         for (id, name) in list {
-                            if id != &acc.id && !conflicts.contains(name) {
+                            if id != &acc.id && seen_conflict_ids.insert(id.clone()) && !conflicts.contains(name) {
                                 conflicts.push(name.clone());
                             }
                         }
@@ -1202,8 +1431,17 @@ pub fn get_accounts_runtime_info(state: &AppState) -> Vec<AccountRuntimeInfo> {
                     {
                         if let Some(list) = ip_to_accounts.get(ip) {
                             for (id, name) in list {
-                                if id != &acc.id && !conflicts.contains(name) {
+                                if id != &acc.id && seen_conflict_ids.insert(id.clone()) {
                                     conflicts.push(format!("{name} (同出口 IP {ip})"));
+                                }
+                            }
+                        }
+                        if let Some(sub) = crate::ip_checkers::ipv4_slash24(ip) {
+                            if let Some(list) = subnet_to_accounts.get(&sub) {
+                                for (id, name) in list {
+                                    if id != &acc.id && seen_conflict_ids.insert(id.clone()) {
+                                        conflicts.push(format!("{name} (同 /24 网段 {sub})"));
+                                    }
                                 }
                             }
                         }
@@ -2199,6 +2437,26 @@ pub async fn run_multi_account_audit(state: &AppState) -> MultiAccountAuditRepor
     let unique_ips: HashSet<&str> = ips.iter().copied().collect();
     let all_ips_unique = ips.len() == items.len() && unique_ips.len() == ips.len();
 
+    let mut subnet_groups: HashMap<String, Vec<String>> = HashMap::new();
+    for item in &items {
+        if let Some(sub) = item
+            .exit_ip
+            .as_deref()
+            .and_then(crate::ip_checkers::ipv4_slash24)
+        {
+            subnet_groups
+                .entry(sub)
+                .or_default()
+                .push(item.account_name.clone());
+        }
+    }
+    let mut shared_subnets: Vec<String> = subnet_groups
+        .into_iter()
+        .filter(|(_, names)| names.len() > 1)
+        .map(|(sub, names)| format!("{sub}: {}", names.join(" / ")))
+        .collect();
+    shared_subnets.sort();
+
     let dirs: HashSet<&str> = items.iter().map(|i| i.config_dir.as_str()).collect();
     let all_config_dirs_unique = dirs.len() == items.len();
 
@@ -2213,10 +2471,18 @@ pub async fn run_multi_account_audit(state: &AppState) -> MultiAccountAuditRepor
     let summary = if items.is_empty() {
         "尚未添加已绑定节点的官方账号。请先导入节点并创建至少 1-2 个账号。".to_string()
     } else if all_ok && all_ips_unique && all_config_dirs_unique && all_keychains_unique && magpie_isolated {
-        format!(
-            "全部 {} 个账号隔离校验通过：独立出口 IP、独立配置目录、独立 Keychain 槽位、Sentry+Datadog 遥测拦截与 Magpie 物理隔离均正常（为防风控关联，并发审计不会同时向 Anthropic 发探测包）。",
-            items.len()
-        )
+        if shared_subnets.is_empty() {
+            format!(
+                "全部 {} 个账号隔离校验通过：独立出口 IP（无同 /24 网段碰撞）、独立配置目录、独立 Keychain 槽位、Sentry+Datadog 遥测拦截与 Magpie 物理隔离均正常（为防风控关联，并发审计不会同时向 Anthropic 发探测包）。",
+                items.len()
+            )
+        } else {
+            format!(
+                "全部 {} 个账号独立出口 IP 与隔离项通过，但检测到同 /24 网段碰撞（{}），建议分散到不同网段节点以降低跨号关联风险。",
+                items.len(),
+                shared_subnets.join("；")
+            )
+        }
     } else if !all_ips_unique {
         "检测到有账号出口 IP 相同或端口未连通！请检查每个账号是否绑定了不同的独立 IP 节点。".to_string()
     } else {
@@ -2570,6 +2836,12 @@ apply_common_antitelemetry() {{
   unset OTEL_RESOURCE_ATTRIBUTES BETA_TRACING_ENDPOINT BUN_CRASH_REPORT_URL
   unset GLOBAL_AGENT_HTTP_PROXY GLOBAL_AGENT_HTTPS_PROXY GLOBAL_AGENT_NO_PROXY
   unset GRPC_PROXY grpc_proxy NO_GRPC_PROXY no_grpc_proxy FTP_PROXY ftp_proxy SSLKEYLOGFILE
+  # Strip CI/remote/eval/container fingerprint env vars that Claude Code 2.1+ reads into headers/telemetry
+  unset GITHUB_ACTIONS GITHUB_EVENT_NAME RUNNER_ENVIRONMENT RUNNER_OS
+  unset CLAUDE_CODE_REMOTE CLAUDE_CODE_REMOTE_ENVIRONMENT_TYPE
+  unset CLAUDE_CODE_CONTAINER_ID CLAUDE_CODE_REMOTE_SESSION_ID CLAUDE_CODE_SESSION_ORIGIN
+  unset CLAUDE_CODE_ENTRYPOINT_ON_REQUESTS CLAUDE_CODE_ADDITIONAL_PROTECTION
+  unset KUBERNETES_SERVICE_HOST SWE_BENCH_RUN_ID SWE_BENCH_INSTANCE_ID SWE_BENCH_TASK_ID CLAUBBIT
 
   export NO_PROXY="localhost,127.0.0.1,::1,[::1]"
   export no_proxy="localhost,127.0.0.1,::1,[::1]"
@@ -2957,6 +3229,19 @@ export CC_PROFILE_ALIAS="$PROFILE_ALIAS"
 export PATH="$HUB_ROOT/runtime/open-shim:$PATH"
 
 enf="$(enforced_settings_file "$split")" || exit 1
+# Allow explicit `/usage` checks on official accounts without disabling telemetry protection on
+# normal sessions: switch ONLY for `/usage` to the matching `port-<split>-usage.json` (which still
+# pins proxy + all 11 anti-telemetry vars + OTel disabled + L1/L2/L3/L4 + sing-box telemetry reject).
+for ua in "$@"; do
+  if [[ "$ua" == "/usage" ]]; then
+    unset CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
+    usage_enf="$HUB_ROOT/runtime/enforced/port-${{split}}-usage.json"
+    if [[ -f "$usage_enf" && ! -L "$usage_enf" ]]; then
+      enf="$usage_enf"
+    fi
+    break
+  fi
+done
 extra_args=()
 # In $HOME, Claude Code would load ~/.claude/settings.json (Magpie's env: other port / gateway token)
 # as PROJECT settings. Restrict to this account's own user settings unless the caller chose sources.
@@ -3664,5 +3949,219 @@ mod tests {
             &json!({ "type": "http", "url": "http://127.0.0.1:8080/mcp" }),
         );
         assert_eq!(local_mcp.risk, "low");
+    }
+
+    #[test]
+    fn test_accounts_runtime_detects_slash24_subnet_collision_without_cross_provider_false_positive() {
+        let make_node = |id: &str, ip: &str| crate::models::ProxyNode {
+            id: id.into(),
+            name: format!("Node-{id}"),
+            protocol: crate::models::Protocol::Vless,
+            raw_link: String::new(),
+            server: ip.into(),
+            server_port: 443,
+            outbound_json: json!({}),
+            detour_enabled: false,
+            detour_host: "127.0.0.1".into(),
+            detour_port: 7897,
+            local_socks_enabled: false,
+            local_socks_port: None,
+            last_probe: Some(crate::models::NodeProbeResult {
+                ok: true,
+                exit_ip: Some(ip.into()),
+                country: Some("US".into()),
+                region: Some("California".into()),
+                city: Some("San Jose".into()),
+                org: Some("Comcast Cable".into()),
+                timezone: Some("America/Los_Angeles".into()),
+                api_ok: true,
+                api_status: Some(200),
+                api_latency_ms: Some(120),
+                telemetry_blocked: true,
+                error: None,
+                checked_at: String::new(),
+                net_coffee: None,
+                ip_report: None,
+            }),
+            created_at: String::new(),
+            updated_at: None,
+        };
+        let make_acc = |id: &str, alias: &str, node_id: &str, port: u16| AccountProfile {
+            id: id.into(),
+            name: format!("Acc-{alias}"),
+            kind: AccountKind::Official,
+            alias: alias.into(),
+            node_id: Some(node_id.into()),
+            local_port: Some(port),
+            browser_mode: Default::default(),
+            timezone: None,
+            share_skills: false,
+            share_claude_md: false,
+            share_agents: false,
+            config_dir: None,
+            chrome_profile_dir: None,
+            created_at: String::new(),
+        };
+
+        let st = AppState {
+            version: 1,
+            default_account_id: "magpie".into(),
+            auto_start_engine: false,
+            persistence: Default::default(),
+            nodes: vec![
+                make_node("n1", "203.0.113.10"),
+                make_node("n2", "203.0.113.42"),
+                make_node("n3", "198.51.100.10"),
+            ],
+            accounts: vec![
+                make_acc("a1", "one", "n1", 2081),
+                make_acc("a2", "two", "n2", 2082),
+                make_acc("a3", "three", "n3", 2083),
+            ],
+            checker_sites: vec![],
+            magpie_bindings: vec![],
+            magpie_auto_guard: false,
+            magpie_signin_slot: None,
+            service_accounts: vec![crate::models::ServiceAccount {
+                id: "ag1".into(),
+                provider: ServiceProvider::Antigravity,
+                name: "AG-1".into(),
+                note: None,
+                email_masked: None,
+                email_hash: None,
+                node_id: Some("n1".into()),
+                local_port: Some(2201),
+                timezone: None,
+                chrome_profile_dir: None,
+                created_at: String::new(),
+            }],
+            antigravity: Default::default(),
+            hardware_slots: vec![],
+        };
+
+        let infos = get_accounts_runtime_info(&st);
+        let a1 = infos.iter().find(|i| i.account_id == "a1").unwrap();
+        let a2 = infos.iter().find(|i| i.account_id == "a2").unwrap();
+        let a3 = infos.iter().find(|i| i.account_id == "a3").unwrap();
+
+        assert!(
+            a1.ip_conflict_with
+                .iter()
+                .any(|c| c.contains("Acc-two") && c.contains("203.0.113.0/24")),
+            "a1 must flag /24 subnet conflict with a2: {:?}",
+            a1.ip_conflict_with
+        );
+        assert!(
+            !a1.ip_conflict_with.iter().any(|c| c.contains("AG-1")),
+            "cross-provider Antigravity must not be a conflict"
+        );
+        assert!(a1.shared_with_other_providers.iter().any(|s| s.contains("AG-1")));
+        assert!(
+            a2.ip_conflict_with
+                .iter()
+                .any(|c| c.contains("Acc-one") && c.contains("203.0.113.0/24"))
+        );
+        assert!(a3.ip_conflict_with.is_empty());
+    }
+
+    #[test]
+    fn test_region_locale_timezone_env_hygiene_usage_and_telemetry_purge() {
+        // 1. Country-aligned locale & timezone defaults, with strict fallback for restricted regions
+        let gb = region_locale_for_country(Some("gb"));
+        assert_eq!(gb.default_tz, "Europe/London");
+        assert_eq!(gb.bcp47, "en-GB");
+        assert_eq!(gb.apple_locale, "en_GB");
+        assert!(gb.accept_languages.starts_with("en-GB"));
+
+        let jp = region_locale_for_country(Some("JP"));
+        assert_eq!(jp.default_tz, "Asia/Tokyo");
+        assert_eq!(jp.bcp47, "en-US"); // UI remains readable English
+        assert!(jp.accept_languages.contains("ja"));
+
+        for restricted in ["CN", "HK", "RU", "IR"] {
+            let spec = region_locale_for_country(Some(restricted));
+            assert_eq!(spec.default_tz, "America/Los_Angeles");
+            assert_eq!(spec.bcp47, "en-US");
+        }
+
+        // Node probe country fallback when probe.timezone is missing
+        let jp_node = crate::models::ProxyNode {
+            id: "n-jp".into(),
+            name: "JP".into(),
+            protocol: crate::models::Protocol::Vless,
+            raw_link: String::new(),
+            server: "203.0.113.20".into(),
+            server_port: 443,
+            outbound_json: json!({}),
+            detour_enabled: false,
+            detour_host: "127.0.0.1".into(),
+            detour_port: 7897,
+            local_socks_enabled: false,
+            local_socks_port: None,
+            last_probe: Some(crate::models::NodeProbeResult {
+                ok: true,
+                exit_ip: Some("203.0.113.20".into()),
+                country: Some("JP".into()),
+                region: None,
+                city: None,
+                org: None,
+                timezone: None,
+                api_ok: true,
+                api_status: Some(200),
+                api_latency_ms: Some(100),
+                telemetry_blocked: true,
+                net_coffee: None,
+                ip_report: None,
+                error: None,
+                checked_at: String::new(),
+            }),
+            created_at: String::new(),
+            updated_at: None,
+        };
+        assert_eq!(resolve_node_timezone(None, Some(&jp_node)), "Asia/Tokyo");
+        assert_eq!(
+            resolve_persisted_node_timezone(None, Some(&jp_node)).as_deref(),
+            Some("Asia/Tokyo")
+        );
+        // Unprobed node must persist None (never lock in America/Los_Angeles before first probe!)
+        let mut unprobed = jp_node.clone();
+        unprobed.last_probe = None;
+        assert_eq!(resolve_persisted_node_timezone(None, Some(&unprobed)), None);
+        assert_eq!(resolve_node_timezone(None, Some(&unprobed)), "America/Los_Angeles");
+        assert_eq!(
+            resolve_node_timezone(Some("America/New_York"), Some(&jp_node)),
+            "America/New_York"
+        );
+
+        // 2. Shim strips CI/remote/eval env vars, allows /usage on official accounts,
+        //    and NEVER disables git instructions by default.
+        let shim = render_claude_hub_shim_script(&shell_quote("/tmp/cph-hub"));
+        for var in [
+            "GITHUB_ACTIONS",
+            "CLAUDE_CODE_REMOTE",
+            "KUBERNETES_SERVICE_HOST",
+            "SWE_BENCH_RUN_ID",
+            "CLAUBBIT",
+        ] {
+            assert!(shim.contains(var), "shim must scrub {var}");
+        }
+        assert!(
+            !shim.contains("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS"),
+            "must not force-disable git instructions for daily dev usage"
+        );
+        let official_branch = &shim[shim.find("# Official isolated account mode:").unwrap()..];
+        assert!(official_branch.contains("\"$ua\" == \"/usage\""));
+        assert!(official_branch.contains("-usage.json"));
+
+        // 3. Per-config-dir telemetry queue purge wipes only telemetry/ contents, keeping .claude.json intact.
+        let tmp = std::env::temp_dir().join(format!("cph-tel-purge-{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("telemetry")).unwrap();
+        fs::write(tmp.join(".claude.json"), "{}").unwrap();
+        fs::write(tmp.join("telemetry").join("event-1.json"), "{\"old\":\"ip\"}").unwrap();
+        let purged = crate::installer::purge_config_dir_telemetry(&tmp);
+        assert_eq!(purged, 1);
+        assert!(tmp.join(".claude.json").is_file());
+        assert!(!tmp.join("telemetry").join("event-1.json").exists());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

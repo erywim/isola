@@ -618,6 +618,7 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
     let legacy_info = inspect_legacy_environment();
     let anthropic_proxy = detect_anthropic_proxy(state);
     let claude_desktop_installed = find_app_bundle(&["Claude.app"]).is_some();
+    let claude_desktop_running = detect_claude_desktop_running();
     let legacy_nodes_remaining = count_unimported_legacy_nodes(&state.nodes);
     let clash_port = detect_clash_local();
     let local_proxy_apps = detect_local_proxy_apps();
@@ -697,8 +698,10 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
     let claude_cli_installed = real_claude_bin.is_some();
     if let Some(ref bin) = real_claude_bin {
         let ver = claude_cli_version.as_deref().unwrap_or("已安装");
-        let desktop_note = if claude_desktop_installed {
-            "；⚠️ 检测到桌面版 Claude.app（不受 L1 垫片沙箱约束，请勿用于登录或建议卸载，L2 pf / L3 Clash 会阻断其直连 Anthropic）"
+        let desktop_note = if claude_desktop_running {
+            "；⚠️ 检测到桌面版 Claude.app 正在运行（不受 L1 垫片沙箱约束，且会采集设备/7890 端口/区域指纹；L2 pf 仅阻断 Anthropic 自有 IP 段，Cloudflare 托管的 claude.ai 依赖 L3 Clash 拦截，请立即退出 Claude.app）"
+        } else if claude_desktop_installed {
+            "；⚠️ 检测到已安装桌面版 Claude.app（不受 L1 垫片沙箱约束，且 L2 pf 无法按 IP 阻断 Cloudflare 托管的 claude.ai，请勿启动或建议卸载）"
         } else {
             ""
         };
@@ -721,7 +724,7 @@ pub fn run_preflight(state: &AppState) -> PreflightReport {
             items.push(PreflightItem {
                 id: "claude_cli".into(),
                 title: "Claude Code 原生 CLI".into(),
-                status: if claude_desktop_installed {
+                status: if claude_desktop_installed || claude_desktop_running {
                     CheckStatus::Warning
                 } else {
                     CheckStatus::Ok
@@ -1482,6 +1485,52 @@ fn build_extra_risk_items(magpie_base_url: Option<&str>) -> Vec<PreflightItem> {
                     .join("、")
             ),
             Some(("stop_legacy_docker", "一键停用旧自启")),
+            None,
+        )
+    });
+
+    match detect_port_7890_listener() {
+        Some(owners) => out.push(preflight_item(
+            "proxy_port_7890",
+            "默认代理端口 7890 特征",
+            CheckStatus::Warning,
+            format!(
+                "检测到常见默认代理端口 7890 正在监听（进程：{}）。部分反代理指纹探针会扫描本地 7890 端口并打标；建议将 Clash / NekoBox 混合端口改为非 7890（如 7897）。",
+                if owners.is_empty() { "未知".to_string() } else { owners.join("、") }
+            ),
+            None,
+            None,
+        )),
+        None => out.push(preflight_item(
+            "proxy_port_7890",
+            "默认代理端口 7890 特征",
+            CheckStatus::Ok,
+            "未检测到 7890 默认代理端口监听。".into(),
+            None,
+            None,
+        )),
+    }
+
+    let hosts_hits = detect_etc_hosts_claude_entries();
+    out.push(if hosts_hits.is_empty() {
+        preflight_item(
+            "etc_hosts_claude",
+            "/etc/hosts 域名劫持检查",
+            CheckStatus::Ok,
+            "未在 /etc/hosts 发现 Claude / Anthropic 相关静态映射。".into(),
+            None,
+            None,
+        )
+    } else {
+        preflight_item(
+            "etc_hosts_claude",
+            "/etc/hosts 域名劫持检查",
+            CheckStatus::Warning,
+            format!(
+                "在 /etc/hosts 发现 Claude / 遥测相关静态映射（{}）。残留的 DIY hosts 规则可能干扰正常代理路由或指向非预期 IP，建议检查清理。",
+                hosts_hits.join("、")
+            ),
+            None,
             None,
         )
     });
@@ -3122,12 +3171,12 @@ pub fn clash_guard_rules() -> Vec<String> {
         .iter()
         .map(|d| format!("DOMAIN-SUFFIX,{d},REJECT"))
         .collect();
-    // Claude Code's own telemetry host outside the Claude domains. (Its Datadog hosts are shared
-    // with every other Datadog customer, so only the split inbounds refuse those.)
+    // Anthropic-exclusive telemetry hosts outside CLAUDE_REJECT_DOMAINS (e.g. Anthropic's own
+    // Sentry org DSN). Multi-tenant vendor hosts (Datadog / Statsig / Bun) stay scoped to
+    // sing-box split inbounds so system-wide Clash never interferes with other apps on this Mac.
     rules.extend(
-        guard_spec::CLAUDE_TELEMETRY_HOSTS
+        guard_spec::CLAUDE_EXCLUSIVE_TELEMETRY_HOSTS
             .iter()
-            .filter(|h| !h.ends_with(".anthropic.com") && !h.ends_with("datadoghq.com"))
             .map(|h| format!("DOMAIN,{h},REJECT")),
     );
     for cidr in guard_spec::ANTHROPIC_BLOCK_V4 {
@@ -4454,15 +4503,14 @@ fn ide_bundled_claude_paths() -> Vec<(String, PathBuf)> {
     found
 }
 
-/// Process names listening on TCP 9222 (Chrome DevTools remote debugging).
-pub fn detect_chrome_remote_debugging() -> Option<Vec<String>> {
-    // Fast-path: check loopback port 9222 BEFORE resolving process names (~0.1ms vs 50-200ms lsof)!
-    if !is_port_listening(9222) {
+fn detect_listening_port_owners(port: u16) -> Option<Vec<String>> {
+    // Fast-path: check loopback port BEFORE resolving process names (~0.1ms vs 50-200ms lsof)!
+    if !is_port_listening(port) {
         return None;
     }
     let mut names = Vec::new();
     if let Some(owners) = sys_fast::listening_tcp_port_owners(false) {
-        if let Some(pids) = owners.get(&9222) {
+        if let Some(pids) = owners.get(&port) {
             for &pid in pids {
                 let base = sys_fast::pid_exe_path(pid)
                     .and_then(|p| p.file_name().map(|n| n.to_string_lossy().trim().to_string()))
@@ -4480,6 +4528,64 @@ pub fn detect_chrome_remote_debugging() -> Option<Vec<String>> {
         }
     }
     Some(names)
+}
+
+/// Process names listening on TCP 9222 (Chrome DevTools remote debugging).
+pub fn detect_chrome_remote_debugging() -> Option<Vec<String>> {
+    detect_listening_port_owners(9222)
+}
+
+/// Process names listening on TCP 7890 (classic default Clash / NekoBox proxy port).
+pub fn detect_port_7890_listener() -> Option<Vec<String>> {
+    detect_listening_port_owners(7890)
+}
+
+/// True when the official Claude.app desktop client is actively running on this Mac.
+pub fn detect_claude_desktop_running() -> bool {
+    let snap = sys_fast::process_snapshot();
+    snap.iter()
+        .any(|(_, cmd)| cmd.contains("/Claude.app/Contents/MacOS/Claude"))
+}
+
+/// Scan `/etc/hosts` content for non-comment mappings touching Anthropic/Claude-exclusive hosts.
+/// Intentionally avoids flagging generic third-party adblock sinks (e.g. `0.0.0.0 sentry.io`).
+pub fn scan_hosts_file_for_claude_entries(content: &str) -> Vec<String> {
+    let mut hits: Vec<String> = Vec::new();
+    let watched_suffixes: Vec<&str> = guard_spec::CLAUDE_REJECT_DOMAINS
+        .iter()
+        .chain(guard_spec::CLAUDE_EXCLUSIVE_TELEMETRY_HOSTS.iter())
+        .copied()
+        .collect();
+
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(ip) = parts.next() else {
+            continue;
+        };
+        for host in parts {
+            let h = host.trim_end_matches('.').to_ascii_lowercase();
+            let matched = watched_suffixes
+                .iter()
+                .any(|s| h == *s || h.ends_with(&format!(".{s}")));
+            if matched {
+                let entry = format!("{ip} {h}");
+                if !hits.contains(&entry) {
+                    hits.push(entry);
+                }
+            }
+        }
+    }
+    hits
+}
+
+pub fn detect_etc_hosts_claude_entries() -> Vec<String> {
+    fs::read_to_string("/etc/hosts")
+        .map(|s| scan_hosts_file_for_claude_entries(&s))
+        .unwrap_or_default()
 }
 
 pub fn open_chrome_remote_debugging_settings() -> Result<ActionFeedback, String> {
@@ -4585,7 +4691,25 @@ fn purge_dir_contents(dir: &Path) -> usize {
     n
 }
 
-/// Delete queued first-party telemetry events (carry device_id) for default, hub and Magpie accounts.
+/// Delete queued first-party telemetry events for a single Claude config directory.
+/// Called when an account switches exit nodes so events queued under the old IP never flush via the new IP.
+pub fn purge_config_dir_telemetry(config_dir: &Path) -> usize {
+    purge_dir_contents(&config_dir.join("telemetry"))
+}
+
+/// Delete queued telemetry events inside a Docker hardware isolation slot's persistent config volume.
+pub fn purge_hardware_slot_telemetry(slot_id: &str) -> usize {
+    let root = crate::storage::slot_dir(slot_id).join("config");
+    let mut n = purge_dir_contents(&root.join("home").join(".claude").join("telemetry"));
+    if let Ok(entries) = fs::read_dir(root.join("magpie").join("claude-accounts")) {
+        for e in entries.flatten() {
+            n += purge_dir_contents(&e.path().join("telemetry"));
+        }
+    }
+    n
+}
+
+/// Delete queued first-party telemetry events (carry device_id) for default, hub, Magpie, and hardware slot accounts.
 pub fn purge_claude_telemetry(state: &AppState) -> usize {
     let mut dirs = vec![home_dir().join(".claude").join("telemetry")];
     for acc in &state.accounts {
@@ -4601,6 +4725,15 @@ pub fn purge_claude_telemetry(state: &AppState) -> usize {
     if let Ok(entries) = fs::read_dir(crate::magpie_bridge::magpie_config_dir().join("claude-accounts")) {
         for e in entries.flatten() {
             dirs.push(e.path().join("telemetry"));
+        }
+    }
+    for slot in &state.hardware_slots {
+        let root = crate::storage::slot_dir(&slot.id).join("config");
+        dirs.push(root.join("home").join(".claude").join("telemetry"));
+        if let Ok(entries) = fs::read_dir(root.join("magpie").join("claude-accounts")) {
+            for e in entries.flatten() {
+                dirs.push(e.path().join("telemetry"));
+            }
         }
     }
     dirs.sort();
