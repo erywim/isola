@@ -2544,18 +2544,25 @@ require_network_guard() {{
     printf '已阻止启动：系统级断网护栏状态异常或已过期。\n%s\n' "$hint" >&2
     exit 1
   fi
-  local src_ip="" def_if="" cand_if=""
+  local src_ip="" def_if="" cand_if="" cand_ip=""
   # Under Clash/VPN TUN (utun* 198.18.0.0), XNU pf still blocks the SYN, but its synthesized RST
   # to 198.18.0.0 lacks a lo0 host route and times out. Bind the probe source IP to a local
   # non-TUN interface so XNU delivers pf's RST locally while still traversing the live pf ruleset.
   def_if="$(/sbin/route -n get default 2>/dev/null | /usr/bin/awk '/interface:/ {{print $2; exit}}' || true)"
   if [[ -n "$def_if" && "$def_if" != utun* && "$def_if" != lo* ]]; then
-    src_ip="$(/usr/sbin/ipconfig getifaddr "$def_if" 2>/dev/null || true)"
+    cand_ip="$(/usr/sbin/ipconfig getifaddr "$def_if" 2>/dev/null || true)"
+    case "$cand_ip" in
+      ""|127.*|169.254.*|198.18.*|198.19.*) ;;
+      *) src_ip="$cand_ip" ;;
+    esac
   fi
   if [[ -z "$src_ip" ]]; then
     for cand_if in en0 en1 en2 en3 en4 en5 en6 en7 en8; do
-      src_ip="$(/usr/sbin/ipconfig getifaddr "$cand_if" 2>/dev/null || true)"
-      [[ -n "$src_ip" ]] && break
+      cand_ip="$(/usr/sbin/ipconfig getifaddr "$cand_if" 2>/dev/null || true)"
+      case "$cand_ip" in
+        ""|127.*|169.254.*|198.18.*|198.19.*) continue ;;
+        *) src_ip="$cand_ip"; break ;;
+      esac
     done
   fi
   if [[ -n "$src_ip" ]]; then

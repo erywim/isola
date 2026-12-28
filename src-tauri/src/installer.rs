@@ -2115,19 +2115,22 @@ pub fn install_claude_cli_in_terminal(
     atomic_write(&clean_dir.join(".curlrc"), b"", 0o600)?;
 
     let home = home_dir();
-    let local_bin = home.join(".local").join("bin");
-    let path_env = format!("/usr/bin:/bin:/usr/sbin:/sbin:{}", local_bin.display());
-    let tmp_dir = std::env::var("TMPDIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "/tmp".to_string());
+    let cache_dir = clean_dir.join("cache");
+    let tmp_sub = clean_dir.join("tmp");
+    fs::create_dir_all(&cache_dir).map_err(|e| format!("创建安装缓存目录失败: {e}"))?;
+    fs::create_dir_all(&tmp_sub).map_err(|e| format!("创建安装临时目录失败: {e}"))?;
+    // Deliberately omit ~/.local/bin from PATH while install.sh runs so an already-mounted
+    // ~/.local/bin/claude shim can never be invoked before the real native binary is installed.
+    let path_env = "/usr/bin:/bin:/usr/sbin:/sbin";
 
     let mut cmd = Command::new("/bin/bash");
     cmd.env_clear()
         .current_dir(&clean_dir)
         .env("HOME", &home)
-        .env("PATH", &path_env)
-        .env("TMPDIR", &tmp_dir)
+        .env("PATH", path_env)
+        .env("TMPDIR", &tmp_sub)
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .env("CLAUDE_CODE_TMPDIR", &tmp_sub)
         .env("CURL_HOME", &clean_dir)
         .env("CLAUDE_CONFIG_DIR", &clean_dir)
         .env("HTTP_PROXY", &proxy)
@@ -2136,9 +2139,13 @@ pub fn install_claude_cli_in_terminal(
         .env("http_proxy", &proxy)
         .env("https_proxy", &proxy)
         .env("all_proxy", &proxy)
+        .env("NODE_USE_ENV_PROXY", "1")
+        .env("GLOBAL_AGENT_HTTP_PROXY", &proxy)
+        .env("GLOBAL_AGENT_HTTPS_PROXY", &proxy)
         .env("NO_PROXY", "localhost,127.0.0.1,::1,[::1]")
         .env("no_proxy", "localhost,127.0.0.1,::1,[::1]")
         .env("DO_NOT_TRACK", "1")
+        .env("OTEL_SDK_DISABLED", "true")
         .env("DISABLE_TELEMETRY", "1")
         .env("DISABLE_ERROR_REPORTING", "1")
         .env("DISABLE_AUTOUPDATER", "1")
@@ -2164,10 +2171,10 @@ pub fn install_claude_cli_in_terminal(
     let out = cmd
         .output()
         .map_err(|e| format!("启动 Claude Code 安装进程失败: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let snippet = stderr
+    let collect_output_snippet = |o: &std::process::Output| -> String {
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        let stdout = String::from_utf8_lossy(&o.stdout);
+        stderr
             .lines()
             .chain(stdout.lines())
             .map(str::trim)
@@ -2178,7 +2185,10 @@ pub fn install_claude_cli_in_terminal(
             .into_iter()
             .rev()
             .collect::<Vec<_>>()
-            .join(" | ");
+            .join(" | ")
+    };
+    if !out.status.success() {
+        let snippet = collect_output_snippet(&out);
         let reason = if snippet.is_empty() {
             format!("退出码 {:?}", out.status.code())
         } else {
@@ -2193,19 +2203,35 @@ pub fn install_claude_cli_in_terminal(
     // because Anthropic's install.sh replaces ~/.local/bin/claude with a symlink to the raw binary.
     let _ = repoint_global_shim_if_needed();
 
-    let installed_ver = resolve_real_claude_bin()
-        .and_then(|b| b.file_name().map(|s| s.to_string_lossy().to_string()));
-    let ver_note = installed_ver
-        .as_deref()
-        .map(|v| format!(" v{v}"))
+    let Some(installed_bin) = resolve_real_claude_bin() else {
+        let snippet = collect_output_snippet(&out);
+        let suffix = if snippet.is_empty() {
+            String::new()
+        } else {
+            format!("（输出：{snippet}）")
+        };
+        return Err(format!(
+            "安装脚本已退出，但未在 ~/.local/share/claude/versions 检测到原生 Claude Code 二进制{suffix}。请检查节点连通性后重试。"
+        ));
+    };
+    let ver_note = installed_bin
+        .file_name()
+        .map(|s| format!(" v{}", s.to_string_lossy()))
         .unwrap_or_default();
+    let shim_active = fs::read_link(home.join(".local").join("bin").join("claude"))
+        .ok()
+        .as_deref()
+        == Some(shim_bin_path().as_path());
+    let shim_note = if shim_active {
+        "全局防泄垫片已自动保持接管。"
+    } else {
+        "请继续启用「全局防泄垫片」完成隔离。"
+    };
 
     Ok(ActionFeedback {
         ok: true,
         message: format!("Claude Code 原生 CLI{ver_note} 已安装完成"),
-        detail: Some(format!(
-            "已全程经{via_note}完成下载并禁用遥测，全局防泄垫片已自动保持接管。"
-        )),
+        detail: Some(format!("已全程经{via_note}完成下载并禁用遥测，{shim_note}")),
     })
 }
 
@@ -4427,7 +4453,7 @@ pub fn inspect_active_workloads(state: &AppState) -> ActiveWorkloadUsage {
             cmd.contains(&chrome_needle) && !cmd.contains("--type=") && !cmd.contains("pgrep")
         });
         let signin_live = active_slot_signins.contains(&s.id);
-        let served_for_active_claude = magpie_installed && usage.magpie_active();
+        let served_for_active_claude = magpie_installed && usage.magpie_live_session;
         if chrome_live || signin_live || served_for_active_claude {
             usage.active_hardware_slot_ids.insert(s.id.clone());
             usage.docker_live_session = true;
