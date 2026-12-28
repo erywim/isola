@@ -1792,13 +1792,18 @@ export const NodesView: React.FC<Props> = React.memo(({
                           engine?.clashDetour?.detail ??
                           "代理通道异常，实际连接无法通过"}
                       </span>
-                      {clashDetourBadForNode &&
-                        engine?.clashDetour?.recommendedProxy &&
+                      {node.detourEnabled &&
+                        (clashDetourBadForNode || Boolean(unhealthyBinding)) &&
+                        (!engine?.clashDetour?.checked ||
+                          (engine.clashDetour.clashRunning &&
+                            engine.clashDetour.mode !== "direct")) &&
                         onSwitchClashDetour && (
                           <button
                             type="button"
                             onClick={() =>
-                              void onSwitchClashDetour(engine.clashDetour?.recommendedProxy)
+                              void onSwitchClashDetour(
+                                engine?.clashDetour?.recommendedProxy ?? null
+                              )
                             }
                             disabled={switchingClashDetour}
                             className="btn-press inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-medium disabled:opacity-50"
@@ -1808,7 +1813,11 @@ export const NodesView: React.FC<Props> = React.memo(({
                             ) : (
                               <RotateCw className="w-3 h-3" />
                             )}
-                            切换 Clash 至 {engine.clashDetour.recommendedProxy}
+                            {switchingClashDetour
+                              ? "切换中..."
+                              : engine?.clashDetour?.recommendedProxy
+                              ? `一键切换 Clash 至 ${engine.clashDetour.recommendedProxy}`
+                              : "一键切换 Clash 节点"}
                           </button>
                         )}
                     </div>

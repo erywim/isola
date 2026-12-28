@@ -2940,10 +2940,13 @@ export function App() {
                   `当前节点「${engine.clashDetour.leafProxy ?? "未知"}」离线，所有启用 Clash 握手的住宅 IP 与本地 SOCKS5 端口将无法连通。`}
               </div>
             </div>
-            {engine.clashDetour.recommendedProxy ? (
+            {engine.clashDetour.clashRunning &&
+            engine.clashDetour.mode !== "direct" ? (
               <button
                 onClick={() =>
-                  void handleSwitchClashDetour(engine.clashDetour?.recommendedProxy)
+                  void handleSwitchClashDetour(
+                    engine.clashDetour?.recommendedProxy ?? null
+                  )
                 }
                 disabled={switchingClashDetour}
                 className="btn-press shrink-0 inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[12px] font-medium disabled:opacity-60"
@@ -2955,49 +2958,106 @@ export function App() {
                 )}
                 {switchingClashDetour
                   ? "切换中..."
-                  : `一键切换至 ${engine.clashDetour.recommendedProxy}${
+                  : engine.clashDetour.recommendedProxy
+                  ? `一键切换至 ${engine.clashDetour.recommendedProxy}${
                       engine.clashDetour.recommendedDelayMs
                         ? ` (${engine.clashDetour.recommendedDelayMs}ms)`
                         : ""
-                    }`}
+                    }`
+                  : "一键切换可用节点"}
               </button>
-            ) : (
+            ) : tab !== "nodes" ? (
               <button
                 onClick={() => setTab("nodes")}
                 className="btn-press shrink-0 inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[12px] font-medium"
               >
                 去「IP 节点池」排查
               </button>
-            )}
+            ) : null}
           </div>
         )}
 
         {/* Global Unhealthy Active Port Alert (when Clash detour is OK, e.g. upstream residential IP EOF) */}
         {!(engine?.clashDetour?.checked && !engine.clashDetour.ok) &&
-          (engine?.activePorts ?? []).some((p) => p.health === "unhealthy") && (
-            <div className="px-7 py-2.5 bg-rose-50 border-b border-rose-200/90 flex items-center justify-between gap-4 shrink-0">
-              <div className="flex items-start gap-2.5 min-w-0 text-[12.5px] text-rose-950 leading-relaxed">
-                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                <div className="min-w-0">
-                  <span className="font-semibold">检测到代理通道连接失败：</span>
-                  {(engine?.activePorts ?? [])
-                    .filter((p) => p.health === "unhealthy")
-                    .slice(0, 2)
-                    .map(
-                      (p) =>
-                        `${p.accountName} (:${p.port}) — ${p.healthDetail ?? "出站连接异常"}`
-                    )
-                    .join("；")}
+          (engine?.activePorts ?? []).some((p) => p.health === "unhealthy") &&
+          (() => {
+            const unhealthyPorts = (engine?.activePorts ?? []).filter(
+              (p) => p.health === "unhealthy"
+            );
+            const hasUnhealthyDetourPort = unhealthyPorts.some((p) =>
+              Boolean(state?.nodes.find((n) => n.id === p.nodeId)?.detourEnabled)
+            );
+            const canSwitchClash = Boolean(
+              hasUnhealthyDetourPort &&
+                (!engine?.clashDetour?.checked ||
+                  (engine.clashDetour.clashRunning &&
+                    engine.clashDetour.mode !== "direct"))
+            );
+            return (
+              <div className="px-7 py-2.5 bg-rose-50 border-b border-rose-200/90 flex items-center justify-between gap-4 shrink-0">
+                <div className="flex items-start gap-2.5 min-w-0 text-[12.5px] text-rose-950 leading-relaxed">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <span className="font-semibold">检测到代理通道连接失败：</span>
+                    {unhealthyPorts
+                      .slice(0, 2)
+                      .map(
+                        (p) =>
+                          `${p.accountName} (:${p.port}) — ${p.healthDetail ?? "出站连接异常"}`
+                      )
+                      .join("；")}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {canSwitchClash && (
+                    <button
+                      onClick={() =>
+                        void handleSwitchClashDetour(
+                          engine?.clashDetour?.recommendedProxy ?? null
+                        )
+                      }
+                      disabled={switchingClashDetour}
+                      className="btn-press inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[12px] font-medium disabled:opacity-60"
+                    >
+                      {switchingClashDetour ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <RotateCw className="w-3.5 h-3.5" />
+                      )}
+                      {switchingClashDetour
+                        ? "切换中..."
+                        : engine?.clashDetour?.recommendedProxy
+                        ? `一键切换至 ${engine.clashDetour.recommendedProxy}`
+                        : "一键切换 Clash 节点"}
+                    </button>
+                  )}
+                  {tab !== "nodes" ? (
+                    <button
+                      onClick={() => setTab("nodes")}
+                      className={`btn-press inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-[12px] font-medium ${
+                        canSwitchClash
+                          ? "bg-white hover:bg-rose-100/70 text-rose-700 border border-rose-300/80"
+                          : "bg-rose-600 hover:bg-rose-700 text-white"
+                      }`}
+                    >
+                      前往节点池实测
+                    </button>
+                  ) : !canSwitchClash ? (
+                    <button
+                      onClick={() => void handleSweepHealthNow()}
+                      disabled={sweepingHealth}
+                      className="btn-press inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[12px] font-medium disabled:opacity-60"
+                    >
+                      {sweepingHealth && (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      )}
+                      {sweepingHealth ? "巡检中..." : "立即巡检"}
+                    </button>
+                  ) : null}
                 </div>
               </div>
-              <button
-                onClick={() => setTab("nodes")}
-                className="btn-press shrink-0 inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[12px] font-medium"
-              >
-                前往节点池实测
-              </button>
-            </div>
-          )}
+            );
+          })()}
 
         {/* Global Live Config Drift Alert (ONLY shown if running sing-box differs from state.json) */}
         {engine?.running && !engine.configInSync && (

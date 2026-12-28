@@ -130,6 +130,8 @@ pub struct NodeLiveHealthRecord {
     pub latency_ms: Option<u64>,
     pub consecutive_failures: u32,
     pub detail: Option<String>,
+    pub clash_detour_failed: bool,
+    pub clash_leaf_at_failure: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +148,8 @@ pub struct SingboxManager {
     inspector_procs: Arc<Mutex<Vec<(u32, PathBuf)>>>,
     node_live_probes: Mutex<HashMap<String, NodeLiveHealthRecord>>,
     monitor_last_sweep_at: std::sync::atomic::AtomicI64,
+    needs_health_recheck: std::sync::atomic::AtomicBool,
+    last_recheck_wake_at: std::sync::atomic::AtomicI64,
 }
 
 impl Default for SingboxManager {
@@ -157,13 +161,15 @@ impl Default for SingboxManager {
             inspector_procs: Arc::new(Mutex::new(Vec::new())),
             node_live_probes: Mutex::new(HashMap::new()),
             monitor_last_sweep_at: std::sync::atomic::AtomicI64::new(0),
+            needs_health_recheck: std::sync::atomic::AtomicBool::new(false),
+            last_recheck_wake_at: std::sync::atomic::AtomicI64::new(0),
         }
     }
 }
 
 impl SingboxManager {
     pub fn record_node_live_probe(&self, node_id: &str, ok: bool, detail: Option<String>) {
-        let _ = self.record_node_live_heartbeat(node_id, ok, None, detail);
+        let _ = self.record_node_live_heartbeat_with_clash(node_id, ok, None, detail, false, None);
     }
 
     /// Record an active end-to-end heartbeat result and return `(previous_ok, consecutive_failures)`
@@ -174,6 +180,18 @@ impl SingboxManager {
         ok: bool,
         latency_ms: Option<u64>,
         detail: Option<String>,
+    ) -> (Option<bool>, u32) {
+        self.record_node_live_heartbeat_with_clash(node_id, ok, latency_ms, detail, false, None)
+    }
+
+    pub fn record_node_live_heartbeat_with_clash(
+        &self,
+        node_id: &str,
+        ok: bool,
+        latency_ms: Option<u64>,
+        detail: Option<String>,
+        clash_detour_failed: bool,
+        clash_leaf_at_failure: Option<String>,
     ) -> (Option<bool>, u32) {
         if let Ok(mut map) = self.node_live_probes.lock() {
             let prev = map.get(node_id).cloned();
@@ -192,11 +210,43 @@ impl SingboxManager {
                     latency_ms: if ok { latency_ms } else { None },
                     consecutive_failures,
                     detail: if ok { None } else { detail },
+                    clash_detour_failed: !ok && clash_detour_failed,
+                    clash_leaf_at_failure: if !ok && clash_detour_failed {
+                        clash_leaf_at_failure
+                    } else {
+                        None
+                    },
                 },
             );
             return (prev_ok, consecutive_failures);
         }
         (None, if ok { 0 } else { 1 })
+    }
+
+    fn request_health_recheck_debounced(&self) {
+        let now = Utc::now().timestamp();
+        let prev = self
+            .last_recheck_wake_at
+            .load(std::sync::atomic::Ordering::Acquire);
+        if now.saturating_sub(prev) >= 3
+            && self
+                .last_recheck_wake_at
+                .compare_exchange(
+                    prev,
+                    now,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            self.needs_health_recheck
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    pub fn take_needs_health_recheck(&self) -> bool {
+        self.needs_health_recheck
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 
     pub fn set_monitor_last_sweep_now(&self) {
@@ -224,6 +274,8 @@ impl SingboxManager {
                             latency_ms: None,
                             consecutive_failures: 0,
                             detail: None,
+                            clash_detour_failed: false,
+                            clash_leaf_at_failure: None,
                         },
                     );
                 }
@@ -3826,7 +3878,7 @@ impl SingboxManager {
                 .get(b.node_id.as_str())
                 .is_some_and(|n| n.detour_enabled)
         });
-        let clash_detour = if any_active_detour {
+        let mut clash_detour = if any_active_detour {
             Some(crate::antigravity::inspect_clash_detour_health())
         } else {
             None
@@ -3837,6 +3889,42 @@ impl SingboxManager {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
+
+        // Keep `clash_detour` coherent with recent active sweep findings: if mihomo passively
+        // reports `alive: true` while still pinned to the exact same leaf that just failed the
+        // Clash-detour sweep, preserve `clash_detour.ok = false` so the banner & 1-click switch
+        // button never vanish into a split-brain generic port error.
+        if let Some(ref mut cd) = clash_detour {
+            if cd.checked && cd.ok {
+                let live_leaf = cd.leaf_proxy.as_deref().filter(|s| !s.is_empty());
+                if let Some(live_leaf) = live_leaf {
+                    let matching_fail = active_ports.iter().find_map(|b| {
+                        let is_detour = node_map
+                            .get(b.node_id.as_str())
+                            .is_some_and(|n| n.detour_enabled);
+                        if !is_detour {
+                            return None;
+                        }
+                        let rec = probe_snapshot.get(&b.node_id)?;
+                        if !rec.ok
+                            && rec.clash_detour_failed
+                            && rec.clash_leaf_at_failure.as_deref() == Some(live_leaf)
+                        {
+                            Some(rec)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(rec) = matching_fail {
+                        cd.ok = false;
+                        if cd.detail.is_none() {
+                            cd.detail = rec.detail.clone();
+                        }
+                    }
+                }
+            }
+        }
+
         let cleared_after: HashMap<String, i64> = probe_snapshot
             .iter()
             .filter(|(_, rec)| rec.ok)
@@ -3869,6 +3957,9 @@ impl SingboxManager {
                 });
                 continue;
             }
+            let is_detour_node = node_map
+                .get(b.node_id.as_str())
+                .is_some_and(|n| n.detour_enabled);
             if let Some(node) = node_map.get(b.node_id.as_str()) {
                 if node.detour_enabled {
                     let jump_up = *detour_port_alive_cache
@@ -3895,6 +3986,25 @@ impl SingboxManager {
             }
             if let Some(rec) = probe_snapshot.get(&b.node_id) {
                 if !rec.ok {
+                    // If this node only failed because of a dead Clash leaf and Clash has now
+                    // switched to a different healthy node externally, transition immediately to
+                    // `checking` and wake the background heartbeat sweep instead of displaying
+                    // a stale dead-node error for up to 30 seconds.
+                    let clash_switched_away = is_detour_node
+                        && rec.clash_detour_failed
+                        && clash_detour.as_ref().is_some_and(|cd| {
+                            cd.checked
+                                && cd.ok
+                                && cd.leaf_proxy.is_some()
+                                && cd.leaf_proxy != rec.clash_leaf_at_failure
+                        });
+                    if clash_switched_away {
+                        b.health = "checking".to_string();
+                        b.health_detail =
+                            Some("检测到 Clash 节点已切换，正在重新验证通道...".to_string());
+                        self.request_health_recheck_debounced();
+                        continue;
+                    }
                     b.health = "unhealthy".to_string();
                     b.health_detail = rec
                         .detail
@@ -6048,5 +6158,48 @@ mod tests {
         used.insert(SINGBOX_STATS_PORT, "occupied".to_string());
         let picked = choose_singbox_stats_port(&used).expect("should fall back to next port");
         assert!(picked > SINGBOX_STATS_PORT && picked <= SINGBOX_STATS_PORT + 109);
+    }
+
+    #[test]
+    fn clash_detour_probe_records_failed_leaf_and_debounces_external_switch_recheck() {
+        let mgr = SingboxManager::default();
+        let (prev, fails) = mgr.record_node_live_heartbeat_with_clash(
+            "node-1",
+            false,
+            None,
+            Some("Clash 跳板当前节点「🇨🇳 Taiwan | 06」已离线".into()),
+            true,
+            Some("🇨🇳 Taiwan | 06".into()),
+        );
+        assert_eq!(prev, None);
+        assert_eq!(fails, 1);
+        {
+            let map = mgr.node_live_probes.lock().unwrap();
+            let rec = map.get("node-1").unwrap();
+            assert!(!rec.ok);
+            assert!(rec.clash_detour_failed);
+            assert_eq!(rec.clash_leaf_at_failure.as_deref(), Some("🇨🇳 Taiwan | 06"));
+        }
+
+        // Recovery clears clash failure metadata
+        let (prev2, fails2) =
+            mgr.record_node_live_heartbeat_with_clash("node-1", true, Some(120), None, false, None);
+        assert_eq!(prev2, Some(false));
+        assert_eq!(fails2, 0);
+        {
+            let map = mgr.node_live_probes.lock().unwrap();
+            let rec = map.get("node-1").unwrap();
+            assert!(rec.ok);
+            assert!(!rec.clash_detour_failed);
+            assert_eq!(rec.clash_leaf_at_failure, None);
+        }
+
+        // Debounced external-switch recheck wakes once, then suppresses immediate repeats
+        assert!(!mgr.take_needs_health_recheck());
+        mgr.request_health_recheck_debounced();
+        assert!(mgr.take_needs_health_recheck());
+        assert!(!mgr.take_needs_health_recheck());
+        mgr.request_health_recheck_debounced();
+        assert!(!mgr.take_needs_health_recheck());
     }
 }

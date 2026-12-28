@@ -313,28 +313,38 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
             }
 
             if let Some(plan) = plan_opt {
-                if !plan.candidates.is_empty() {
-                    let max_tries = if clash_itself_bad { 3 } else { 2 };
+                let max_tries = if clash_itself_bad { 4 } else { 3 };
+                let chosen_steps = plan.pick_steps_for_failover(max_tries, 2);
+                if !chosen_steps.is_empty() {
                     let sample_idx = failed_detour_indices[0];
                     let sample_port = raw_results[sample_idx].1;
-                    let mut first_healthy_clash_cand: Option<String> = None;
-                    let mut verified_switch: Option<(String, u64)> = None;
+                    let mut first_healthy_clash_step: Option<(String, String)> = None;
+                    let mut verified_switch: Option<(String, String, u64)> = None;
+                    let mut touched_groups: Vec<String> = Vec::new();
 
-                    for (cand_name, _cand_delay) in plan.candidates.iter().take(max_tries) {
+                    for step in &chosen_steps {
+                        if !touched_groups.contains(&step.selector_group) {
+                            touched_groups.push(step.selector_group.clone());
+                        }
                         match select_clash_group_proxy(
-                            &plan.selector_group,
-                            cand_name,
+                            &step.selector_group,
+                            &step.proxy_name,
                             Some(&plan.original_leaf),
                         ) {
                             Ok(after) if after.ok => {
-                                first_healthy_clash_cand
-                                    .get_or_insert_with(|| cand_name.clone());
+                                first_healthy_clash_step.get_or_insert_with(|| {
+                                    (step.selector_group.clone(), step.proxy_name.clone())
+                                });
                                 std::thread::sleep(Duration::from_millis(120));
                                 let retest = tauri::async_runtime::block_on(
                                     run_lightweight_heartbeat_via_port_async(sample_port),
                                 );
                                 if let Ok(ms) = retest {
-                                    verified_switch = Some((cand_name.clone(), ms));
+                                    verified_switch = Some((
+                                        step.selector_group.clone(),
+                                        step.proxy_name.clone(),
+                                        ms,
+                                    ));
                                     break;
                                 }
                             }
@@ -346,7 +356,7 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
                         *g = Some(Instant::now());
                     }
 
-                    if let Some((new_proxy, sample_ms)) = verified_switch {
+                    if let Some((winning_group, new_proxy, sample_ms)) = verified_switch {
                         raw_results[sample_idx].3 = Ok(sample_ms);
 
                         // Immediately re-verify all other failed detour nodes over the newly selected Clash node.
@@ -390,7 +400,7 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
                         let (ref first_node, first_port, ref first_label, _) =
                             raw_results[sample_idx];
                         auto_switch_event = Some(ClashAutoSwitchEvent {
-                            group: plan.selector_group,
+                            group: winning_group,
                             old_leaf: if plan.original_leaf.is_empty() {
                                 plan.original_selection
                             } else {
@@ -405,18 +415,20 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
                         });
                     } else if !clash_itself_bad {
                         // Original Clash node was healthy and switching Clash did not fix the residential proxy:
-                        // restore user's original Clash selection so we never disturb working Clash routing.
-                        let _ = select_clash_group_proxy(
-                            &plan.selector_group,
-                            &plan.original_selection,
-                            None,
-                        );
+                        // restore EVERY touched Clash selector group back to user's original selection.
+                        for grp in touched_groups.iter().rev() {
+                            if let Some((_, orig_sel)) =
+                                plan.original_selections.iter().find(|(g, _)| g == grp)
+                            {
+                                let _ = select_clash_group_proxy(grp, orig_sel, None);
+                            }
+                        }
                         clash_live_checked = Some(inspect_clash_detour_health());
-                    } else if let Some(healthy_cand) = first_healthy_clash_cand {
+                    } else if let Some((healthy_grp, healthy_cand)) = first_healthy_clash_step {
                         // Original Clash node was dead: keep Clash switched onto a healthy node even though
                         // the upstream residential proxy itself is also failing.
                         let after = select_clash_group_proxy(
-                            &plan.selector_group,
+                            &healthy_grp,
                             &healthy_cand,
                             Some(&plan.original_leaf),
                         )
@@ -490,9 +502,21 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
             Err(reason) => (false, None, Some(reason)),
         };
 
-        let (prev_ok, _fails) =
-            mgr.singbox
-                .record_node_live_heartbeat(&node.id, ok, latency_ms, detail.clone());
+        let failed_clash_leaf = if clash_detour_failed {
+            clash_live_checked
+                .as_ref()
+                .and_then(|c| c.leaf_proxy.clone())
+        } else {
+            None
+        };
+        let (prev_ok, _fails) = mgr.singbox.record_node_live_heartbeat_with_clash(
+            &node.id,
+            ok,
+            latency_ms,
+            detail.clone(),
+            clash_detour_failed,
+            failed_clash_leaf,
+        );
 
         notify_inputs.push(SweepNodeNotificationInput {
             node_id: node.id,
@@ -748,9 +772,13 @@ async fn get_preflight(mgr: State<'_, ManagedState>) -> Result<PreflightReport, 
 async fn get_engine_status(mgr: State<'_, ManagedState>) -> Result<EngineStatus, String> {
     let snapshot = mgr.app_state.lock().map_err(|e| e.to_string())?.clone();
     let singbox = Arc::clone(&mgr.singbox);
-    tokio::task::spawn_blocking(move || singbox.status(&snapshot))
+    let st = tokio::task::spawn_blocking(move || singbox.status(&snapshot))
         .await
-        .map_err(|e| format!("获取引擎状态线程异常: {e}"))
+        .map_err(|e| format!("获取引擎状态线程异常: {e}"))?;
+    if mgr.singbox.take_needs_health_recheck() {
+        mgr.wake_health_monitor();
+    }
+    Ok(st)
 }
 
 #[tauri::command]

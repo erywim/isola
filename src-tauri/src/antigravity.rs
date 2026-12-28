@@ -717,12 +717,11 @@ fn resolve_proxy_leaf_alive_and_delay(
     (cur, None, None)
 }
 
-fn resolve_proxy_alive_and_delay(
-    proxies: &serde_json::Map<String, Value>,
-    start: &str,
-) -> (Option<bool>, Option<u64>) {
-    let (_, alive, delay) = resolve_proxy_leaf_alive_and_delay(proxies, start);
-    (alive, delay)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClashFailoverStep {
+    pub selector_group: String,
+    pub proxy_name: String,
+    pub delay_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -732,31 +731,176 @@ pub struct ClashFailoverPlan {
     pub original_selection: String,
     pub original_leaf: String,
     pub candidates: Vec<(String, Option<u64>)>,
+    pub steps: Vec<ClashFailoverStep>,
+    pub original_selections: Vec<(String, String)>,
 }
 
-/// Pure, unit-testable planner that extracts the active Clash detour selector group, its exact
-/// current selection, and all distinct healthy relay candidates sorted ascending by latency.
-pub fn collect_clash_detour_failover_plan(
-    mode: Option<&str>,
-    proxies_root: &Value,
-    rules_root: Option<&Value>,
-) -> Option<ClashFailoverPlan> {
-    let health = evaluate_clash_detour_health(mode, proxies_root, rules_root);
-    let proxies = proxies_root.get("proxies").and_then(|v| v.as_object())?;
-    let selector_group = health.selector_group.clone()?;
-    let grp_info = proxies.get(&selector_group)?;
-    let original_leaf = health.leaf_proxy.clone().unwrap_or_default();
-    let original_selection = grp_info
-        .get("now")
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .unwrap_or_else(|| original_leaf.clone());
-    let members = grp_info.get("all").and_then(|v| v.as_array())?;
+impl ClashFailoverPlan {
+    /// Pick up to `max_total` failover steps while capping any single selector group to
+    /// `max_per_group` on the first pass so multi-level Clash setups (e.g. `Proxies → TW → node`)
+    /// try same-region peers first and then automatically escalate to parent groups (`Proxies`).
+    pub fn pick_steps_for_failover(
+        &self,
+        max_total: usize,
+        max_per_group: usize,
+    ) -> Vec<ClashFailoverStep> {
+        if max_total == 0 || self.steps.is_empty() {
+            return Vec::new();
+        }
+        let cap = max_per_group.max(1);
+        let mut chosen_idx: Vec<usize> = Vec::with_capacity(max_total.min(self.steps.len()));
+        let mut per_group: HashMap<&str, usize> = HashMap::new();
+        for (i, step) in self.steps.iter().enumerate() {
+            if chosen_idx.len() >= max_total {
+                break;
+            }
+            let cnt = per_group.entry(step.selector_group.as_str()).or_insert(0);
+            if *cnt < cap {
+                *cnt += 1;
+                chosen_idx.push(i);
+            }
+        }
+        if chosen_idx.len() < max_total {
+            for (i, _) in self.steps.iter().enumerate() {
+                if chosen_idx.len() >= max_total {
+                    break;
+                }
+                if !chosen_idx.contains(&i) {
+                    chosen_idx.push(i);
+                }
+            }
+        }
+        chosen_idx
+            .into_iter()
+            .map(|i| self.steps[i].clone())
+            .collect()
+    }
+}
 
-    let mut ranked: Vec<(u64, String, String, Option<u64>)> = Vec::new();
+fn resolve_clash_entry_group(
+    mode_norm: &str,
+    proxies: &serde_json::Map<String, Value>,
+    rules_root: Option<&Value>,
+) -> Option<String> {
+    if mode_norm == "global" {
+        return Some("GLOBAL".to_string());
+    }
+    let match_target = rules_root
+        .and_then(|r| r.get("rules"))
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter().rev().find_map(|rule| {
+                let rt = rule.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if rt.eq_ignore_ascii_case("Match") {
+                    rule.get("proxy")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                } else {
+                    None
+                }
+            })
+        });
+    match_target
+        .or_else(|| proxies.contains_key("Final").then(|| "Final".to_string()))
+        .or_else(|| proxies.contains_key("Proxies").then(|| "Proxies".to_string()))
+        .or_else(|| proxies.contains_key("PROXY").then(|| "PROXY".to_string()))
+}
+
+struct TracedClashChain {
+    chain: Vec<String>,
+    /// Selector groups along the route in traversal order (outermost -> deepest): `(group, now)`.
+    selectors: Vec<(String, String)>,
+    cycle_detected: bool,
+}
+
+fn trace_clash_route_chain(
+    proxies: &serde_json::Map<String, Value>,
+    entry_group: String,
+) -> TracedClashChain {
+    let mut cur = entry_group;
+    let mut chain = Vec::new();
+    let mut seen = HashSet::new();
+    let mut selectors = Vec::new();
+
+    for _ in 0..12 {
+        if !seen.insert(cur.clone()) {
+            return TracedClashChain {
+                chain,
+                selectors,
+                cycle_detected: true,
+            };
+        }
+        chain.push(cur.clone());
+        let Some(info) = proxies.get(&cur) else {
+            break;
+        };
+        let typ = info.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let next_now = info
+            .get("now")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_default();
+        if typ.eq_ignore_ascii_case("Selector") {
+            selectors.push((cur.clone(), next_now.clone()));
+        }
+        if is_group_proxy_type(typ) && !next_now.is_empty() && next_now != cur {
+            cur = next_now;
+            continue;
+        }
+        break;
+    }
+
+    TracedClashChain {
+        chain,
+        selectors,
+        cycle_detected: false,
+    }
+}
+
+fn selector_has_alternative_relay_member(
+    proxies: &serde_json::Map<String, Value>,
+    group: &str,
+    current_selection: &str,
+    leaf_name: &str,
+) -> bool {
+    let Some(members) = proxies
+        .get(group)
+        .and_then(|g| g.get("all"))
+        .and_then(|a| a.as_array())
+    else {
+        return false;
+    };
+    members.iter().any(|m| {
+        let Some(cand) = m.as_str() else {
+            return false;
+        };
+        if cand == current_selection || cand == leaf_name || is_non_relay_proxy_name(cand) {
+            return false;
+        }
+        let (resolved_leaf, _, _) = resolve_proxy_leaf_alive_and_delay(proxies, cand);
+        resolved_leaf != leaf_name && !is_non_relay_proxy_name(&resolved_leaf)
+    })
+}
+
+fn collect_group_healthy_candidates(
+    proxies: &serde_json::Map<String, Value>,
+    selector_group: &str,
+    current_selection: &str,
+    original_leaf: &str,
+    seen_leaves: &mut HashSet<String>,
+) -> Vec<(String, Option<u64>)> {
+    let Some(members) = proxies
+        .get(selector_group)
+        .and_then(|g| g.get("all"))
+        .and_then(|a| a.as_array())
+    else {
+        return Vec::new();
+    };
+
+    let mut ranked: Vec<(u64, u8, String, String, Option<u64>)> = Vec::new();
     for m in members {
         let Some(cand) = m.as_str() else { continue };
-        if cand == original_selection || cand == original_leaf || is_non_relay_proxy_name(cand) {
+        if cand == current_selection || cand == original_leaf || is_non_relay_proxy_name(cand) {
             continue;
         }
         let (resolved_leaf, alive, delay) = resolve_proxy_leaf_alive_and_delay(proxies, cand);
@@ -771,18 +915,100 @@ pub fn collect_clash_detour_failover_plan(
             Some(d) if d > 0 => d,
             _ => 50_000,
         };
-        ranked.push((rank, cand.to_string(), resolved_leaf, delay.filter(|d| *d > 0)));
+        let is_group_penalty: u8 = proxies
+            .get(cand)
+            .and_then(|v| v.get("type"))
+            .and_then(|v| v.as_str())
+            .is_some_and(is_group_proxy_type) as u8;
+        ranked.push((
+            rank,
+            is_group_penalty,
+            cand.to_string(),
+            resolved_leaf,
+            delay.filter(|d| *d > 0),
+        ));
     }
-    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
 
-    // Deduplicate candidates that resolve to the same leaf (keep the fastest / direct entry first).
-    let mut seen_leaves: HashSet<String> = HashSet::new();
-    let mut candidates = Vec::new();
-    for (_, cand, resolved_leaf, delay) in ranked {
+    let mut out = Vec::new();
+    for (_, _, cand, resolved_leaf, delay) in ranked {
         if seen_leaves.insert(resolved_leaf) {
-            candidates.push((cand, delay));
+            out.push((cand, delay));
         }
     }
+    out
+}
+
+/// Pure, unit-testable planner that walks the entire Clash detour selector chain (deepest selector
+/// first, then escalating to parent selectors such as `TW` -> `Proxies`) and extracts all distinct
+/// healthy relay candidates sorted ascending by latency.
+pub fn collect_clash_detour_failover_plan(
+    mode: Option<&str>,
+    proxies_root: &Value,
+    rules_root: Option<&Value>,
+) -> Option<ClashFailoverPlan> {
+    let health = evaluate_clash_detour_health(mode, proxies_root, rules_root);
+    let proxies = proxies_root.get("proxies").and_then(|v| v.as_object())?;
+    let mode_norm = health.mode.as_deref().unwrap_or("rule");
+    if mode_norm == "direct" {
+        return None;
+    }
+    let entry_group = resolve_clash_entry_group(mode_norm, proxies, rules_root)?;
+    let traced = trace_clash_route_chain(proxies, entry_group);
+    if traced.cycle_detected || traced.selectors.is_empty() {
+        return None;
+    }
+    let original_leaf = health.leaf_proxy.clone().unwrap_or_default();
+
+    // Walk deepest selector -> outermost selector (e.g. TW -> Proxies -> Final).
+    let mut original_selections: Vec<(String, String)> = Vec::new();
+    let mut seen_leaves: HashSet<String> = HashSet::new();
+    let mut steps: Vec<ClashFailoverStep> = Vec::new();
+    let mut primary_group: Option<(String, String, Vec<(String, Option<u64>)>)> = None;
+
+    for (grp_name, grp_now) in traced.selectors.iter().rev() {
+        let cur_sel = if grp_now.is_empty() {
+            original_leaf.clone()
+        } else {
+            grp_now.clone()
+        };
+        original_selections.push((grp_name.clone(), cur_sel.clone()));
+        let group_cands = collect_group_healthy_candidates(
+            proxies,
+            grp_name,
+            &cur_sel,
+            &original_leaf,
+            &mut seen_leaves,
+        );
+        if !group_cands.is_empty() {
+            if primary_group.is_none() {
+                primary_group = Some((grp_name.clone(), cur_sel.clone(), group_cands.clone()));
+            }
+            for (cand, delay) in group_cands {
+                steps.push(ClashFailoverStep {
+                    selector_group: grp_name.clone(),
+                    proxy_name: cand,
+                    delay_ms: delay,
+                });
+            }
+        }
+    }
+
+    let (selector_group, original_selection, candidates) = match primary_group {
+        Some(p) => p,
+        None => {
+            let (fallback_grp, fallback_sel) = original_selections
+                .iter()
+                .find(|(g, s)| selector_has_alternative_relay_member(proxies, g, s, &original_leaf))
+                .cloned()
+                .or_else(|| original_selections.first().cloned())?;
+            (fallback_grp, fallback_sel, Vec::new())
+        }
+    };
 
     Some(ClashFailoverPlan {
         health,
@@ -790,6 +1016,8 @@ pub fn collect_clash_detour_failover_plan(
         original_selection,
         original_leaf,
         candidates,
+        steps,
+        original_selections,
     })
 }
 
@@ -827,108 +1055,49 @@ pub fn evaluate_clash_detour_health(
     }
 
     // Determine entry proxy group Clash will use for non-CN residential IP detour connections
-    let entry_group: Option<String> = if mode_norm == "global" {
-        Some("GLOBAL".to_string())
-    } else {
-        let match_target = rules_root
-            .and_then(|r| r.get("rules"))
-            .and_then(|v| v.as_array())
-            .and_then(|arr| {
-                arr.iter().rev().find_map(|rule| {
-                    let rt = rule.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    if rt.eq_ignore_ascii_case("Match") {
-                        rule.get("proxy")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string())
-                    } else {
-                        None
-                    }
-                })
-            });
-        match_target
-            .or_else(|| proxies.contains_key("Final").then(|| "Final".to_string()))
-            .or_else(|| proxies.contains_key("Proxies").then(|| "Proxies".to_string()))
-            .or_else(|| proxies.contains_key("PROXY").then(|| "PROXY".to_string()))
-    };
-
-    let Some(mut cur) = entry_group else {
+    let Some(entry_group) = resolve_clash_entry_group(mode_norm, proxies, rules_root) else {
         st.ok = true;
         return st;
     };
 
-    let mut chain = Vec::new();
-    let mut seen = HashSet::new();
-    let mut last_selector: Option<String> = None;
-
-    for _ in 0..12 {
-        if !seen.insert(cur.clone()) {
-            st.ok = false;
-            st.route_chain = Some(chain.join(" → "));
-            st.detail = Some(format!(
-                "Clash 代理组存在循环引用（{}），跳板无法转发流量。",
-                chain.join(" → ")
-            ));
-            return st;
-        }
-        chain.push(cur.clone());
-        let Some(info) = proxies.get(&cur) else {
-            break;
-        };
-        let typ = info.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if typ.eq_ignore_ascii_case("Selector") {
-            last_selector = Some(cur.clone());
-        }
-        if is_group_proxy_type(typ) {
-            if let Some(next) = info.get("now").and_then(|v| v.as_str()) {
-                if !next.is_empty() && next != cur {
-                    cur = next.to_string();
-                    continue;
-                }
-            }
-        }
-        break;
+    let traced = trace_clash_route_chain(proxies, entry_group);
+    if traced.cycle_detected {
+        st.ok = false;
+        st.route_chain = Some(traced.chain.join(" → "));
+        st.detail = Some(format!(
+            "Clash 代理组存在循环引用（{}），跳板无法转发流量。",
+            traced.chain.join(" → ")
+        ));
+        return st;
     }
-
+    let chain = traced.chain;
     let leaf_name = chain.last().cloned().unwrap_or_default();
     let leaf_info = proxies.get(&leaf_name);
     let leaf_alive = leaf_info.and_then(|v| v.get("alive")).and_then(|v| v.as_bool());
     let leaf_delay = leaf_info.and_then(proxy_last_delay_ms);
 
     st.route_chain = Some(chain.join(" → "));
-    st.selector_group = last_selector.clone();
+    st.selector_group = traced.selectors.last().map(|(g, _)| g.clone());
     st.leaf_proxy = Some(leaf_name.clone());
     st.leaf_alive = leaf_alive;
     st.leaf_delay_ms = leaf_delay;
 
-    // Pick best healthy candidate inside the selector group for 1-click failover
-    if let Some(ref grp_name) = last_selector {
-        if let Some(members) = proxies
-            .get(grp_name)
-            .and_then(|g| g.get("all"))
-            .and_then(|a| a.as_array())
-        {
-            let mut best: Option<(u64, String, Option<u64>)> = None;
-            for m in members {
-                let Some(cand) = m.as_str() else { continue };
-                if cand == leaf_name || is_non_relay_proxy_name(cand) {
-                    continue;
-                }
-                let (c_alive, c_delay) = resolve_proxy_alive_and_delay(proxies, cand);
-                if c_alive != Some(true) {
-                    continue;
-                }
-                let rank = match c_delay {
-                    Some(d) if d > 0 => d,
-                    _ => 50_000,
-                };
-                if best.as_ref().is_none_or(|(b_rank, _, _)| rank < *b_rank) {
-                    best = Some((rank, cand.to_string(), c_delay.filter(|d| *d > 0)));
-                }
-            }
-            if let Some((_, name, delay)) = best {
-                st.recommended_proxy = Some(name);
-                st.recommended_delay_ms = delay;
-            }
+    // Pick best healthy candidate across the selector chain (deepest selector first, escalating
+    // to parent selectors such as `TW` -> `Proxies` when the entire region sub-group is offline).
+    let mut seen_leaves = HashSet::new();
+    for (grp_name, grp_now) in traced.selectors.iter().rev() {
+        let cur_sel = if grp_now.is_empty() {
+            leaf_name.as_str()
+        } else {
+            grp_now.as_str()
+        };
+        let cands =
+            collect_group_healthy_candidates(proxies, grp_name, cur_sel, &leaf_name, &mut seen_leaves);
+        if let Some((name, delay)) = cands.into_iter().next() {
+            st.selector_group = Some(grp_name.clone());
+            st.recommended_proxy = Some(name);
+            st.recommended_delay_ms = delay;
+            break;
         }
     }
 
@@ -957,7 +1126,7 @@ pub fn evaluate_clash_detour_health(
             .recommended_proxy
             .as_deref()
             .map(|r| format!("（可一键切换至健康节点「{r}」）"))
-            .unwrap_or_else(|| "（请在 Clash Verge 中切换为可用节点）".to_string());
+            .unwrap_or_else(|| "（可点击「一键切换可用节点」自动测活并切换）".to_string());
         st.ok = false;
         st.detail = Some(format!(
             "Clash 跳板当前节点「{leaf_name}」已离线（路径 {}），导致启用 Clash 握手的住宅 IP 及本地 SOCKS5 全部超时 EOF！{rec_hint}",
@@ -1099,7 +1268,135 @@ fn refresh_mihomo_group_delays(ep: &MihomoEndpoint, secret: &str, group: &str) {
     let path = format!(
         "/group/{encoded_grp}/delay?timeout=3500&url=https://www.gstatic.com/generate_204"
     );
-    let _ = mihomo_request(ep, secret, "GET", &path, None, Duration::from_secs(5));
+    let _ = mihomo_request(ep, secret, "GET", &path, None, Duration::from_secs(7));
+}
+
+fn fetch_clash_match_rule_val(
+    dir: &Path,
+    ep: &MihomoEndpoint,
+    secret: &str,
+    mode_norm: &str,
+    force_fresh: bool,
+) -> Option<Value> {
+    if mode_norm == "direct" || mode_norm == "global" {
+        return None;
+    }
+    let rt_stamp = file_stamp(&dir.join("clash-verge.yaml"));
+    let mr_lock = MATCH_RULE_CACHE.get_or_init(|| Mutex::new(None));
+    let cached_target = if !force_fresh {
+        mr_lock.lock().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|(st, _)| *st == rt_stamp)
+                .map(|(_, t)| t.clone())
+        })
+    } else {
+        None
+    };
+    let target = match cached_target {
+        Some(t) => t,
+        None => {
+            let fetched = mihomo_get_json(ep, secret, "/rules").and_then(|r| {
+                r.get("rules")?
+                    .as_array()?
+                    .iter()
+                    .rev()
+                    .find_map(|rule| {
+                        let rt = rule.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        if rt.eq_ignore_ascii_case("Match") {
+                            rule.get("proxy")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                        } else {
+                            None
+                        }
+                    })
+            });
+            if let Ok(mut g) = mr_lock.lock() {
+                *g = Some((rt_stamp, fetched.clone()));
+            }
+            fetched
+        }
+    };
+    target.map(|t| json!({ "rules": [{ "type": "Match", "proxy": t }] }))
+}
+
+/// Return switchable selector groups along the active detour route (deepest -> outermost)
+/// that actually contain at least one alternative relay peer.
+fn live_switchable_selector_groups(
+    dir: &Path,
+    ep: &MihomoEndpoint,
+    secret: &str,
+    force_fresh_rules: bool,
+) -> Vec<(String, String)> {
+    let Some(proxies_root) = mihomo_get_json(ep, secret, "/proxies") else {
+        return Vec::new();
+    };
+    let Some(proxies) = proxies_root.get("proxies").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    let configs = mihomo_get_json(ep, secret, "/configs");
+    let mode_norm = configs
+        .as_ref()
+        .and_then(|c| c.get("mode"))
+        .and_then(|m| m.as_str())
+        .unwrap_or("rule")
+        .trim()
+        .to_ascii_lowercase();
+    if mode_norm == "direct" {
+        return Vec::new();
+    }
+    let rules_val = fetch_clash_match_rule_val(dir, ep, secret, &mode_norm, force_fresh_rules);
+    let Some(entry_group) = resolve_clash_entry_group(&mode_norm, proxies, rules_val.as_ref())
+    else {
+        return Vec::new();
+    };
+    let traced = trace_clash_route_chain(proxies, entry_group);
+    if traced.cycle_detected {
+        return Vec::new();
+    }
+    let leaf_name = traced.chain.last().cloned().unwrap_or_default();
+    traced
+        .selectors
+        .into_iter()
+        .rev()
+        .filter(|(grp, sel)| {
+            let cur_sel = if sel.is_empty() {
+                leaf_name.as_str()
+            } else {
+                sel.as_str()
+            };
+            selector_has_alternative_relay_member(proxies, grp, cur_sel, &leaf_name)
+        })
+        .collect()
+}
+
+/// Refresh delays across switchable selector groups from deepest to outermost (e.g. `TW` then
+/// `Proxies`). When `refresh_parent_even_if_found` is false, stops as soon as a refreshed group
+/// yields at least one freshly alive candidate; when true, refreshes up to 2 switchable levels
+/// so cross-region failover has verified delays ready.
+fn refresh_selector_chain_delays(
+    dir: &Path,
+    ep: &MihomoEndpoint,
+    secret: &str,
+    refresh_parent_even_if_found: bool,
+) -> crate::models::ClashDetourHealth {
+    let groups = live_switchable_selector_groups(dir, ep, secret, false);
+    let mut refreshed = 0usize;
+    let mut latest = inspect_clash_detour_health_opt(true);
+    for (grp, _) in groups {
+        refresh_mihomo_group_delays(ep, secret, &grp);
+        refreshed += 1;
+        latest = inspect_clash_detour_health_opt(true);
+        let found_in_this_group = latest.selector_group.as_deref() == Some(grp.as_str())
+            && latest.recommended_proxy.is_some();
+        if !refresh_parent_even_if_found && found_in_this_group {
+            break;
+        }
+        if refreshed >= 2 && latest.recommended_proxy.is_some() {
+            break;
+        }
+    }
+    latest
 }
 
 fn close_mihomo_connections_using_proxy(
@@ -1136,8 +1433,8 @@ fn close_mihomo_connections_using_proxy(
 }
 
 /// Actively force mihomo to test the currently selected detour leaf proxy (and if dead,
-/// refresh the selector group's member delays concurrently) so manual `Selector` groups
-/// never get stuck with a stale `alive: true` cache after a node drops.
+/// refresh selector groups from deepest to parent such as `TW` -> `Proxies`) so manual
+/// `Selector` groups never get stuck with a stale `alive: true` cache or dead sub-group.
 pub fn probe_clash_detour_live() -> crate::models::ClashDetourHealth {
     let initial = inspect_clash_detour_health_opt(true);
     if !initial.clash_running {
@@ -1164,19 +1461,16 @@ pub fn probe_clash_detour_live() -> crate::models::ClashDetourHealth {
 
     let after_leaf = inspect_clash_detour_health_opt(true);
     if !after_leaf.ok {
-        // Refresh the selector group so recommended_proxy is freshly verified alive right now!
-        if let Some(ref grp) = after_leaf.selector_group {
-            refresh_mihomo_group_delays(&ep, &secret, grp);
-            return inspect_clash_detour_health_opt(true);
-        }
+        return refresh_selector_chain_delays(&dir, &ep, &secret, false);
     }
     after_leaf
 }
 
-/// Probe Clash detour live and build a ranked list of healthy alternative nodes in the active
-/// selector group for immediate automatic failover. When `refresh_group_delays_if_ok` is true,
-/// group member delays are refreshed even if the current Clash leaf still answers `gstatic.com`
-/// (handles airport nodes that allow gstatic yet block/drop residential proxy handshakes).
+/// Probe Clash detour live and build a ranked multi-level list of healthy alternative nodes across
+/// the active selector chain (e.g. `TW` -> `Proxies`) for immediate automatic failover.
+/// When `refresh_group_delays_if_ok` is true, selector group delays are refreshed even if the
+/// current Clash leaf still answers `gstatic.com` (handles airport nodes that allow gstatic yet
+/// block/drop residential proxy handshakes).
 pub fn prepare_clash_detour_failover(
     refresh_group_delays_if_ok: bool,
 ) -> (crate::models::ClashDetourHealth, Option<ClashFailoverPlan>) {
@@ -1188,10 +1482,8 @@ pub fn prepare_clash_detour_failover(
     let (Some(ep), secret) = find_mihomo_endpoint_and_secret(&dir, None) else {
         return (health, None);
     };
-    if refresh_group_delays_if_ok && health.ok {
-        if let Some(ref grp) = health.selector_group {
-            refresh_mihomo_group_delays(&ep, &secret, grp);
-        }
+    if refresh_group_delays_if_ok {
+        let _ = refresh_selector_chain_delays(&dir, &ep, &secret, true);
     }
     let Some(proxies_root) = mihomo_get_json(&ep, &secret, "/proxies") else {
         return (health, None);
@@ -1202,25 +1494,7 @@ pub fn prepare_clash_detour_failover(
         .and_then(|c| c.get("mode"))
         .and_then(|m| m.as_str());
     let mode_norm = mode.unwrap_or("rule").trim().to_ascii_lowercase();
-    let rules_val = if mode_norm == "direct" || mode_norm == "global" {
-        None
-    } else {
-        mihomo_get_json(&ep, &secret, "/rules").and_then(|r| {
-            r.get("rules")?
-                .as_array()?
-                .iter()
-                .rev()
-                .find_map(|rule| {
-                    let rt = rule.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    if rt.eq_ignore_ascii_case("Match") {
-                        rule.get("proxy").and_then(|v| v.as_str()).map(str::to_string)
-                    } else {
-                        None
-                    }
-                })
-        })
-        .map(|t| json!({ "rules": [{ "type": "Match", "proxy": t }] }))
-    };
+    let rules_val = fetch_clash_match_rule_val(&dir, &ep, &secret, &mode_norm, true);
 
     let plan = collect_clash_detour_failover_plan(mode, &proxies_root, rules_val.as_ref());
     let latest_health = plan
@@ -1272,54 +1546,147 @@ pub fn select_clash_group_proxy(
     Ok(inspect_clash_detour_health_opt(true))
 }
 
-/// Switch Clash Verge's detour selector group (e.g. `Proxies`) to a healthy alive node via mihomo API.
+fn find_selector_owning_proxy(
+    dir: &Path,
+    ep: &MihomoEndpoint,
+    secret: &str,
+    target: &str,
+) -> Option<String> {
+    let proxies_root = mihomo_get_json(ep, secret, "/proxies")?;
+    let proxies = proxies_root.get("proxies").and_then(|v| v.as_object())?;
+    let configs = mihomo_get_json(ep, secret, "/configs");
+    let mode_norm = configs
+        .as_ref()
+        .and_then(|c| c.get("mode"))
+        .and_then(|m| m.as_str())
+        .unwrap_or("rule")
+        .trim()
+        .to_ascii_lowercase();
+    if mode_norm == "direct" {
+        return None;
+    }
+    let rules_val = fetch_clash_match_rule_val(dir, ep, secret, &mode_norm, false);
+    let entry_group = resolve_clash_entry_group(&mode_norm, proxies, rules_val.as_ref())?;
+    let traced = trace_clash_route_chain(proxies, entry_group);
+    if traced.cycle_detected {
+        return None;
+    }
+    for (grp, _) in traced.selectors.into_iter().rev() {
+        let contains = proxies
+            .get(&grp)
+            .and_then(|g| g.get("all"))
+            .and_then(|a| a.as_array())
+            .is_some_and(|arr| arr.iter().any(|m| m.as_str() == Some(target)));
+        if contains {
+            return Some(grp);
+        }
+    }
+    None
+}
+
+/// Switch Clash Verge's detour selector group (deepest group first, escalating to parent groups
+/// such as `TW` -> `Proxies`) to a healthy alive node via mihomo API.
 pub fn switch_clash_detour_to_healthy_node(
     preferred_proxy: Option<&str>,
 ) -> Result<ActionFeedback, String> {
-    let mut health = inspect_clash_detour_health_opt(true);
+    let health = inspect_clash_detour_health_opt(true);
     if !health.clash_running {
         return Err(health
             .detail
             .unwrap_or_else(|| "未检测到正在运行的 Clash Verge 内核".to_string()));
     }
-    if preferred_proxy.map(str::trim).filter(|s| !s.is_empty()).is_none()
-        && health.recommended_proxy.is_none()
-    {
-        health = probe_clash_detour_live();
+    if health.mode.as_deref() == Some("direct") {
+        return Err(health.detail.unwrap_or_else(|| {
+            "Clash 当前处于 Direct（直连）模式，请先在 Clash Verge 切回「规则 (Rule)」模式。"
+                .to_string()
+        }));
     }
-    let group = health
-        .selector_group
-        .clone()
-        .ok_or_else(|| "未能识别 Clash 可切换代理组，请在 Clash Verge 中手动切换可用节点。".to_string())?;
-    let target = preferred_proxy
+
+    let old_leaf = health.leaf_proxy.clone().unwrap_or_default();
+    let pref = preferred_proxy
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| health.recommended_proxy.clone())
-        .ok_or_else(|| {
-            format!(
-                "Clash 代理组「{group}」中暂未找到已测活的可用节点，请先在 Clash Verge 中执行延迟测试或更新订阅。"
-            )
-        })?;
+        .filter(|s| !s.is_empty() && *s != old_leaf.as_str());
 
-    let after = select_clash_group_proxy(&group, &target, health.leaf_proxy.as_deref())?;
-    if !after.ok {
-        return Err(after
-            .detail
-            .unwrap_or_else(|| format!("已切换为「{target}」，但跳板健康校验仍未通过")));
+    if let Some(target) = pref {
+        let dir = clash_verge_dir();
+        let owning_group = find_mihomo_endpoint_and_secret(&dir, None)
+            .0
+            .and_then(|ep| {
+                let (_, secret) = find_mihomo_endpoint_and_secret(&dir, None);
+                find_selector_owning_proxy(&dir, &ep, &secret, target)
+            })
+            .or_else(|| health.selector_group.clone());
+        if let Some(group) = owning_group {
+            if let Ok(after) = select_clash_group_proxy(&group, target, Some(&old_leaf)) {
+                if after.ok {
+                    return Ok(ActionFeedback {
+                        ok: true,
+                        message: format!("已将 Clash 跳板切换至健康节点「{target}」"),
+                        detail: Some(format!(
+                            "代理组 {}：{} → {}（当前路径：{}）",
+                            group,
+                            if old_leaf.is_empty() { "原节点" } else { &old_leaf },
+                            target,
+                            after.route_chain.as_deref().unwrap_or(target),
+                        )),
+                    });
+                }
+            }
+        }
     }
 
-    Ok(ActionFeedback {
-        ok: true,
-        message: format!("已将 Clash 跳板切换至健康节点「{target}」"),
-        detail: Some(format!(
-            "代理组 {}：{} → {}（当前路径：{}）",
-            group,
-            health.leaf_proxy.as_deref().unwrap_or("原节点"),
-            target,
-            after.route_chain.as_deref().unwrap_or(&target),
-        )),
-    })
+    // Live multi-level probe across the selector chain (e.g. `TW` -> `Proxies`) and pick the
+    // fastest verified healthy node.
+    let (live_health, plan_opt) = prepare_clash_detour_failover(true);
+    let plan = plan_opt.ok_or_else(|| {
+        live_health.detail.unwrap_or_else(|| {
+            "未能识别 Clash 可切换代理组，请在 Clash Verge 中手动切换可用节点。".to_string()
+        })
+    })?;
+    let plan_old_leaf = if plan.original_leaf.is_empty() {
+        plan.original_selection.clone()
+    } else {
+        plan.original_leaf.clone()
+    };
+
+    for step in plan.pick_steps_for_failover(5, 2) {
+        if let Ok(after) = select_clash_group_proxy(
+            &step.selector_group,
+            &step.proxy_name,
+            Some(&plan_old_leaf),
+        ) {
+            if after.ok {
+                let lat = step
+                    .delay_ms
+                    .filter(|&d| d > 0)
+                    .map(|d| format!("（{d}ms）"))
+                    .unwrap_or_default();
+                return Ok(ActionFeedback {
+                    ok: true,
+                    message: format!("已将 Clash 跳板切换至健康节点「{}」{}", step.proxy_name, lat),
+                    detail: Some(format!(
+                        "代理组 {}：{} → {}（当前路径：{}）",
+                        step.selector_group,
+                        if plan_old_leaf.is_empty() {
+                            "原节点"
+                        } else {
+                            &plan_old_leaf
+                        },
+                        step.proxy_name,
+                        after.route_chain.as_deref().unwrap_or(&step.proxy_name),
+                    )),
+                });
+            }
+        }
+    }
+
+    Err(format!(
+        "已检测 Clash 代理链（{}），暂未找到可用节点，请检查 Clash 订阅是否过期或更新订阅后重试。",
+        live_health
+            .route_chain
+            .as_deref()
+            .unwrap_or(&plan.selector_group)
+    ))
 }
 
 // ============================================================================
@@ -4172,6 +4539,136 @@ delete: []
         assert_eq!(
             plan.candidates,
             vec![("JP-01".to_string(), Some(82)), ("SG-02".to_string(), Some(140))]
+        );
+    }
+
+    #[test]
+    fn nested_dead_region_selector_escalates_to_parent_proxies_group() {
+        // Real-world nested Clash hierarchy: Final -> Proxies -> TW -> Taiwan-06,
+        // where EVERY node in the TW region sub-group is offline while parent `Proxies`
+        // has healthy nodes in other regions (NL, JP) as well as non-relay entries.
+        let proxies = json!({
+            "proxies": {
+                "Final": { "type": "Selector", "now": "Proxies", "all": ["Proxies", "DIRECT"] },
+                "Proxies": {
+                    "type": "Selector",
+                    "now": "TW",
+                    "all": [
+                        "Antigravity-IP-082",
+                        "Traffic: 0 GB / 200 GB",
+                        "TW",
+                        "JP",
+                        "🇨🇳 Taiwan | 06",
+                        "🇯🇵 Japan | 01",
+                        "🇳🇱 Netherlands | 02"
+                    ]
+                },
+                "TW": {
+                    "type": "Selector",
+                    "now": "🇨🇳 Taiwan | 06",
+                    "all": ["🇨🇳 Taiwan | 01", "🇨🇳 Taiwan | 06"]
+                },
+                "JP": {
+                    "type": "Selector",
+                    "now": "🇯🇵 Japan | 01",
+                    "all": ["🇯🇵 Japan | 01"]
+                },
+                "Antigravity-IP-082": { "type": "VMess", "alive": true, "history": [{"delay": 10}] },
+                "Traffic: 0 GB / 200 GB": { "type": "Trojan", "alive": true, "history": [{"delay": 5}] },
+                "🇨🇳 Taiwan | 01": { "type": "Trojan", "alive": false, "history": [{"delay": 0}] },
+                "🇨🇳 Taiwan | 06": { "type": "Trojan", "alive": false, "history": [{"delay": 0}] },
+                "🇯🇵 Japan | 01": { "type": "Trojan", "alive": true, "history": [{"delay": 76}] },
+                "🇳🇱 Netherlands | 02": { "type": "Trojan", "alive": true, "history": [{"delay": 182}] }
+            }
+        });
+        let rules = json!({
+            "rules": [{ "type": "Match", "payload": "", "proxy": "Final" }]
+        });
+
+        let st = evaluate_clash_detour_health(Some("rule"), &proxies, Some(&rules));
+        assert!(!st.ok);
+        assert_eq!(
+            st.route_chain.as_deref(),
+            Some("Final → Proxies → TW → 🇨🇳 Taiwan | 06")
+        );
+        assert_eq!(st.selector_group.as_deref(), Some("Proxies"));
+        assert_eq!(st.recommended_proxy.as_deref(), Some("🇯🇵 Japan | 01"));
+        assert_eq!(st.recommended_delay_ms, Some(76));
+
+        let plan = collect_clash_detour_failover_plan(Some("rule"), &proxies, Some(&rules))
+            .expect("must escalate to parent Proxies selector when TW is completely dead");
+        assert_eq!(plan.selector_group, "Proxies");
+        assert_eq!(plan.original_selection, "TW");
+        assert_eq!(plan.original_leaf, "🇨🇳 Taiwan | 06");
+        // Direct leaf `🇯🇵 Japan | 01` beats alias group `JP` (same leaf, deduplicated).
+        assert_eq!(
+            plan.candidates,
+            vec![
+                ("🇯🇵 Japan | 01".to_string(), Some(76)),
+                ("🇳🇱 Netherlands | 02".to_string(), Some(182)),
+            ]
+        );
+        assert_eq!(plan.steps.len(), 2);
+        assert_eq!(plan.steps[0].selector_group, "Proxies");
+        assert_eq!(plan.steps[0].proxy_name, "🇯🇵 Japan | 01");
+    }
+
+    #[test]
+    fn nested_selector_pick_steps_tries_same_region_then_escalates_to_parent() {
+        let proxies = json!({
+            "proxies": {
+                "Final": { "type": "Selector", "now": "Proxies", "all": ["Proxies", "DIRECT"] },
+                "Proxies": {
+                    "type": "Selector",
+                    "now": "TW",
+                    "all": ["TW", "🇯🇵 Japan | 01", "🇸🇬 Singapore | 01", "🇳🇱 Netherlands | 02"]
+                },
+                "TW": {
+                    "type": "Selector",
+                    "now": "🇨🇳 Taiwan | 06",
+                    "all": ["🇨🇳 Taiwan | 01", "🇨🇳 Taiwan | 02", "🇨🇳 Taiwan | 03", "🇨🇳 Taiwan | 06"]
+                },
+                "🇨🇳 Taiwan | 01": { "type": "Trojan", "alive": true, "history": [{"delay": 40}] },
+                "🇨🇳 Taiwan | 02": { "type": "Trojan", "alive": true, "history": [{"delay": 50}] },
+                "🇨🇳 Taiwan | 03": { "type": "Trojan", "alive": true, "history": [{"delay": 60}] },
+                "🇨🇳 Taiwan | 06": { "type": "Trojan", "alive": true, "history": [{"delay": 45}] },
+                "🇯🇵 Japan | 01": { "type": "Trojan", "alive": true, "history": [{"delay": 75}] },
+                "🇸🇬 Singapore | 01": { "type": "Trojan", "alive": true, "history": [{"delay": 95}] },
+                "🇳🇱 Netherlands | 02": { "type": "Trojan", "alive": true, "history": [{"delay": 190}] }
+            }
+        });
+        let rules = json!({
+            "rules": [{ "type": "Match", "payload": "", "proxy": "Final" }]
+        });
+
+        let plan = collect_clash_detour_failover_plan(Some("rule"), &proxies, Some(&rules))
+            .expect("should build multi-level plan");
+        assert_eq!(plan.selector_group, "TW");
+        let picked = plan.pick_steps_for_failover(4, 2);
+        assert_eq!(
+            picked,
+            vec![
+                ClashFailoverStep {
+                    selector_group: "TW".to_string(),
+                    proxy_name: "🇨🇳 Taiwan | 01".to_string(),
+                    delay_ms: Some(40),
+                },
+                ClashFailoverStep {
+                    selector_group: "TW".to_string(),
+                    proxy_name: "🇨🇳 Taiwan | 02".to_string(),
+                    delay_ms: Some(50),
+                },
+                ClashFailoverStep {
+                    selector_group: "Proxies".to_string(),
+                    proxy_name: "🇯🇵 Japan | 01".to_string(),
+                    delay_ms: Some(75),
+                },
+                ClashFailoverStep {
+                    selector_group: "Proxies".to_string(),
+                    proxy_name: "🇸🇬 Singapore | 01".to_string(),
+                    delay_ms: Some(95),
+                },
+            ]
         );
     }
 }
