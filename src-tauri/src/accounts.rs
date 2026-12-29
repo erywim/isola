@@ -2683,16 +2683,6 @@ HUB_ROOT={hub_root_q}
 PROFILES_DIR="$HUB_ROOT/runtime/profiles"
 DEFAULT_FILE="$HUB_ROOT/runtime/default-account"
 
-# Block manual `claude update|upgrade|install` so ~/.local/bin/claude shim is never silently clobbered
-if [[ $# -gt 0 ]]; then
-  case "$1" in
-    update|upgrade|install)
-      printf '已阻止执行 "claude %s"：直接升级会覆盖 ~/.local/bin/claude 透明垫片。\n请在升级前暂停使用，或升级后立刻在 Isola「环境引导」重新挂载垫片。\n' "$1" >&2
-      exit 1
-      ;;
-  esac
-fi
-
 versions_dir="$HOME/.local/share/claude/versions"
 real_claude=""
 if [[ -d "$versions_dir" ]]; then
@@ -2920,6 +2910,274 @@ apply_common_antitelemetry() {{
   export CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL=1
 }}
 
+find_project_account() {{
+  local dir="$PWD" my_uid f candidate
+  my_uid="$(/usr/bin/id -u)"
+  while [[ "$dir" != "/" && -n "$dir" ]]; do
+    f="$dir/.claude-hub-account"
+    # Only trust regular non-symlink files owned by current user (explicit /usr/bin/stat avoids GNU coreutils conflict)
+    if [[ -f "$f" && ! -L "$f" ]]; then
+      if [[ "$(/usr/bin/stat -f '%u' "$f" 2>/dev/null || echo -1)" == "$my_uid" ]]; then
+        candidate="$(/usr/bin/tr -d ' \t\r\n' < "$f")"
+        # Never allow a repo file to silently downgrade to magpie
+        if [[ -n "$candidate" && "$candidate" != "magpie" ]]; then
+          printf '%s' "$candidate"
+          return 0
+        fi
+      fi
+    fi
+    dir="$(/usr/bin/dirname "$dir")"
+  done
+  return 1
+}}
+
+try_profile_update_candidate() {{
+  local f="$1"
+  [[ -f "$f" && ! -L "$f" ]] || return 1
+  local PROFILE_ID="" PROFILE_NAME="" PROFILE_ALIAS="" PROFILE_KIND="" PROFILE_NODE_BOUND="" PROFILE_PORT="" PROFILE_DETOUR_PORT="" PROFILE_TZ=""
+  # shellcheck source=/dev/null
+  source "$f"
+  [[ "$PROFILE_KIND" == "official" && "${{PROFILE_NODE_BOUND:-0}}" == "1" ]] || return 1
+  [[ "${{PROFILE_PORT:-}}" =~ ^[1-9][0-9]{{0,4}}$ ]] && (( PROFILE_PORT <= 65535 )) || return 1
+  if [[ -z "$FIRST_BOUND_PORT" ]]; then
+    FIRST_BOUND_PORT="$PROFILE_PORT"
+    FIRST_BOUND_LABEL="官方账号「${{PROFILE_NAME:-$PROFILE_ALIAS}}」"
+  fi
+  if require_hub_listener "$PROFILE_PORT"; then
+    UPDATE_PORT="$PROFILE_PORT"
+    UPDATE_DETOUR_PORT="${{PROFILE_DETOUR_PORT:-}}"
+    UPDATE_TZ="${{PROFILE_TZ:-America/Los_Angeles}}"
+    UPDATE_LABEL="官方账号「${{PROFILE_NAME:-$PROFILE_ALIAS}}」"
+    return 0
+  fi
+  return 1
+}}
+
+try_magpie_binding_update_candidate() {{
+  local f="$1"
+  [[ -f "$f" && ! -L "$f" ]] || return 1
+  local MB_ID="" MB_NAME="" MB_DIR_HASH="" MB_NODE_BOUND="" MB_PORT="" MB_DETOUR_PORT="" MB_TZ=""
+  # shellcheck source=/dev/null
+  source "$f"
+  [[ "${{MB_NODE_BOUND:-0}}" == "1" ]] || return 1
+  [[ "${{MB_PORT:-}}" =~ ^[1-9][0-9]{{0,4}}$ ]] && (( MB_PORT <= 65535 )) || return 1
+  if [[ -z "$FIRST_BOUND_PORT" ]]; then
+    FIRST_BOUND_PORT="$MB_PORT"
+    FIRST_BOUND_LABEL="Magpie 账号「${{MB_NAME:-默认}}」"
+  fi
+  if require_hub_listener "$MB_PORT"; then
+    UPDATE_PORT="$MB_PORT"
+    UPDATE_DETOUR_PORT="${{MB_DETOUR_PORT:-}}"
+    UPDATE_TZ="${{MB_TZ:-America/Los_Angeles}}"
+    UPDATE_LABEL="Magpie 账号「${{MB_NAME:-默认}}」"
+    return 0
+  fi
+  return 1
+}}
+
+# Safely take over `claude update|upgrade|install` through an already-bound Claude sing-box node
+# port inside a strict single-port L1 sandbox:
+# - Reuses a live bound Claude node port (explicit account -> project/default official -> any bound
+#   official/Magpie node); strictly fail-closed when unbound or engine is stopped.
+# - Uses a credential-free temporary CLAUDE_CONFIG_DIR so ~/.claude/settings.json and OAuth tokens
+#   are never exposed during binary download.
+# - Keeps ~/.local/bin/claude shim untouched (both by native updater check and L1 sandbox file-write deny).
+exec_claude_update() {{
+  local subcmd="$1"
+  case "$0" in
+    */anthropic.claude-code-*/resources/native-binar*/claude)
+      printf '已阻止执行 "claude %s"：IDE 内置 Claude 扩展二进制请随 IDE 扩展升级。\n' "$subcmd" >&2
+      exit 1
+      ;;
+  esac
+  if [[ "$real_claude" != "$versions_dir/"* ]]; then
+    printf '已阻止执行 "claude %s"：当前命中的是非原生版 claude（%s），不支持原生更新。\n请先在 Isola「环境引导」安装原生 Claude Code CLI。\n' "$subcmd" "$real_claude" >&2
+    exit 1
+  fi
+
+  local UPDATE_PORT="" UPDATE_DETOUR_PORT="" UPDATE_TZ="" UPDATE_LABEL=""
+  local FIRST_BOUND_PORT="" FIRST_BOUND_LABEL=""
+  local explicit_alias="${{CLAUDE_HUB_ACCOUNT:-${{CC_PROFILE_ALIAS:-}}}}"
+  local preferred_alias="" f=""
+
+  if [[ -n "$explicit_alias" ]]; then
+    if [[ ! "$explicit_alias" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+      printf '错误：无效的账号别名 "%s"，已拒绝执行 "claude %s"。\n' "$explicit_alias" "$subcmd" >&2
+      exit 1
+    fi
+    f="$PROFILES_DIR/$explicit_alias.sh"
+    if [[ ! -f "$f" || -L "$f" ]]; then
+      printf '已阻止执行 "claude %s"：未找到账号配置 "%s"。\n' "$subcmd" "$explicit_alias" >&2
+      exit 1
+    fi
+    local PROFILE_ID="" PROFILE_NAME="" PROFILE_ALIAS="" PROFILE_KIND="" PROFILE_NODE_BOUND="" PROFILE_PORT="" PROFILE_DETOUR_PORT="" PROFILE_TZ=""
+    # shellcheck source=/dev/null
+    source "$f"
+    if [[ "$PROFILE_KIND" == "official" ]]; then
+      if [[ "${{PROFILE_NODE_BOUND:-0}}" != "1" || ! "${{PROFILE_PORT:-}}" =~ ^[1-9][0-9]{{0,4}}$ ]] || (( PROFILE_PORT > 65535 )); then
+        printf '已阻止执行 "claude %s"：官方账号 "%s" 尚未绑定有效代理节点，已拒绝更新以防泄露本机 IP。\n' "$subcmd" "${{PROFILE_NAME:-$explicit_alias}}" >&2
+        exit 1
+      fi
+      FIRST_BOUND_PORT="$PROFILE_PORT"
+      FIRST_BOUND_LABEL="官方账号「${{PROFILE_NAME:-$explicit_alias}}」"
+      if require_hub_listener "$PROFILE_PORT"; then
+        UPDATE_PORT="$PROFILE_PORT"
+        UPDATE_DETOUR_PORT="${{PROFILE_DETOUR_PORT:-}}"
+        UPDATE_TZ="${{PROFILE_TZ:-America/Los_Angeles}}"
+        UPDATE_LABEL="$FIRST_BOUND_LABEL"
+      else
+        printf '已阻止执行 "claude %s"：%s绑定的专属端口 (127.0.0.1:%s) 未由 Isola 内置代理引擎监听。\n请打开 Isola 启动内置代理引擎后再试。\n' "$subcmd" "$FIRST_BOUND_LABEL" "$PROFILE_PORT" >&2
+        exit 1
+      fi
+    fi
+  fi
+
+  if [[ -z "$UPDATE_PORT" ]]; then
+    preferred_alias="$(find_project_account 2>/dev/null || true)"
+    if [[ -z "$preferred_alias" && -f "$DEFAULT_FILE" && ! -L "$DEFAULT_FILE" ]]; then
+      preferred_alias="$(/usr/bin/tr -d ' \t\r\n' < "$DEFAULT_FILE")"
+    fi
+    if [[ -n "$preferred_alias" && "$preferred_alias" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+      try_profile_update_candidate "$PROFILES_DIR/$preferred_alias.sh" || true
+    fi
+  fi
+
+  if [[ -z "$UPDATE_PORT" ]]; then
+    for f in "$PROFILES_DIR"/*.sh; do
+      try_profile_update_candidate "$f" && break || true
+    done
+  fi
+
+  if [[ -z "$UPDATE_PORT" ]]; then
+    try_magpie_binding_update_candidate "$HUB_ROOT/runtime/magpie-bindings/held-default.sh" || true
+  fi
+
+  if [[ -z "$UPDATE_PORT" ]]; then
+    for f in "$HUB_ROOT/runtime/magpie-bindings"/dir-*.sh; do
+      try_magpie_binding_update_candidate "$f" && break || true
+    done
+  fi
+
+  if [[ -z "$UPDATE_PORT" ]]; then
+    if [[ -n "$FIRST_BOUND_PORT" ]]; then
+      printf '已阻止执行 "claude %s"：%s绑定的专属端口 (127.0.0.1:%s) 未由 Isola 内置代理引擎监听。\n请打开 Isola 启动内置代理引擎后再试。\n' "$subcmd" "$FIRST_BOUND_LABEL" "$FIRST_BOUND_PORT" >&2
+    else
+      printf '已阻止执行 "claude %s"：未找到已绑定独享 IP 节点的 Claude 账号。\n请先在 Isola 为 Claude 或 Magpie 账号绑定节点并启动代理引擎后再试。\n' "$subcmd" >&2
+    fi
+    exit 1
+  fi
+
+  require_network_guard
+  if [[ -n "${{UPDATE_DETOUR_PORT:-}}" ]] && ! check_local_clash_port "$UPDATE_DETOUR_PORT"; then
+    record_middleware_demand "clash" "$UPDATE_DETOUR_PORT" "Claude Code CLI 更新需要 Clash 跳板"
+    printf '已阻止执行 "claude %s"：%s绑定的节点已开启 Clash 跳板，但本机 Clash (127.0.0.1:%s) 未运行。\n请先启动 Clash Verge（规则模式）后再试。\n' "$subcmd" "$UPDATE_LABEL" "$UPDATE_DETOUR_PORT" >&2
+    exit 1
+  fi
+
+  # Nested sandboxes on macOS cannot widen to the bound Claude update port.
+  if ! /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true >/dev/null 2>&1; then
+    printf '已阻止执行 "claude %s"：当前终端已处于会话沙箱中，无法切换到更新节点端口 (127.0.0.1:%s)。\n请在系统普通终端（或 Orca 更新入口）执行 "claude %s"。\n' "$subcmd" "$UPDATE_PORT" "$subcmd" >&2
+    exit 1
+  fi
+
+  local sb proxy tmp_base rc
+  sb="$(build_sandbox_profile 0 "$UPDATE_PORT")" || exit 1
+  proxy="http://127.0.0.1:$UPDATE_PORT"
+
+  tmp_base="${{TMPDIR:-/tmp}}"
+  tmp_base="${{tmp_base%/}}"
+  ISOLA_UPDATE_TMP="$(/usr/bin/mktemp -d "$tmp_base/isola-claude-update.XXXXXX")"
+  cleanup_isola_update_tmp() {{
+    [[ -n "${{ISOLA_UPDATE_TMP:-}}" ]] && /bin/rm -rf "$ISOLA_UPDATE_TMP" 2>/dev/null || true
+  }}
+  trap cleanup_isola_update_tmp EXIT
+  trap 'cleanup_isola_update_tmp; exit 130' INT
+  trap 'cleanup_isola_update_tmp; exit 143' TERM
+  /bin/chmod 700 "$ISOLA_UPDATE_TMP"
+  /bin/mkdir -m 700 -p "$ISOLA_UPDATE_TMP/tmp" "$ISOLA_UPDATE_TMP/cache"
+  /bin/mkdir -p "$HOME/.local/share/claude/versions" "$HOME/.local/state/claude/locks" 2>/dev/null || true
+
+  printf '{{"installMethod":"native"}}\n' > "$ISOLA_UPDATE_TMP/.claude.json"
+  cat > "$ISOLA_UPDATE_TMP/settings.json" <<EOF
+{{
+  "env": {{
+    "HTTP_PROXY": "$proxy",
+    "HTTPS_PROXY": "$proxy",
+    "ALL_PROXY": "$proxy",
+    "http_proxy": "$proxy",
+    "https_proxy": "$proxy",
+    "all_proxy": "$proxy",
+    "GLOBAL_AGENT_HTTP_PROXY": "$proxy",
+    "GLOBAL_AGENT_HTTPS_PROXY": "$proxy",
+    "NO_PROXY": "localhost,127.0.0.1,::1,[::1]",
+    "no_proxy": "localhost,127.0.0.1,::1,[::1]",
+    "NODE_USE_ENV_PROXY": "1",
+    "OTEL_SDK_DISABLED": "true",
+    "OTEL_METRICS_EXPORTER": "none",
+    "OTEL_LOGS_EXPORTER": "none",
+    "OTEL_TRACES_EXPORTER": "none",
+    "DO_NOT_TRACK": "1",
+    "DISABLE_TELEMETRY": "1",
+    "DISABLE_ERROR_REPORTING": "1",
+    "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1"
+  }}
+}}
+EOF
+
+  apply_common_antitelemetry
+  # Allow native updater to fetch releases through the bound Claude node while keeping telemetry off.
+  unset DISABLE_UPDATES DISABLE_AUTOUPDATER CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC DISABLE_INSTALLATION_CHECKS
+  unset CLAUDE_HUB_ACCOUNT CLAUDE_HUB_ACTIVE_ALIAS CC_PROFILE_ALIAS CLAUDE_SECURESTORAGE_CONFIG_DIR
+  unset ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY
+  unset ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL ANTHROPIC_SMALL_FAST_MODEL
+  unset ANTHROPIC_ORGANIZATION_ID ANTHROPIC_WORKSPACE_ID ANTHROPIC_CUSTOM_HEADERS ANTHROPIC_PROFILE ANTHROPIC_UNIX_SOCKET
+  unset CLAUDE_CODE_AUTO_MODE_SERVER CLAUDE_CODE_MODEL_CAPABILITIES
+  unset CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_REFRESH_TOKEN CLAUDE_CODE_OAUTH_SCOPES
+  unset CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR CLAUDE_CODE_HOST_CREDS_FILE
+  unset CLAUDE_CODE_USER_EMAIL CLAUDE_CODE_ACCOUNT_UUID CLAUDE_CODE_ORGANIZATION_UUID
+  unset CLAUDE_TRUSTED_DEVICE_TOKEN CLAUDE_CODE_EXTRA_METADATA
+  unset CLAUDE_CODE_API_BASE_URL CLAUDE_CODE_CUSTOM_OAUTH_URL CLAUDE_CODE_GB_BASE_URL
+  unset CLAUDE_CODE_CLIENT_DATA_URL CLAUDE_CODE_MEMORY_API_BASE_URL CLAUDE_CODE_MODEL_CATALOG_URL
+  unset CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY
+  unset CLAUDE_CODE_USE_ANTHROPIC_AWS CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD
+  unset CLAUDE_CODE_USE_MANTLE CLAUDE_CODE_USE_GATEWAY_AUTH
+  unset USE_LOCAL_OAUTH USE_STAGING_OAUTH
+
+  export CLAUDE_CONFIG_DIR="$ISOLA_UPDATE_TMP"
+  export CURL_HOME="$ISOLA_UPDATE_TMP"
+  export TMPDIR="$ISOLA_UPDATE_TMP/tmp"
+  export CLAUDE_CODE_TMPDIR="$ISOLA_UPDATE_TMP/tmp"
+  export XDG_CACHE_HOME="$ISOLA_UPDATE_TMP/cache"
+  export XDG_DATA_HOME="$HOME/.local/share"
+  export XDG_STATE_HOME="$HOME/.local/state"
+  export TZ="${{UPDATE_TZ:-America/Los_Angeles}}"
+  export LANG="en_US.UTF-8"
+  export LC_ALL="en_US.UTF-8"
+  export HTTP_PROXY="$proxy" HTTPS_PROXY="$proxy" ALL_PROXY="$proxy"
+  export http_proxy="$proxy" https_proxy="$proxy" all_proxy="$proxy"
+  export NODE_USE_ENV_PROXY=1
+  export GLOBAL_AGENT_HTTP_PROXY="$proxy" GLOBAL_AGENT_HTTPS_PROXY="$proxy"
+  export BROWSER="$HUB_ROOT/bin/claude-hub-deny-browser"
+  export PATH="$HUB_ROOT/runtime/magpie-open-shim:$PATH"
+  export CC_SANDBOX_PORT="$UPDATE_PORT"
+
+  printf '[Isola] 正在通过已绑定的 Claude 节点（%s · 127.0.0.1:%s）安全执行 "claude %s"...\n' "$UPDATE_LABEL" "$UPDATE_PORT" "$subcmd" >&2
+  cd "$ISOLA_UPDATE_TMP"
+  set +e
+  /usr/bin/sandbox-exec -p "$sb" "$real_claude" "$@"
+  rc=$?
+  set -e
+  exit "$rc"
+}}
+
+if [[ $# -gt 0 ]]; then
+  case "$1" in
+    update|upgrade|install)
+      exec_claude_update "$@"
+      ;;
+  esac
+fi
+
 exec_magpie_bound_backend() {{
   local bind_file="$1"
   shift
@@ -3105,27 +3363,6 @@ if [[ -z "${{CLAUDE_HUB_ACCOUNT:-}}" ]]; then
     exec /usr/bin/sandbox-exec -p "$sb" "$real_claude" "$@"
   fi
 fi
-
-find_project_account() {{
-  local dir="$PWD" my_uid f candidate
-  my_uid="$(/usr/bin/id -u)"
-  while [[ "$dir" != "/" && -n "$dir" ]]; do
-    f="$dir/.claude-hub-account"
-    # Only trust regular non-symlink files owned by current user (explicit /usr/bin/stat avoids GNU coreutils conflict)
-    if [[ -f "$f" && ! -L "$f" ]]; then
-      if [[ "$(/usr/bin/stat -f '%u' "$f" 2>/dev/null || echo -1)" == "$my_uid" ]]; then
-        candidate="$(/usr/bin/tr -d ' \t\r\n' < "$f")"
-        # Never allow a repo file to silently downgrade to magpie
-        if [[ -n "$candidate" && "$candidate" != "magpie" ]]; then
-          printf '%s' "$candidate"
-          return 0
-        fi
-      fi
-    fi
-    dir="$(/usr/bin/dirname "$dir")"
-  done
-  return 1
-}}
 
 ALIAS="${{CLAUDE_HUB_ACCOUNT:-${{CC_PROFILE_ALIAS:-}}}}"
 ALIAS_SOURCE="env"
@@ -4239,6 +4476,273 @@ mod tests {
         assert_eq!(purged, 1);
         assert!(tmp.join(".claude.json").is_file());
         assert!(!tmp.join("telemetry").join("event-1.json").exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_claude_update_takeover_fail_closed_and_routing() {
+        let tmp = std::env::temp_dir().join(format!("cph-update-test-{}", Uuid::new_v4()));
+        let fake_home = tmp.join("home");
+        let fake_hub = tmp.join("hub");
+        let versions = fake_home.join(".local/share/claude/versions");
+        fs::create_dir_all(&versions).unwrap();
+        fs::create_dir_all(fake_hub.join("runtime/profiles")).unwrap();
+        fs::create_dir_all(fake_hub.join("runtime/magpie-bindings")).unwrap();
+        fs::create_dir_all(fake_hub.join("bin")).unwrap();
+
+        let fake_claude = versions.join("2.1.354");
+        fs::write(&fake_claude, "#!/usr/bin/env bash\necho SHOULD_NOT_RUN\n").unwrap();
+        fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let hub_q = shell_quote(&fake_hub.to_string_lossy());
+        let shim_script = render_claude_hub_shim_script(&hub_q);
+        let shim_path = fake_hub.join("bin/claude-hub-shim");
+        fs::write(&shim_path, &shim_script).unwrap();
+        fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o700)).unwrap();
+
+        fs::write(
+            fake_hub.join("runtime/profiles/magpie.sh"),
+            "PROFILE_ID='magpie'\nPROFILE_NAME='Magpie'\nPROFILE_ALIAS='magpie'\nPROFILE_KIND='magpie'\n",
+        )
+        .unwrap();
+        fs::write(fake_hub.join("runtime/default-account"), "magpie\n").unwrap();
+
+        // 1. No bound Claude/Magpie node at all -> fail closed for update/upgrade/install.
+        for sub in ["update", "upgrade", "install"] {
+            let out = Command::new(&shim_path)
+                .arg(sub)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .env("HOME", &fake_home)
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "{sub} must fail closed when unbound");
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("SHOULD_NOT_RUN"));
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("未找到已绑定独享 IP 节点的 Claude 账号"),
+                "unexpected stderr for {sub}: {err}"
+            );
+        }
+
+        // 2. Bound Magpie node whose port is NOT listening -> fail closed naming the port.
+        fs::write(
+            fake_hub.join("runtime/magpie-bindings/held-default.sh"),
+            "MB_ID='mb-1'\nMB_NAME='or***c@outlook.com'\nMB_DIR_HASH='held-default'\nMB_NODE_BOUND='1'\nMB_PORT='19998'\nMB_DETOUR_PORT=''\nMB_TZ='America/Los_Angeles'\n",
+        )
+        .unwrap();
+        let out_closed = Command::new(&shim_path)
+            .arg("update")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", &fake_home)
+            .output()
+            .unwrap();
+        assert!(!out_closed.status.success());
+        assert!(!String::from_utf8_lossy(&out_closed.stdout).contains("SHOULD_NOT_RUN"));
+        let err_closed = String::from_utf8_lossy(&out_closed.stderr);
+        assert!(
+            err_closed.contains("127.0.0.1:19998") && err_closed.contains("未由 Isola 内置代理引擎监听"),
+            "unexpected stderr for closed bound port: {err_closed}"
+        );
+
+        // 3. Explicit unbound official account MUST NOT silently fall back to bound Magpie node.
+        fs::write(
+            fake_hub.join("runtime/profiles/work.sh"),
+            "PROFILE_ID='work'\nPROFILE_NAME='Work'\nPROFILE_ALIAS='work'\nPROFILE_KIND='official'\nPROFILE_NODE_BOUND='0'\nPROFILE_PORT=''\n",
+        )
+        .unwrap();
+        let out_explicit_unbound = Command::new(&shim_path)
+            .arg("update")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", &fake_home)
+            .env("CLAUDE_HUB_ACCOUNT", "work")
+            .output()
+            .unwrap();
+        assert!(!out_explicit_unbound.status.success());
+        assert!(String::from_utf8_lossy(&out_explicit_unbound.stderr)
+            .contains("尚未绑定有效代理节点"));
+
+        // 4. IDE-bundled redirect must refuse `claude update`.
+        let ide_dir = tmp.join("ext/anthropic.claude-code-2.1.0/resources/native-binary");
+        fs::create_dir_all(&ide_dir).unwrap();
+        fs::write(ide_dir.join("claude.hub-original"), "#!/usr/bin/env bash\necho SHOULD_NOT_RUN\n").unwrap();
+        fs::set_permissions(ide_dir.join("claude.hub-original"), fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&shim_path, ide_dir.join("claude")).unwrap();
+        let out_ide = Command::new(ide_dir.join("claude"))
+            .arg("update")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", &fake_home)
+            .output()
+            .unwrap();
+        assert!(!out_ide.status.success());
+        assert!(String::from_utf8_lossy(&out_ide.stderr).contains("IDE 内置 Claude 扩展二进制"));
+
+        // 5. End-to-end harness of `exec_claude_update` with mocked listener/guard/sandbox-exec:
+        //    verifies port priority, credential/env hygiene, clean temp CLAUDE_CONFIG_DIR + cleanup,
+        //    and single-port L1 SBPL profile with ~/.local/bin/claude write-deny.
+        let fake_recorder = versions.join("2.1.355");
+        let dump_file = tmp.join("env-dump.txt");
+        let sb_dump_file = tmp.join("sb-dump.txt");
+        fs::write(
+            &fake_recorder,
+            format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+{{
+  printf 'ARGS=%s\n' "$*"
+  printf 'PWD=%s\n' "$PWD"
+  printf 'CLAUDE_CONFIG_DIR=%s\n' "${{CLAUDE_CONFIG_DIR:-}}"
+  printf 'HTTP_PROXY=%s\n' "${{HTTP_PROXY:-}}"
+  printf 'HTTPS_PROXY=%s\n' "${{HTTPS_PROXY:-}}"
+  printf 'ALL_PROXY=%s\n' "${{ALL_PROXY:-}}"
+  printf 'DISABLE_UPDATES=%s\n' "${{DISABLE_UPDATES-UNSET}}"
+  printf 'DISABLE_AUTOUPDATER=%s\n' "${{DISABLE_AUTOUPDATER-UNSET}}"
+  printf 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=%s\n' "${{CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC-UNSET}}"
+  printf 'ANTHROPIC_BASE_URL=%s\n' "${{ANTHROPIC_BASE_URL-UNSET}}"
+  printf 'ANTHROPIC_AUTH_TOKEN=%s\n' "${{ANTHROPIC_AUTH_TOKEN-UNSET}}"
+  printf 'CLAUDE_CODE_OAUTH_TOKEN=%s\n' "${{CLAUDE_CODE_OAUTH_TOKEN-UNSET}}"
+  printf 'DO_NOT_TRACK=%s\n' "${{DO_NOT_TRACK-UNSET}}"
+  printf 'DISABLE_TELEMETRY=%s\n' "${{DISABLE_TELEMETRY-UNSET}}"
+  printf 'OTEL_SDK_DISABLED=%s\n' "${{OTEL_SDK_DISABLED-UNSET}}"
+  printf 'XDG_DATA_HOME=%s\n' "${{XDG_DATA_HOME-UNSET}}"
+  printf 'TZ=%s\n' "${{TZ-UNSET}}"
+  printf 'CLAUDE_JSON=%s\n' "$(cat "$CLAUDE_CONFIG_DIR/.claude.json")"
+  printf 'SETTINGS_HAS_PROXY=%s\n' "$(grep -c "$HTTP_PROXY" "$CLAUDE_CONFIG_DIR/settings.json")"
+}} > {}
+"#,
+                shell_quote(&dump_file.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_recorder, fs::Permissions::from_mode(0o700)).unwrap();
+
+        fs::write(
+            fake_hub.join("runtime/profiles/acc1.sh"),
+            "PROFILE_ID='acc1'\nPROFILE_NAME='US-Primary'\nPROFILE_ALIAS='acc1'\nPROFILE_KIND='official'\nPROFILE_NODE_BOUND='1'\nPROFILE_PORT='2081'\nPROFILE_DETOUR_PORT=''\nPROFILE_TZ='America/New_York'\n",
+        )
+        .unwrap();
+        fs::write(
+            fake_hub.join("runtime/magpie-bindings/held-default.sh"),
+            "MB_ID='mb-1'\nMB_NAME='or***c@outlook.com'\nMB_DIR_HASH='held-default'\nMB_NODE_BOUND='1'\nMB_PORT='2082'\nMB_DETOUR_PORT=''\nMB_TZ='Asia/Tokyo'\n",
+        )
+        .unwrap();
+
+        // Patch only the live-system hooks in a test copy of the rendered shim:
+        // - `require_hub_listener`: matches ports listed in TEST_LIVE_PORTS
+        // - `require_network_guard`: returns 0
+        // - `/usr/bin/sandbox-exec`: records the SBPL profile and execs the target command directly
+        let mocked_shim = tmp.join("mocked-shim.sh");
+        let sb_wrapper = format!(
+            r#"test_sandbox_exec() {{
+  if [[ "$1" == "-p" && "$3" == "/usr/bin/true" ]]; then
+    return 0
+  fi
+  if [[ "$1" == "-p" ]]; then
+    printf '%s' "$2" > {}
+    shift 2
+    "$@"
+    return $?
+  fi
+  return 1
+}}
+"#,
+            shell_quote(&sb_dump_file.to_string_lossy())
+        );
+        let patched = shim_script
+            .replace(
+                "require_network_guard() {",
+                &format!(
+                    "{sb_wrapper}\nrequire_network_guard() {{ return 0; }}\n_orig_require_network_guard() {{"
+                ),
+            )
+            .replace(
+                "require_hub_listener() {",
+                "require_hub_listener() { [[ \" ${TEST_LIVE_PORTS:-} \" == *\" $1 \"* ]]; }\n_orig_require_hub_listener() {",
+            )
+            .replace("/usr/bin/sandbox-exec", "test_sandbox_exec");
+        fs::write(&mocked_shim, patched).unwrap();
+        fs::set_permissions(&mocked_shim, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Case 5a: Default is `magpie`, only Magpie bound port 2082 is live -> uses 2082,
+        //          scrubs polluted caller env, cleans up temp config dir after exit.
+        let out_magpie_fallback = Command::new(&mocked_shim)
+            .arg("update")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", &fake_home)
+            .env("TEST_LIVE_PORTS", "2082")
+            .env("DISABLE_UPDATES", "1")
+            .env("DISABLE_AUTOUPDATER", "1")
+            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+            .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:3425")
+            .env("ANTHROPIC_AUTH_TOKEN", "magpie")
+            .env("CLAUDE_CODE_OAUTH_TOKEN", "secret-token")
+            .env("HTTP_PROXY", "http://127.0.0.1:7897")
+            .output()
+            .unwrap();
+        assert!(
+            out_magpie_fallback.status.success(),
+            "mocked update failed: {}",
+            String::from_utf8_lossy(&out_magpie_fallback.stderr)
+        );
+        let dump = fs::read_to_string(&dump_file).unwrap();
+        let cfg_dir = dump
+            .lines()
+            .find_map(|l| l.strip_prefix("CLAUDE_CONFIG_DIR="))
+            .unwrap()
+            .to_string();
+        assert!(dump.contains("ARGS=update\n"), "{dump}");
+        assert!(dump.contains(&format!("PWD={cfg_dir}\n")), "{dump}");
+        assert!(dump.contains("HTTP_PROXY=http://127.0.0.1:2082\n"), "{dump}");
+        assert!(dump.contains("HTTPS_PROXY=http://127.0.0.1:2082\n"), "{dump}");
+        assert!(dump.contains("ALL_PROXY=http://127.0.0.1:2082\n"), "{dump}");
+        assert!(dump.contains("DISABLE_UPDATES=UNSET\n"), "{dump}");
+        assert!(dump.contains("DISABLE_AUTOUPDATER=UNSET\n"), "{dump}");
+        assert!(dump.contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=UNSET\n"), "{dump}");
+        assert!(dump.contains("ANTHROPIC_BASE_URL=UNSET\n"), "{dump}");
+        assert!(dump.contains("ANTHROPIC_AUTH_TOKEN=UNSET\n"), "{dump}");
+        assert!(dump.contains("CLAUDE_CODE_OAUTH_TOKEN=UNSET\n"), "{dump}");
+        assert!(dump.contains("DO_NOT_TRACK=1\n"), "{dump}");
+        assert!(dump.contains("DISABLE_TELEMETRY=1\n"), "{dump}");
+        assert!(dump.contains("OTEL_SDK_DISABLED=true\n"), "{dump}");
+        assert!(dump.contains("TZ=Asia/Tokyo\n"), "{dump}");
+        assert!(dump.contains("CLAUDE_JSON={\"installMethod\":\"native\"}\n"), "{dump}");
+        assert!(dump.contains("SETTINGS_HAS_PROXY=8\n"), "{dump}");
+        assert!(
+            !Path::new(&cfg_dir).exists(),
+            "temporary update config dir must be cleaned up on exit: {cfg_dir}"
+        );
+        let sb_prof = fs::read_to_string(&sb_dump_file).unwrap();
+        assert!(sb_prof.contains("(allow network-outbound (remote ip \"localhost:2082\"))"), "{sb_prof}");
+        assert!(sb_prof.contains("mDNSResponder"), "{sb_prof}");
+        assert!(sb_prof.contains(".local/bin/claude"), "{sb_prof}");
+        assert!(!sb_prof.contains("localhost:2081"), "{sb_prof}");
+
+        // Case 5b: Explicit official account `CLAUDE_HUB_ACCOUNT=acc1` selects 2081 + its TZ.
+        let out_explicit = Command::new(&mocked_shim)
+            .args(["install", "latest"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", &fake_home)
+            .env("TEST_LIVE_PORTS", "2081 2082")
+            .env("CLAUDE_HUB_ACCOUNT", "acc1")
+            .output()
+            .unwrap();
+        assert!(
+            out_explicit.status.success(),
+            "explicit official update failed: {}",
+            String::from_utf8_lossy(&out_explicit.stderr)
+        );
+        let dump2 = fs::read_to_string(&dump_file).unwrap();
+        assert!(dump2.contains("ARGS=install latest\n"), "{dump2}");
+        assert!(dump2.contains("HTTP_PROXY=http://127.0.0.1:2081\n"), "{dump2}");
+        assert!(dump2.contains("TZ=America/New_York\n"), "{dump2}");
+        let sb_prof2 = fs::read_to_string(&sb_dump_file).unwrap();
+        assert!(sb_prof2.contains("(allow network-outbound (remote ip \"localhost:2081\"))"), "{sb_prof2}");
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }
