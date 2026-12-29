@@ -395,6 +395,13 @@ export interface AppUpdateCheckResult {
   downloadUrl: string | null;
   sha256Url: string | null;
   routeUsed: string | null;
+  proxyUsed?: string | null;
+  message: string;
+}
+
+export interface AppUpdateProgressEvent {
+  phase: "check" | "download";
+  stage: "direct" | "detecting_proxy" | "proxy" | "no_proxy" | string;
   message: string;
 }
 

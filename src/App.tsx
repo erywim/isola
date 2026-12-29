@@ -36,6 +36,7 @@ import type {
   AppInstallContext,
   AppState,
   AppUpdateCheckResult,
+  AppUpdateProgressEvent,
   EngineStatus,
   FullDiagnosticReport,
   GuardHealth,
@@ -654,6 +655,7 @@ export function App() {
   const [installPromptDismissed, setInstallPromptDismissed] = useState(false);
   const [installPromptError, setInstallPromptError] = useState<string | null>(null);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const prevSigninActiveRef = useRef(false);
@@ -2792,6 +2794,7 @@ export function App() {
 
   const handleCheckAppUpdate = useCallback(async () => {
     setCheckingUpdate(true);
+    setUpdateProgress("正在直连 GitHub 检查更新...");
     try {
       const res = await api.checkAppUpdate();
       setUpdateInfo(res);
@@ -2800,22 +2803,30 @@ export function App() {
       showToast(false, "检查更新失败", String(err));
     } finally {
       setCheckingUpdate(false);
+      setUpdateProgress(null);
     }
   }, [showToast]);
 
   const handleDownloadAndInstallUpdate = useCallback(
     async (tag?: string | null) => {
+      const preferredProxy = updateInfo?.proxyUsed ?? null;
       setInstallingUpdate(true);
+      setUpdateProgress(
+        preferredProxy
+          ? `正在通过本机代理 (${preferredProxy}) 下载安装包...`
+          : "正在直连 GitHub 下载安装包..."
+      );
       try {
-        const res = await api.downloadAndInstallAppUpdate(tag);
+        const res = await api.downloadAndInstallAppUpdate(tag, preferredProxy);
         showToast(res.ok, res.message, res.detail);
       } catch (err) {
         showToast(false, "更新替换失败", String(err));
       } finally {
         setInstallingUpdate(false);
+        setUpdateProgress(null);
       }
     },
-    [showToast]
+    [showToast, updateInfo?.proxyUsed]
   );
 
   const handlePickLocalAppUpdate = useCallback(async () => {
@@ -2850,6 +2861,7 @@ export function App() {
   useEffect(() => {
     let disposed = false;
     let unlistenUpdate: (() => void) | null = null;
+    let unlistenProgress: (() => void) | null = null;
     void listen("open-settings-check-update", () => {
       if (disposed) return;
       setTab("settings");
@@ -2858,9 +2870,19 @@ export function App() {
       if (disposed) fn();
       else unlistenUpdate = fn;
     });
+    void listen<AppUpdateProgressEvent>("app-update-progress", (event) => {
+      if (disposed) return;
+      if (event.payload?.message) {
+        setUpdateProgress(event.payload.message);
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenProgress = fn;
+    });
     return () => {
       disposed = true;
       if (unlistenUpdate) unlistenUpdate();
+      if (unlistenProgress) unlistenProgress();
     };
   }, [handleCheckAppUpdate]);
 
@@ -3569,6 +3591,7 @@ export function App() {
               preflight={preflight}
               installContext={installContext}
               updateInfo={updateInfo}
+              updateProgress={updateProgress}
               checkingUpdate={checkingUpdate}
               installingUpdate={installingUpdate}
               onUpdatePersistence={handleUpdatePersistenceSettings}

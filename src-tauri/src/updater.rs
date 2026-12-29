@@ -25,7 +25,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
 
 use crate::guard_spec::APP_BUNDLE_ID;
@@ -33,8 +33,8 @@ use crate::installer::{
     build_streaming_http_client, detect_clash_local, validate_github_asset_url,
 };
 use crate::models::ActionFeedback;
-use crate::singbox::is_macho_compatible_with_host;
-use crate::storage::{atomic_write, ensure_hub_dirs, home_dir, hub_root};
+use crate::singbox::{is_macho_compatible_with_host, normal_clash_port};
+use crate::storage::{atomic_write, ensure_hub_dirs, home_dir, hub_root, is_port_listening};
 use crate::sys_fast::{
     current_uid_str, host_cpu_arch, pid_exe_path, pid_exists, process_snapshot_fresh, send_signal,
     wait_pids_exit, SIGKILL, SIGTERM,
@@ -110,7 +110,34 @@ pub struct AppUpdateCheckResult {
     pub download_url: Option<String>,
     pub sha256_url: Option<String>,
     pub route_used: Option<String>,
+    pub proxy_used: Option<String>,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppUpdateProgressEvent {
+    pub phase: String,
+    pub stage: String,
+    pub message: String,
+}
+
+fn emit_update_progress(
+    app: Option<&AppHandle>,
+    phase: &str,
+    stage: &str,
+    message: impl Into<String>,
+) {
+    if let Some(handle) = app {
+        let _ = handle.emit(
+            "app-update-progress",
+            AppUpdateProgressEvent {
+                phase: phase.to_string(),
+                stage: stage.to_string(),
+                message: message.into(),
+            },
+        );
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -785,16 +812,20 @@ fn release_asset_name() -> Result<&'static str, String> {
     }
 }
 
-fn updater_proxy_candidates(explicit: Option<&str>) -> Vec<Option<String>> {
-    if let Some(p) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return vec![Some(p.to_string())];
-    }
-    let mut list = Vec::new();
+fn detect_local_clash_proxy_port(preferred_clash_port: Option<u16>) -> Option<u16> {
     if let Some(port) = detect_clash_local() {
-        list.push(Some(format!("http://127.0.0.1:{port}")));
+        return Some(port);
     }
-    list.push(None);
-    list
+    preferred_clash_port
+        .filter(|p| *p != 0 && is_port_listening(*p))
+}
+
+fn preferred_clash_port_from_state(mgr: &State<'_, ManagedState>) -> Option<u16> {
+    mgr.app_state
+        .lock()
+        .ok()
+        .map(|st| normal_clash_port(&st))
+        .filter(|p| *p != 0)
 }
 
 #[derive(Debug)]
@@ -803,20 +834,35 @@ enum LatestTagOutcome {
     NoReleasesYet,
 }
 
-async fn probe_isola_latest_tag(client: &reqwest::Client) -> Result<LatestTagOutcome, String> {
+#[derive(Debug)]
+enum DownloadAttemptError {
+    Retryable(String),
+    Fatal(String),
+}
+
+async fn probe_isola_latest_tag(
+    client: &reqwest::Client,
+    fail_fast_on_connect_error: bool,
+) -> Result<LatestTagOutcome, String> {
     let latest_web = format!("https://github.com/{GITHUB_REPO}/releases/latest");
-    if let Ok(resp) = client.get(&latest_web).send().await {
-        let status = resp.status();
-        let path = resp.url().path().to_string();
-        if let Some((_, tag)) = path.split_once("/releases/tag/") {
-            let clean = tag.trim().trim_end_matches('/');
-            if !clean.is_empty() && !clean.contains('/') {
-                return Ok(LatestTagOutcome::Found(clean.to_string()));
+    match client.get(&latest_web).send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let path = resp.url().path().to_string();
+            if let Some((_, tag)) = path.split_once("/releases/tag/") {
+                let clean = tag.trim().trim_end_matches('/');
+                if !clean.is_empty() && !clean.contains('/') {
+                    return Ok(LatestTagOutcome::Found(clean.to_string()));
+                }
+            }
+            if status.is_success() && path.trim_end_matches('/').ends_with("/releases") {
+                return Ok(LatestTagOutcome::NoReleasesYet);
             }
         }
-        if status.is_success() && path.trim_end_matches('/').ends_with("/releases") {
-            return Ok(LatestTagOutcome::NoReleasesYet);
+        Err(e) if fail_fast_on_connect_error && (e.is_timeout() || e.is_connect()) => {
+            return Err(format!("连接 GitHub 超时或被阻断: {e}"));
         }
+        Err(_) => {}
     }
 
     let api_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
@@ -843,108 +889,308 @@ async fn probe_isola_latest_tag(client: &reqwest::Client) -> Result<LatestTagOut
     Ok(LatestTagOutcome::Found(tag.to_string()))
 }
 
-pub async fn check_app_update_inner(
-    download_proxy: Option<&str>,
-) -> Result<AppUpdateCheckResult, String> {
-    let current = current_app_version().to_string();
-    let asset_name = release_asset_name()?.to_string();
-    let candidates = updater_proxy_candidates(download_proxy);
-    let mut last_err = String::new();
+async fn build_update_check_result(
+    current: String,
+    asset_name: String,
+    outcome: LatestTagOutcome,
+    proxy_opt: Option<&str>,
+    route_label: String,
+    via_proxy_suffix: bool,
+) -> AppUpdateCheckResult {
+    match outcome {
+        LatestTagOutcome::NoReleasesYet => AppUpdateCheckResult {
+            current_version: current,
+            latest_version: None,
+            latest_tag: None,
+            has_update: false,
+            release_url: Some(format!("https://github.com/{GITHUB_REPO}/releases")),
+            release_notes: None,
+            published_at: None,
+            asset_name,
+            download_url: None,
+            sha256_url: None,
+            route_used: Some(route_label),
+            proxy_used: proxy_opt.map(str::to_string),
+            message: "暂未发现已发布的 GitHub 版本（可使用本地安装包更新）".to_string(),
+        },
+        LatestTagOutcome::Found(tag) => {
+            let latest_ver = tag.trim_start_matches(['v', 'V']).to_string();
+            let has_update = compare_semver(&latest_ver, &current) == Ordering::Greater;
+            let release_url = format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag}");
+            let download_url = format!(
+                "https://github.com/{GITHUB_REPO}/releases/download/{tag}/{asset_name}"
+            );
+            let sha256_url = format!(
+                "https://github.com/{GITHUB_REPO}/releases/download/{tag}/SHA256SUMS.txt"
+            );
 
-    for proxy_opt in &candidates {
-        let route_label = proxy_opt
-            .as_deref()
-            .map(|p| format!("代理 {p}"))
-            .unwrap_or_else(|| "直连".to_string());
-        let client = match build_streaming_http_client(proxy_opt.as_deref(), 10, 20) {
-            Ok(c) => c,
-            Err(e) => {
-                last_err = e;
-                continue;
-            }
-        };
-
-        match probe_isola_latest_tag(&client).await {
-            Ok(LatestTagOutcome::NoReleasesYet) => {
-                return Ok(AppUpdateCheckResult {
-                    current_version: current,
-                    latest_version: None,
-                    latest_tag: None,
-                    has_update: false,
-                    release_url: Some(format!("https://github.com/{GITHUB_REPO}/releases")),
-                    release_notes: None,
-                    published_at: None,
-                    asset_name,
-                    download_url: None,
-                    sha256_url: None,
-                    route_used: Some(route_label),
-                    message: "暂未发现已发布的 GitHub 版本（可使用本地安装包更新）".to_string(),
-                });
-            }
-            Ok(LatestTagOutcome::Found(tag)) => {
-                let latest_ver = tag.trim_start_matches(['v', 'V']).to_string();
-                let has_update = compare_semver(&latest_ver, &current) == Ordering::Greater;
-                let release_url = format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag}");
-                let download_url = format!(
-                    "https://github.com/{GITHUB_REPO}/releases/download/{tag}/{asset_name}"
-                );
-                let sha256_url = format!(
-                    "https://github.com/{GITHUB_REPO}/releases/download/{tag}/SHA256SUMS.txt"
-                );
-
-                // Best-effort release notes (never fail update check if api.github.com is rate-limited).
-                let mut release_notes = None;
-                let mut published_at = None;
-                let meta_url =
-                    format!("https://api.github.com/repos/{GITHUB_REPO}/releases/tags/{tag}");
-                if let Ok(meta_client) = build_streaming_http_client(proxy_opt.as_deref(), 5, 8) {
-                    if let Ok(r) = meta_client.get(&meta_url).send().await {
-                        if r.status().is_success() {
-                            if let Ok(v) = r.json::<Value>().await {
-                                release_notes = v
-                                    .get("body")
-                                    .and_then(|b| b.as_str())
-                                    .map(|s| s.trim().to_string())
-                                    .filter(|s| !s.is_empty());
-                                published_at = v
-                                    .get("published_at")
-                                    .and_then(|p| p.as_str())
-                                    .map(|s| s.to_string());
-                            }
+            // Best-effort release notes (never fail update check if api.github.com is rate-limited).
+            let mut release_notes = None;
+            let mut published_at = None;
+            let meta_url =
+                format!("https://api.github.com/repos/{GITHUB_REPO}/releases/tags/{tag}");
+            if let Ok(meta_client) = build_streaming_http_client(proxy_opt, 5, 8) {
+                if let Ok(r) = meta_client.get(&meta_url).send().await {
+                    if r.status().is_success() {
+                        if let Ok(v) = r.json::<Value>().await {
+                            release_notes = v
+                                .get("body")
+                                .and_then(|b| b.as_str())
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                            published_at = v
+                                .get("published_at")
+                                .and_then(|p| p.as_str())
+                                .map(|s| s.to_string());
                         }
                     }
                 }
-
-                let message = if has_update {
-                    format!("发现新版本 v{latest_ver}（当前 v{current}）")
-                } else {
-                    format!("当前已是最新版本（v{current}）")
-                };
-
-                return Ok(AppUpdateCheckResult {
-                    current_version: current,
-                    latest_version: Some(latest_ver),
-                    latest_tag: Some(tag),
-                    has_update,
-                    release_url: Some(release_url),
-                    release_notes,
-                    published_at,
-                    asset_name,
-                    download_url: Some(download_url),
-                    sha256_url: Some(sha256_url),
-                    route_used: Some(route_label),
-                    message,
-                });
             }
-            Err(e) => {
-                last_err = format!("检查更新失败 ({route_label}): {e}");
+
+            let suffix = if via_proxy_suffix { "，经 Clash 代理" } else { "" };
+            let message = if has_update {
+                format!("发现新版本 v{latest_ver}（当前 v{current}{suffix}）")
+            } else {
+                format!("当前已是最新版本（v{current}{suffix}）")
+            };
+
+            AppUpdateCheckResult {
+                current_version: current,
+                latest_version: Some(latest_ver),
+                latest_tag: Some(tag),
+                has_update,
+                release_url: Some(release_url),
+                release_notes,
+                published_at,
+                asset_name,
+                download_url: Some(download_url),
+                sha256_url: Some(sha256_url),
+                route_used: Some(route_label),
+                proxy_used: proxy_opt.map(str::to_string),
+                message,
             }
         }
     }
+}
 
-    Err(format!(
-        "无法连接 GitHub 检查更新（如开启了代理请确认 Clash 正常运行）: {last_err}"
-    ))
+/// Strategy: explicit proxy if provided; otherwise **try direct first**, and on failure emit a
+/// progress hint to detect local Clash and automatically retry through Clash's proxy.
+pub async fn check_app_update_inner(
+    download_proxy: Option<&str>,
+    preferred_clash_port: Option<u16>,
+    app: Option<&AppHandle>,
+) -> Result<AppUpdateCheckResult, String> {
+    let current = current_app_version().to_string();
+    let asset_name = release_asset_name()?.to_string();
+
+    if let Some(explicit) = download_proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        emit_update_progress(
+            app,
+            "check",
+            "proxy",
+            format!("正在通过代理 ({explicit}) 检查更新..."),
+        );
+        let client = build_streaming_http_client(Some(explicit), 10, 20)?;
+        let outcome = probe_isola_latest_tag(&client, false)
+            .await
+            .map_err(|e| format!("通过代理 ({explicit}) 检查更新失败: {e}"))?;
+        return Ok(build_update_check_result(
+            current,
+            asset_name,
+            outcome,
+            Some(explicit),
+            format!("代理 {explicit}"),
+            false,
+        )
+        .await);
+    }
+
+    // Step 1: Try direct connection first with a fast failover timeout.
+    emit_update_progress(app, "check", "direct", "正在直连 GitHub 检查更新...");
+    let direct_err = match build_streaming_http_client(None, 4, 8) {
+        Ok(client) => match probe_isola_latest_tag(&client, true).await {
+            Ok(outcome) => {
+                return Ok(build_update_check_result(
+                    current,
+                    asset_name,
+                    outcome,
+                    None,
+                    "直连".to_string(),
+                    false,
+                )
+                .await);
+            }
+            Err(e) => e,
+        },
+        Err(e) => e,
+    };
+
+    // Step 2: Direct failed -> notify UI that we are detecting local Clash proxy.
+    emit_update_progress(
+        app,
+        "check",
+        "detecting_proxy",
+        "直连 GitHub 失败，正在检测本机 Clash 代理...",
+    );
+    let clash_port = tokio::task::spawn_blocking(move || {
+        detect_local_clash_proxy_port(preferred_clash_port)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some(port) = clash_port else {
+        emit_update_progress(
+            app,
+            "check",
+            "no_proxy",
+            "直连 GitHub 失败，未检测到本机 Clash 代理",
+        );
+        return Err(format!(
+            "直连 GitHub 失败，且未检测到运行中的 Clash / 本机代理（请先开启 Clash 后重试）: {direct_err}"
+        ));
+    };
+
+    // Step 3: Automatically retry via detected Clash proxy.
+    let proxy_url = format!("http://127.0.0.1:{port}");
+    emit_update_progress(
+        app,
+        "check",
+        "proxy",
+        format!("已检测到本机 Clash (127.0.0.1:{port})，正在通过代理检查更新..."),
+    );
+    let proxy_client = build_streaming_http_client(Some(&proxy_url), 10, 20)?;
+    match probe_isola_latest_tag(&proxy_client, false).await {
+        Ok(outcome) => Ok(build_update_check_result(
+            current,
+            asset_name,
+            outcome,
+            Some(&proxy_url),
+            format!("Clash 代理 ({proxy_url})"),
+            true,
+        )
+        .await),
+        Err(proxy_err) => Err(format!(
+            "直连 GitHub 失败，已自动尝试本机 Clash 代理 (127.0.0.1:{port}) 仍无法访问（请确认 Clash 节点可用）: {proxy_err}"
+        )),
+    }
+}
+
+async fn download_and_verify_release_zip(
+    proxy_opt: Option<&str>,
+    route_label: &str,
+    connect_secs: u64,
+    read_secs: u64,
+    safe_sha_url: &url::Url,
+    safe_zip_url: &url::Url,
+    asset_name: &str,
+    resolved_tag: &str,
+    zip_path: &Path,
+) -> Result<(), DownloadAttemptError> {
+    let client = build_streaming_http_client(proxy_opt, connect_secs, read_secs)
+        .map_err(DownloadAttemptError::Retryable)?;
+
+    // 1. Fetch & parse mandatory SHA256SUMS.txt
+    let sha_resp = match client.get(safe_sha_url.clone()).send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            return Err(DownloadAttemptError::Retryable(format!(
+                "下载校验清单失败 ({route_label}): HTTP {}",
+                r.status()
+            )));
+        }
+        Err(e) => {
+            return Err(DownloadAttemptError::Retryable(format!(
+                "下载校验清单失败 ({route_label}): {e}"
+            )));
+        }
+    };
+    let sha_bytes = match sha_resp.bytes().await {
+        Ok(b) if b.len() <= MAX_SHA256SUMS_BYTES => b,
+        Ok(_) => {
+            return Err(DownloadAttemptError::Fatal(
+                "SHA256SUMS.txt 体积异常".to_string(),
+            ));
+        }
+        Err(e) => {
+            return Err(DownloadAttemptError::Retryable(format!(
+                "读取校验清单失败 ({route_label}): {e}"
+            )));
+        }
+    };
+    let sha_text = String::from_utf8_lossy(&sha_bytes);
+    let expected_sha = parse_sha256sums_for_asset(&sha_text, asset_name).ok_or_else(|| {
+        DownloadAttemptError::Fatal(format!(
+            "Release {resolved_tag} 的 SHA256SUMS.txt 缺少 {asset_name} 校验值，已中止更新"
+        ))
+    })?;
+
+    // 2. Stream-download `.app.zip` while computing SHA-256
+    let mut zip_resp = match client.get(safe_zip_url.clone()).send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            return Err(DownloadAttemptError::Retryable(format!(
+                "下载安装包失败 ({route_label}): HTTP {}",
+                r.status()
+            )));
+        }
+        Err(e) => {
+            return Err(DownloadAttemptError::Retryable(format!(
+                "下载安装包失败 ({route_label}): {e}"
+            )));
+        }
+    };
+
+    let mut file = fs::File::create(zip_path)
+        .map_err(|e| DownloadAttemptError::Fatal(format!("创建临时下载文件失败: {e}")))?;
+    let mut hasher = Sha256::new();
+    let mut total = 0usize;
+    while let Some(chunk_res) = zip_resp.chunk().await.transpose() {
+        match chunk_res {
+            Ok(chunk) => {
+                total += chunk.len();
+                if total > MAX_UPDATE_ARCHIVE_BYTES {
+                    drop(file);
+                    let _ = fs::remove_file(zip_path);
+                    return Err(DownloadAttemptError::Fatal(
+                        "安装包大小超过安全上限（256 MB）".to_string(),
+                    ));
+                }
+                if let Err(e) = file.write_all(&chunk) {
+                    drop(file);
+                    let _ = fs::remove_file(zip_path);
+                    return Err(DownloadAttemptError::Fatal(format!("写入下载文件失败: {e}")));
+                }
+                hasher.update(&chunk);
+            }
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_file(zip_path);
+                return Err(DownloadAttemptError::Retryable(format!(
+                    "读取安装包数据流失败 ({route_label}): {e}"
+                )));
+            }
+        }
+    }
+    drop(file);
+
+    if total == 0 {
+        let _ = fs::remove_file(zip_path);
+        return Err(DownloadAttemptError::Retryable(format!(
+            "下载的安装包为空 ({route_label})"
+        )));
+    }
+
+    let actual_sha = format!("{:x}", hasher.finalize());
+    if actual_sha != expected_sha {
+        let _ = fs::remove_file(zip_path);
+        return Err(DownloadAttemptError::Fatal(format!(
+            "安全拦截：安装包 SHA-256 校验不匹配（期望 {}…，实际 {}…），已丢弃文件",
+            &expected_sha[..12],
+            &actual_sha[..12]
+        )));
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -1450,8 +1696,11 @@ pub async fn install_current_app_to_applications(
 #[tauri::command]
 pub async fn check_app_update(
     download_proxy: Option<String>,
+    app: AppHandle,
+    mgr: State<'_, ManagedState>,
 ) -> Result<AppUpdateCheckResult, String> {
-    check_app_update_inner(download_proxy.as_deref()).await
+    let preferred_clash = preferred_clash_port_from_state(&mgr);
+    check_app_update_inner(download_proxy.as_deref(), preferred_clash, Some(&app)).await
 }
 
 #[tauri::command]
@@ -1463,14 +1712,26 @@ pub async fn download_and_install_app_update(
 ) -> Result<ActionFeedback, String> {
     let _flight = UpdateFlightGuard::try_acquire()?;
     let asset_name = release_asset_name()?.to_string();
+    let preferred_clash = preferred_clash_port_from_state(&mgr);
 
-    let resolved_tag = match tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(t) => t.to_string(),
-        None => {
-            let check = check_app_update_inner(download_proxy.as_deref()).await?;
-            check.latest_tag.ok_or_else(|| check.message)?
-        }
-    };
+    let (resolved_tag, mut effective_proxy) =
+        match tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(t) => (
+                t.to_string(),
+                download_proxy
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            ),
+            None => {
+                let check =
+                    check_app_update_inner(download_proxy.as_deref(), preferred_clash, Some(&app))
+                        .await?;
+                let t = check.latest_tag.ok_or_else(|| check.message)?;
+                (t, check.proxy_used)
+            }
+        };
 
     let download_url_str = format!(
         "https://github.com/{GITHUB_REPO}/releases/download/{resolved_tag}/{asset_name}"
@@ -1484,126 +1745,114 @@ pub async fn download_and_install_app_update(
     let stage_root = create_update_stage_dir()?;
     let zip_path = stage_root.join(&asset_name);
 
-    let candidates = updater_proxy_candidates(download_proxy.as_deref());
-    let mut last_err = String::new();
-    let mut downloaded_ok = false;
+    let download_res: Result<(), String> = if let Some(ref explicit) = effective_proxy {
+        emit_update_progress(
+            Some(&app),
+            "download",
+            "proxy",
+            format!("正在通过本机代理 ({explicit}) 下载安装包..."),
+        );
+        download_and_verify_release_zip(
+            Some(explicit.as_str()),
+            &format!("代理 {explicit}"),
+            15,
+            60,
+            &safe_sha_url,
+            &safe_zip_url,
+            &asset_name,
+            &resolved_tag,
+            &zip_path,
+        )
+        .await
+        .map_err(|e| match e {
+            DownloadAttemptError::Fatal(m) | DownloadAttemptError::Retryable(m) => {
+                format!("下载新版 Isola 失败: {m}")
+            }
+        })
+    } else {
+        // Step 1: Try direct download first.
+        emit_update_progress(
+            Some(&app),
+            "download",
+            "direct",
+            "正在直连 GitHub 下载安装包...",
+        );
+        match download_and_verify_release_zip(
+            None,
+            "直连",
+            5,
+            60,
+            &safe_sha_url,
+            &safe_zip_url,
+            &asset_name,
+            &resolved_tag,
+            &zip_path,
+        )
+        .await
+        {
+            Ok(()) => Ok(()),
+            Err(DownloadAttemptError::Fatal(m)) => Err(m),
+            Err(DownloadAttemptError::Retryable(direct_err)) => {
+                // Step 2: Direct failed -> detect Clash and retry through Clash proxy.
+                emit_update_progress(
+                    Some(&app),
+                    "download",
+                    "detecting_proxy",
+                    "直连下载失败，正在检测本机 Clash 代理...",
+                );
+                let clash_port = tokio::task::spawn_blocking(move || {
+                    detect_local_clash_proxy_port(preferred_clash)
+                })
+                .await
+                .ok()
+                .flatten();
 
-    for proxy_opt in &candidates {
-        let route_label = proxy_opt
-            .as_deref()
-            .map(|p| format!("代理 {p}"))
-            .unwrap_or_else(|| "直连".to_string());
-        let client = match build_streaming_http_client(proxy_opt.as_deref(), 15, 60) {
-            Ok(c) => c,
-            Err(e) => {
-                last_err = e;
-                continue;
-            }
-        };
-
-        // 1. Fetch & parse mandatory SHA256SUMS.txt
-        let sha_resp = match client.get(safe_sha_url.clone()).send().await {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                last_err = format!("下载校验清单失败 ({route_label}): HTTP {}", r.status());
-                continue;
-            }
-            Err(e) => {
-                last_err = format!("下载校验清单失败 ({route_label}): {e}");
-                continue;
-            }
-        };
-        let sha_bytes = match sha_resp.bytes().await {
-            Ok(b) if b.len() <= MAX_SHA256SUMS_BYTES => b,
-            Ok(_) => {
-                last_err = "SHA256SUMS.txt 体积异常".to_string();
-                continue;
-            }
-            Err(e) => {
-                last_err = format!("读取校验清单失败 ({route_label}): {e}");
-                continue;
-            }
-        };
-        let sha_text = String::from_utf8_lossy(&sha_bytes);
-        let expected_sha = match parse_sha256sums_for_asset(&sha_text, &asset_name) {
-            Some(h) => h,
-            None => {
-                let _ = fs::remove_dir_all(&stage_root);
-                return Err(format!(
-                    "Release {resolved_tag} 的 SHA256SUMS.txt 缺少 {asset_name} 校验值，已中止更新"
-                ));
-            }
-        };
-
-        // 2. Stream-download `.app.zip` while computing SHA-256
-        let mut zip_resp = match client.get(safe_zip_url.clone()).send().await {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                last_err = format!("下载安装包失败 ({route_label}): HTTP {}", r.status());
-                continue;
-            }
-            Err(e) => {
-                last_err = format!("下载安装包失败 ({route_label}): {e}");
-                continue;
-            }
-        };
-
-        let mut file = match fs::File::create(&zip_path) {
-            Ok(f) => f,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&stage_root);
-                return Err(format!("创建临时下载文件失败: {e}"));
-            }
-        };
-        let mut hasher = Sha256::new();
-        let mut total = 0usize;
-        let mut stream_ok = true;
-        while let Some(chunk_res) = zip_resp.chunk().await.transpose() {
-            match chunk_res {
-                Ok(chunk) => {
-                    total += chunk.len();
-                    if total > MAX_UPDATE_ARCHIVE_BYTES {
-                        last_err = "安装包大小超过安全上限（256 MB）".to_string();
-                        stream_ok = false;
-                        break;
-                    }
-                    if let Err(e) = file.write_all(&chunk) {
-                        last_err = format!("写入下载文件失败: {e}");
-                        stream_ok = false;
-                        break;
-                    }
-                    hasher.update(&chunk);
+                if let Some(port) = clash_port {
+                    let proxy_url = format!("http://127.0.0.1:{port}");
+                    effective_proxy = Some(proxy_url.clone());
+                    emit_update_progress(
+                        Some(&app),
+                        "download",
+                        "proxy",
+                        format!("已检测到本机 Clash (127.0.0.1:{port})，正在通过代理下载安装包..."),
+                    );
+                    download_and_verify_release_zip(
+                        Some(&proxy_url),
+                        &format!("Clash 代理 ({proxy_url})"),
+                        15,
+                        60,
+                        &safe_sha_url,
+                        &safe_zip_url,
+                        &asset_name,
+                        &resolved_tag,
+                        &zip_path,
+                    )
+                    .await
+                    .map_err(|e| match e {
+                        DownloadAttemptError::Fatal(m) => m,
+                        DownloadAttemptError::Retryable(proxy_err) => format!(
+                            "直连下载失败，已自动尝试本机 Clash 代理 (127.0.0.1:{port}) 仍失败: {proxy_err}"
+                        ),
+                    })
+                } else {
+                    emit_update_progress(
+                        Some(&app),
+                        "download",
+                        "no_proxy",
+                        "直连下载失败，未检测到本机 Clash 代理",
+                    );
+                    Err(format!(
+                        "直连下载失败，且未检测到运行中的 Clash / 本机代理（请先开启 Clash 后重试）: {direct_err}"
+                    ))
                 }
-                Err(e) => {
-                    last_err = format!("读取安装包数据流失败 ({route_label}): {e}");
-                    stream_ok = false;
-                    break;
-                }
             }
         }
-        drop(file);
+    };
+    let _ = effective_proxy;
 
-        if !stream_ok || total == 0 {
-            let _ = fs::remove_file(&zip_path);
-            continue;
-        }
-
-        let actual_sha = format!("{:x}", hasher.finalize());
-        if actual_sha != expected_sha {
-            let _ = fs::remove_dir_all(&stage_root);
-            return Err(format!(
-                "安全拦截：安装包 SHA-256 校验不匹配（期望 {}…，实际 {}…），已丢弃文件",
-                &expected_sha[..12],
-                &actual_sha[..12]
-            ));
-        }
-        downloaded_ok = true;
-        break;
-    }
-
-    if !downloaded_ok {
+    if let Err(err) = download_res {
         let _ = fs::remove_dir_all(&stage_root);
-        return Err(format!("下载新版 Isola 失败: {last_err}"));
+        return Err(err);
     }
 
     let stage_root_bg = stage_root.clone();
@@ -1874,5 +2123,19 @@ not-a-valid-hash  broken.zip
         assert!(err2.contains("缺少主程序"), "unexpected err: {err2}");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detect_local_clash_proxy_port_falls_back_to_listening_custom_port() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        let detected = detect_local_clash_proxy_port(Some(port));
+        // If host already runs Clash/system proxy, detect_clash_local() returns that port first;
+        // otherwise it must detect our listening preferred Clash port.
+        assert!(detected.is_some());
+        if detect_clash_local().is_none() {
+            assert_eq!(detected, Some(port));
+        }
+        drop(listener);
     }
 }

@@ -15,6 +15,7 @@ interface Props {
   preflight: PreflightReport | null;
   installContext: AppInstallContext | null;
   updateInfo: AppUpdateCheckResult | null;
+  updateProgress?: string | null;
   checkingUpdate: boolean;
   installingUpdate: boolean;
   onUpdatePersistence: (input: {
@@ -66,6 +67,7 @@ export const SettingsView: React.FC<Props> = React.memo(({
   preflight,
   installContext,
   updateInfo,
+  updateProgress,
   checkingUpdate,
   installingUpdate,
   onUpdatePersistence,
@@ -266,7 +268,9 @@ export const SettingsView: React.FC<Props> = React.memo(({
                 Isola v{currentVersion}
               </div>
               <div className="text-[11.5px] text-[#86868b] mt-0.5 truncate">
-                {updateInfo
+                {(checkingUpdate || installingUpdate) && updateProgress
+                  ? updateProgress
+                  : updateInfo
                   ? updateInfo.message
                   : "在线检查并原子替换新版本，更新期间代理不断线"}
               </div>
