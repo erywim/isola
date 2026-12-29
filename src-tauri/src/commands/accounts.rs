@@ -1245,7 +1245,6 @@ pub struct UpdatePersistenceInput {
 #[tauri::command]
 pub async fn update_persistence_settings(
     input: UpdatePersistenceInput,
-    app: AppHandle,
     mgr: State<'_, ManagedState>,
 ) -> Result<ActionFeedback, String> {
     let (prev, next, snapshot, before) = {
@@ -1269,9 +1268,6 @@ pub async fn update_persistence_settings(
         save_state(&guard)?;
         (prev, next, guard.clone(), before)
     };
-
-    // Immediately sync menu bar Cmd+Q and tray quit labels with the new background setting.
-    crate::window_mgmt::sync_quit_menu_labels(&app, next.keep_app_in_background);
 
     let singbox = Arc::clone(&mgr.singbox);
     let want_singbox_change = input.singbox_autostart;
@@ -1314,9 +1310,9 @@ pub async fn update_persistence_settings(
 
         if input.keep_app_in_background.is_some() && prev.keep_app_in_background != next.keep_app_in_background {
             if next.keep_app_in_background {
-                summaries.push("已开启应用后台常驻保护".into());
+                summaries.push("关闭窗口时将隐藏到菜单栏（可随时从菜单栏或 Cmd+Q 退出）".into());
             } else {
-                summaries.push("已解除应用防退出限制（关闭窗口或 Cmd+Q 将彻底退出）".into());
+                summaries.push("关闭窗口时将直接退出 Isola".into());
             }
         }
 
@@ -1355,7 +1351,7 @@ pub async fn update_persistence_settings(
             let detail = if !details.is_empty() {
                 Some(details.join(" "))
             } else if is_master && all_off {
-                Some("已卸载 sing-box 与浏览器中转 LaunchAgent；关闭窗口或按 Cmd+Q 将彻底退出 Isola 并同步停止 sing-box。".into())
+                Some("已卸载 sing-box 与浏览器中转 LaunchAgent；退出 Isola 时将同步停止 sing-box。".into())
             } else {
                 None
             };
@@ -1373,7 +1369,6 @@ pub async fn update_persistence_settings(
                 guard.auto_start_engine = prev.singbox_autostart;
                 let _ = save_state(&guard);
             }
-            crate::window_mgmt::sync_quit_menu_labels(&app, prev.keep_app_in_background);
             Err(err)
         }
     }

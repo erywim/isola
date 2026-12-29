@@ -33,7 +33,9 @@ import type {
   AccountRuntimeInfo,
   ActionFeedback,
   AntigravityClashStatus,
+  AppInstallContext,
   AppState,
+  AppUpdateCheckResult,
   EngineStatus,
   FullDiagnosticReport,
   GuardHealth,
@@ -648,6 +650,12 @@ export function App() {
   const [gateError, setGateError] = useState<string | null>(null);
   const [gateDownloadProxy, setGateDownloadProxy] = useState("");
   const [startupError, setStartupError] = useState<string | null>(null);
+  const [installContext, setInstallContext] = useState<AppInstallContext | null>(null);
+  const [installPromptDismissed, setInstallPromptDismissed] = useState(false);
+  const [installPromptError, setInstallPromptError] = useState<string | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
   const prevSigninActiveRef = useRef(false);
   const prevBtmDisabledRef = useRef(false);
   const autoReenablingRef = useRef(false);
@@ -1273,6 +1281,11 @@ export function App() {
         revealAfterPaint();
       });
 
+    void api
+      .getAppInstallContext()
+      .then((ctx) => setInstallContext(ctx))
+      .catch(() => {});
+
     void hydrateSecondaryData(true);
 
     return () => {
@@ -1323,6 +1336,11 @@ export function App() {
         );
       } else if (nextTab === "preflight") {
         void refreshPreflightPoll();
+      } else if (nextTab === "settings") {
+        void api
+          .getAppInstallContext()
+          .then((ctx) => setInstallContext(ctx))
+          .catch(() => {});
       } else if (nextTab === "claude") {
         void Promise.allSettled([
           api.getAccountsRuntime(),
@@ -2772,6 +2790,80 @@ export function App() {
     }
   }, [showToast]);
 
+  const handleCheckAppUpdate = useCallback(async () => {
+    setCheckingUpdate(true);
+    try {
+      const res = await api.checkAppUpdate();
+      setUpdateInfo(res);
+      showToast(true, res.message);
+    } catch (err) {
+      showToast(false, "检查更新失败", String(err));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, [showToast]);
+
+  const handleDownloadAndInstallUpdate = useCallback(
+    async (tag?: string | null) => {
+      setInstallingUpdate(true);
+      try {
+        const res = await api.downloadAndInstallAppUpdate(tag);
+        showToast(res.ok, res.message, res.detail);
+      } catch (err) {
+        showToast(false, "更新替换失败", String(err));
+      } finally {
+        setInstallingUpdate(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handlePickLocalAppUpdate = useCallback(async () => {
+    setInstallingUpdate(true);
+    try {
+      const res = await api.pickAndInstallLocalAppUpdate();
+      if (res.message !== "已取消选择安装包") {
+        showToast(res.ok, res.message, res.detail);
+      }
+    } catch (err) {
+      showToast(false, "本地安装包更新失败", String(err));
+    } finally {
+      setInstallingUpdate(false);
+    }
+  }, [showToast]);
+
+  const handleInstallToApplications = useCallback(async () => {
+    setInstallingUpdate(true);
+    setInstallPromptError(null);
+    try {
+      const res = await api.installCurrentAppToApplications();
+      showToast(res.ok, res.message, res.detail);
+    } catch (err) {
+      const msg = String(err);
+      setInstallPromptError(msg);
+      showToast(false, "替换到「应用程序」失败", msg);
+    } finally {
+      setInstallingUpdate(false);
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlistenUpdate: (() => void) | null = null;
+    void listen("open-settings-check-update", () => {
+      if (disposed) return;
+      setTab("settings");
+      void handleCheckAppUpdate();
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenUpdate = fn;
+    });
+    return () => {
+      disposed = true;
+      if (unlistenUpdate) unlistenUpdate();
+    };
+  }, [handleCheckAppUpdate]);
+
   const missingCount =
     preflight?.items.filter((i) => i.status === "missing").length ?? 0;
 
@@ -3474,11 +3566,19 @@ export function App() {
               state={state}
               engine={engine}
               preflight={preflight}
+              installContext={installContext}
+              updateInfo={updateInfo}
+              checkingUpdate={checkingUpdate}
+              installingUpdate={installingUpdate}
               onUpdatePersistence={handleUpdatePersistenceSettings}
               onRunPreflightAction={handlePreflightAction}
               onOpenLoginItems={handleOpenLoginItems}
               onStopEngine={handleStopEngine}
               onQuitApp={handleQuitApp}
+              onCheckAppUpdate={handleCheckAppUpdate}
+              onDownloadAndInstallUpdate={handleDownloadAndInstallUpdate}
+              onPickLocalAppUpdate={handlePickLocalAppUpdate}
+              onInstallToApplications={handleInstallToApplications}
             />
           )}
           </div>
@@ -3928,6 +4028,81 @@ export function App() {
                   </div>
                 </>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Proactive Install / Replace-in-Applications Prompt (above Permission Gate) */}
+      {installContext?.shouldPromptInstall && !installPromptDismissed && (
+        <div
+          className="fixed inset-0 z-[55] bg-[#f5f5f7]/85 backdrop-blur-md flex flex-col"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="install-apps-title"
+        >
+          <div data-tauri-drag-region="deep" className="drag-region h-11 shrink-0" />
+          <div className="flex-1 flex items-center justify-center p-6 -mt-6">
+            <div className="w-full max-w-[440px] bg-white rounded-2xl border border-black/[0.08] shadow-[0_24px_64px_rgba(0,0,0,0.12)] p-6 space-y-5">
+              <div className="flex items-start gap-3.5">
+                <img
+                  src={ISOLA_ICON_SRC}
+                  alt="Isola"
+                  draggable={false}
+                  className="w-11 h-11 rounded-[11px] shadow-[0_4px_14px_rgba(0,0,0,0.16)] shrink-0 select-none"
+                />
+                <div className="space-y-1 min-w-0">
+                  <h2
+                    id="install-apps-title"
+                    className="text-[16px] font-semibold tracking-[-0.02em] text-[#1d1d1f]"
+                  >
+                    {installContext.targetExists
+                      ? "更新并替换「应用程序」中的 Isola"
+                      : "将 Isola 移至「应用程序」"}
+                  </h2>
+                  <p className="text-[12.5px] leading-relaxed text-[#6e6e73]">
+                    {installContext.otherRunningInstances.length > 0
+                      ? "检测到旧版 Isola 正在后台运行，点击将自动退出旧版、替换应用并重启，后台代理不断线。"
+                      : installContext.targetExists
+                      ? "将替换「应用程序」中的旧版 Isola 并自动重启，后台代理不断线。"
+                      : "移入「应用程序」后可保持系统权限稳定并支持一键更新。"}
+                  </p>
+                </div>
+              </div>
+
+              {installPromptError && (
+                <div className="rounded-xl px-3.5 py-2.5 bg-rose-50 border border-rose-200/80 text-[12px] text-rose-800 break-words">
+                  {installPromptError}
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  disabled={installingUpdate}
+                  onClick={() => void handleInstallToApplications()}
+                  className="btn-press w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-[13.5px] font-medium disabled:opacity-50"
+                >
+                  {installingUpdate ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Download className="w-4 h-4" />
+                  )}
+                  {installingUpdate
+                    ? "正在替换并重启..."
+                    : installContext.targetExists
+                    ? "替换旧版并重启"
+                    : "移动到「应用程序」并重启"}
+                </button>
+                <button
+                  type="button"
+                  disabled={installingUpdate}
+                  onClick={() => setInstallPromptDismissed(true)}
+                  className="btn-press w-full py-2 rounded-xl bg-black/[0.05] hover:bg-black/[0.09] text-[#424245] text-[12.5px] font-medium disabled:opacity-50"
+                >
+                  暂不移动
+                </button>
+              </div>
             </div>
           </div>
         </div>

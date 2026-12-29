@@ -195,6 +195,82 @@ mod macos_activation {
             handed_off
         }
     }
+
+    /// Ask another running macOS app PID to terminate gracefully via AppKit (`-[NSRunningApplication terminate]`).
+    /// Returns true if the process was found and accepted the terminate request.
+    pub(super) fn terminate_pid_appkit(pid: u32) -> bool {
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let mut accepted = false;
+            let running_cls = cls(b"NSRunningApplication\0");
+            if !running_cls.is_null() {
+                let f_lookup: extern "C" fn(*mut c_void, *mut c_void, i32) -> *mut c_void =
+                    std::mem::transmute(objc_msgSend as *const c_void);
+                let target = f_lookup(
+                    running_cls,
+                    sel(b"runningApplicationWithProcessIdentifier:\0"),
+                    pid as i32,
+                );
+                if !target.is_null() {
+                    let f_term: extern "C" fn(*mut c_void, *mut c_void) -> i8 =
+                        std::mem::transmute(objc_msgSend as *const c_void);
+                    accepted = f_term(target, sel(b"terminate\0")) != 0;
+                }
+            }
+            objc_autoreleasePoolPop(pool);
+            accepted
+        }
+    }
+
+    /// Bring another running macOS app PID to the foreground via AppKit.
+    pub(super) fn activate_pid_appkit(pid: u32) -> bool {
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let mut ok = false;
+            let running_cls = cls(b"NSRunningApplication\0");
+            if !running_cls.is_null() {
+                let f_lookup: extern "C" fn(*mut c_void, *mut c_void, i32) -> *mut c_void =
+                    std::mem::transmute(objc_msgSend as *const c_void);
+                let target = f_lookup(
+                    running_cls,
+                    sel(b"runningApplicationWithProcessIdentifier:\0"),
+                    pid as i32,
+                );
+                if !target.is_null() {
+                    let f_act: extern "C" fn(*mut c_void, *mut c_void, usize) -> i8 =
+                        std::mem::transmute(objc_msgSend as *const c_void);
+                    ok = f_act(
+                        target,
+                        sel(b"activateWithOptions:\0"),
+                        NS_APPLICATION_ACTIVATE_ALL_WINDOWS
+                            | NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS,
+                    ) != 0;
+                }
+            }
+            objc_autoreleasePoolPop(pool);
+            ok
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn terminate_pid_appkit(pid: u32) -> bool {
+    macos_activation::terminate_pid_appkit(pid)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn terminate_pid_appkit(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn activate_pid_appkit(pid: u32) -> bool {
+    macos_activation::activate_pid_appkit(pid)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn activate_pid_appkit(_pid: u32) -> bool {
+    false
 }
 
 /// If `exe` lives inside a macOS `.app` bundle (`.../Foo.app/Contents/MacOS/<bin>`),
@@ -210,6 +286,33 @@ pub(crate) fn resolve_macos_app_bundle_root(exe: &Path) -> Option<PathBuf> {
     }
     let bundle_root = contents_dir.parent()?;
     Some(bundle_root.to_path_buf())
+}
+
+/// Filter incoming launch arguments before carrying them across relaunch: drops macOS `-psn_*`
+/// and any stale `--wait-pid <n>` from a previous restart/update cycle.
+pub(crate) fn filter_relaunch_extra_args(extra_args: &[OsString]) -> Vec<OsString> {
+    let mut out = Vec::new();
+    let mut skip_next = false;
+    for a in extra_args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if let Some(s) = a.to_str() {
+            if s.starts_with("-psn_") {
+                continue;
+            }
+            if s == "--wait-pid" {
+                skip_next = true;
+                continue;
+            }
+            if s.starts_with("--wait-pid=") {
+                continue;
+            }
+        }
+        out.push(a.clone());
+    }
+    out
 }
 
 /// Build `/usr/bin/open` arguments to relaunch a macOS `.app` bundle in the **foreground**
@@ -283,7 +386,7 @@ pub(crate) fn hide_all_windows(app: &AppHandle) {
     });
 }
 
-pub(crate) const MENU_HIDE_KEEP_ID: &str = "app-hide-keep";
+pub(crate) const MENU_QUIT_ID: &str = "app-quit";
 
 pub(crate) fn is_keep_app_in_background(app: &AppHandle) -> bool {
     app.try_state::<ManagedState>()
@@ -296,46 +399,18 @@ pub(crate) fn is_keep_app_in_background(app: &AppHandle) -> bool {
         .unwrap_or(true)
 }
 
-pub(crate) fn quit_menu_label(keep_bg: bool) -> &'static str {
-    if keep_bg {
-        "隐藏界面（后台继续保护）"
-    } else {
-        "退出 Isola"
-    }
-}
-
-pub(crate) fn sync_quit_menu_labels(app: &AppHandle, keep_bg: bool) {
-    let label = quit_menu_label(keep_bg);
-    if let Some(mgr) = app.try_state::<ManagedState>() {
-        if let Ok(guard) = mgr.app_quit_item.lock() {
-            if let Some(ref item) = *guard {
-                let _ = item.set_text(label);
-            }
-        }
-        if let Ok(guard) = mgr.tray_quit_item.lock() {
-            if let Some(ref item) = *guard {
-                let _ = item.set_text(label);
-            }
-        }
-    }
-}
-
-/// Tauri's default macOS menu. When `keep_app_in_background` is enabled (default), Cmd+Q hides
-/// the window so the watchdog keeps running; when disabled in Settings, Cmd+Q quits Isola cleanly.
+/// Standard macOS application menu.
+/// Closing the window (`Cmd+W` / red close button) hides to the menu bar when
+/// `keep_app_in_background` is enabled, while `Cmd+Q` always quits Isola cleanly so
+/// users can exit or replace `Isola.app` without toggling background settings.
 pub(crate) fn build_app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
-    let keep_bg = is_keep_app_in_background(app);
-    let hide_keep = MenuItem::with_id(
+    let quit_item = MenuItem::with_id(
         app,
-        MENU_HIDE_KEEP_ID,
-        quit_menu_label(keep_bg),
+        MENU_QUIT_ID,
+        "退出 Isola",
         true,
         Some("CmdOrCtrl+Q"),
     )?;
-    if let Some(mgr) = app.try_state::<ManagedState>() {
-        if let Ok(mut slot) = mgr.app_quit_item.lock() {
-            *slot = Some(hide_keep.clone());
-        }
-    }
     let app_menu = Submenu::with_items(
         app,
         "Isola",
@@ -349,7 +424,7 @@ pub(crate) fn build_app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>>
             &PredefinedMenuItem::hide_others(app, None)?,
             &PredefinedMenuItem::show_all(app, None)?,
             &PredefinedMenuItem::separator(app)?,
-            &hide_keep,
+            &quit_item,
         ],
     )?;
     // Needed for Cmd+C / Cmd+V etc. to work inside the webview.
@@ -488,7 +563,10 @@ pub(crate) fn restart_app_inner(app: &AppHandle, mgr: &ManagedState) {
     #[cfg(target_os = "macos")]
     {
         if let Ok(exe) = tauri::process::current_binary(&app.env()) {
-            let extra_args: Vec<OsString> = app.env().args_os.iter().skip(1).cloned().collect();
+            let incoming: Vec<OsString> = app.env().args_os.iter().skip(1).cloned().collect();
+            let mut extra_args = filter_relaunch_extra_args(&incoming);
+            extra_args.push(OsString::from("--wait-pid"));
+            extra_args.push(OsString::from(std::process::id().to_string()));
             if let Some(bundle_root) = resolve_macos_app_bundle_root(&exe) {
                 // 1. Yield macOS 14+ cooperative activation to our own bundle ID while still active.
                 // Must not block the main thread waiting for a closure dispatched to the main thread!
@@ -519,6 +597,7 @@ pub(crate) fn restart_app_inner(app: &AppHandle, mgr: &ManagedState) {
                     .map(|o| o.status.success())
                     .unwrap_or(false);
                 if ok {
+                    crate::updater::cleanup_single_instance_socket();
                     app.cleanup_before_exit();
                     std::process::exit(0);
                 }
@@ -557,6 +636,7 @@ pub(crate) fn restart_app_inner(app: &AppHandle, mgr: &ManagedState) {
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     }
+                    crate::updater::cleanup_single_instance_socket();
                     app.cleanup_before_exit();
                     std::process::exit(0);
                 }
@@ -609,6 +689,16 @@ mod tests {
                 OsString::from("/Applications/Isola.app"),
             ]
         );
+
+        // Stale `--wait-pid` args are stripped before appending a fresh one.
+        let filtered = filter_relaunch_extra_args(&[
+            OsString::from("-psn_0_1"),
+            OsString::from("--wait-pid"),
+            OsString::from("4242"),
+            OsString::from("--wait-pid=9999"),
+            OsString::from("--keep"),
+        ]);
+        assert_eq!(filtered, vec![OsString::from("--keep")]);
     }
 
 }

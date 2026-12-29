@@ -363,6 +363,41 @@ export interface BackgroundPersistenceSettings {
   browserBrokerEnabled: boolean;
 }
 
+export interface RunningPeerInfo {
+  pid: number;
+  bundlePath: string | null;
+  version: string | null;
+}
+
+export interface AppInstallContext {
+  currentVersion: string;
+  currentBundlePath: string | null;
+  targetInstallPath: string;
+  runningInBundle: boolean;
+  runningFromTarget: boolean;
+  runningFromTransientLocation: boolean;
+  targetExists: boolean;
+  targetVersion: string | null;
+  otherRunningInstances: RunningPeerInfo[];
+  shouldPromptInstall: boolean;
+  hostArch: string;
+}
+
+export interface AppUpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string | null;
+  latestTag: string | null;
+  hasUpdate: boolean;
+  releaseUrl: string | null;
+  releaseNotes: string | null;
+  publishedAt: string | null;
+  assetName: string;
+  downloadUrl: string | null;
+  sha256Url: string | null;
+  routeUsed: string | null;
+  message: string;
+}
+
 export interface AppState {
   version: number;
   defaultAccountId: string;

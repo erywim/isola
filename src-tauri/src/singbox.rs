@@ -767,9 +767,13 @@ pub fn find_singbox_binary() -> Option<PathBuf> {
                 }
             }
         }
-        if is_usable_singbox_binary(&bundled) {
-            return Some(bundled);
-        }
+        // Never fall back to executing `bundled` directly inside `Isola.app/Contents/Resources/`:
+        // a LaunchAgent holding an open binary inside the `.app` bundle would lock `Isola.app`
+        // and block macOS Finder / in-app updates from replacing the bundle.
+        eprintln!(
+            "[Isola] 复制内置 sing-box 到 {} 失败，已跳过直接从 .app 包内运行以防锁死应用更新",
+            managed.display()
+        );
     }
     // Prefer Homebrew prefix matching the host CPU architecture (arm64: /opt/homebrew, Intel: /usr/local)
     let brew_candidates: [&str; 2] = if sys_fast::host_cpu_arch() == "x86_64" {

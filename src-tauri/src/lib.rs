@@ -15,6 +15,7 @@ pub mod split_relay;
 pub mod storage;
 pub mod sys_fast;
 pub mod traffic;
+pub mod updater;
 pub mod window_mgmt;
 
 use serde::Serialize;
@@ -36,8 +37,7 @@ use crate::antigravity::{
 };
 use crate::hardware_slots::cleanup_all_hardware_slot_signin_sessions;
 use crate::installer::{
-    init_app_management_launch_snapshot, is_app_management_effective, run_automatic_maintenance,
-    run_preflight,
+    init_app_management_launch_snapshot, run_automatic_maintenance, run_preflight,
 };
 use crate::magpie_bridge::{
     magpie_config_dir, sync_magpie_providers_proxies, terminate_magpie_binding_processes,
@@ -60,8 +60,8 @@ use crate::traffic::{
     build_loopback_stats_client, TrafficResetScope, TrafficSnapshot, TrafficTracker,
 };
 use crate::window_mgmt::{
-    build_app_menu, hide_all_windows, is_keep_app_in_background, quit_menu_label,
-    restart_app_inner, show_and_focus_main_window, watchdog_tick, MENU_HIDE_KEEP_ID,
+    build_app_menu, hide_all_windows, is_keep_app_in_background, restart_app_inner,
+    show_and_focus_main_window, watchdog_tick, MENU_QUIT_ID,
 };
 
 #[derive(Default)]
@@ -102,11 +102,7 @@ pub struct ManagedState {
     pub pending_notification_target: Mutex<Option<NotificationClickTarget>>,
     /// Live health summary line inside the macOS menu bar tray menu.
     pub tray_status_item: Mutex<Option<MenuItem<tauri::Wry>>>,
-    /// Tray menu quit/hide item whose label reflects `persistence.keep_app_in_background`.
-    pub tray_quit_item: Mutex<Option<MenuItem<tauri::Wry>>>,
-    /// App menu Cmd+Q item whose label reflects `persistence.keep_app_in_background`.
-    pub app_quit_item: Mutex<Option<MenuItem<tauri::Wry>>>,
-    /// Set during in-app restart so `RunEvent::Exit` leaves sing-box running across relaunch.
+    /// Set during in-app restart or atomic update so `RunEvent::Exit` leaves sing-box running across relaunch.
     pub is_restarting: AtomicBool,
     /// Tracks whether the initially hidden main window has been revealed after first paint.
     pub main_window_revealed: AtomicBool,
@@ -1137,6 +1133,9 @@ async fn get_logs(max_lines: Option<usize>) -> Vec<String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Enforce single-instance focus/takeover before touching sockets, tray icons, or split relay.
+    crate::updater::handle_startup_single_instance();
+
     // Capture App Management TCC permission state at process launch so we know if a newly granted
     // permission in System Settings still requires quitting & reopening Isola to take effect.
     let _ = init_app_management_launch_snapshot();
@@ -1167,8 +1166,6 @@ pub fn run() {
         recent_failed_clash_candidates: Mutex::new(HashMap::new()),
         pending_notification_target: Mutex::new(None),
         tray_status_item: Mutex::new(None),
-        tray_quit_item: Mutex::new(None),
-        app_quit_item: Mutex::new(None),
         is_restarting: AtomicBool::new(false),
         main_window_revealed: AtomicBool::new(false),
     };
@@ -1177,15 +1174,15 @@ pub fn run() {
         .manage(managed)
         .menu(build_app_menu)
         .on_menu_event(|app_handle, event| {
-            if event.id.as_ref() == MENU_HIDE_KEEP_ID {
-                if is_keep_app_in_background(app_handle) {
-                    hide_all_windows(app_handle);
-                } else {
-                    app_handle.exit(0);
-                }
+            if event.id.as_ref() == MENU_QUIT_ID {
+                app_handle.exit(0);
             }
         })
         .setup(move |app| {
+            // Listen for duplicate launches (FOCUS) or newer-version takeover requests (QUIT).
+            crate::updater::start_single_instance_listener(app.handle().clone());
+            std::thread::spawn(crate::updater::cleanup_stale_update_staging);
+
             // Register native macOS UNUserNotificationCenter delegate during applicationDidFinishLaunching
             // so notifications come from Isola (not Script Editor) and clicking routes directly to the detail view.
             macos_notifications::init(app.handle().clone());
@@ -1363,20 +1360,12 @@ pub fn run() {
             let sweep_item =
                 MenuItem::with_id(app, "sweep", "立即巡检全部通道", true, None::<&str>)?;
             let reload_item = MenuItem::with_id(app, "reload", "重载代理引擎", true, None::<&str>)?;
+            let check_update_item =
+                MenuItem::with_id(app, "check_update", "检查更新…", true, None::<&str>)?;
             let restart_item =
                 MenuItem::with_id(app, "restart", "重启 Isola", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
-            let keep_bg = is_keep_app_in_background(app.handle());
-            let quit_item = MenuItem::with_id(
-                app,
-                "quit",
-                quit_menu_label(keep_bg),
-                true,
-                None::<&str>,
-            )?;
-            if let Ok(mut slot) = app.state::<ManagedState>().tray_quit_item.lock() {
-                *slot = Some(quit_item.clone());
-            }
+            let quit_item = MenuItem::with_id(app, "quit", "退出 Isola", true, None::<&str>)?;
             let menu = Menu::with_items(
                 app,
                 &[
@@ -1385,6 +1374,7 @@ pub fn run() {
                     &show_item,
                     &sweep_item,
                     &reload_item,
+                    &check_update_item,
                     &restart_item,
                     &sep,
                     &quit_item,
@@ -1412,16 +1402,16 @@ pub fn run() {
                             }
                         });
                     }
+                    "check_update" => {
+                        show_and_focus_main_window(app_handle);
+                        let _ = app_handle.emit("open-settings-check-update", ());
+                    }
                     "restart" => {
                         let mgr = app_handle.state::<ManagedState>();
                         restart_app_inner(app_handle, &mgr);
                     }
                     "quit" => {
-                        if is_keep_app_in_background(app_handle) {
-                            hide_all_windows(app_handle);
-                        } else {
-                            app_handle.exit(0);
-                        }
+                        app_handle.exit(0);
                     }
                     _ => {}
                 })
@@ -1531,6 +1521,11 @@ pub fn run() {
             commands::accounts::reveal_app_in_finder,
             commands::accounts::restart_app,
             commands::accounts::quit_app,
+            updater::get_app_install_context,
+            updater::install_current_app_to_applications,
+            updater::check_app_update,
+            updater::download_and_install_app_update,
+            updater::pick_and_install_local_app_update,
             commands::antigravity::get_service_accounts_runtime,
             commands::antigravity::create_service_account,
             commands::antigravity::update_service_account,
@@ -1565,23 +1560,10 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Isola")
         .run(|app_handle, event| match event {
-            tauri::RunEvent::ExitRequested { code: None, api, .. } => {
-                // While macOS App Management permission is missing or awaiting restart to take effect,
-                // allow System Settings' "退出并重新打开" (Quit & Reopen) prompt to cleanly exit & relaunch Isola.
-                if !is_app_management_effective() {
-                    return;
-                }
-                if !is_keep_app_in_background(app_handle) {
-                    return;
-                }
-                // Keep running hidden (watchdog stays alive). Cmd+Q never gets here
-                // (it is our own menu item, see build_app_menu). Programmatic exits (restart,
-                // code Some) are not affected.
-                api.prevent_exit();
-                hide_all_windows(app_handle);
-            }
             tauri::RunEvent::Exit => {
+                crate::updater::cleanup_single_instance_socket();
                 let mgr = app_handle.state::<ManagedState>();
+                crate::commands::nodes::close_embedded_session_inner(app_handle, &mgr);
                 mgr.traffic.flush_now();
                 cleanup_all_hardware_slot_signin_sessions();
                 crate::magpie_bridge::cancel_magpie_signin_hidden_session();

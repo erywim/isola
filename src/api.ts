@@ -3,7 +3,9 @@ import type {
   AccountRuntimeInfo,
   ActionFeedback,
   AntigravityClashStatus,
+  AppInstallContext,
   AppState,
+  AppUpdateCheckResult,
   BatchImportResult,
   BrowserMode,
   DownloadNetworkMode,
@@ -308,6 +310,26 @@ export const api = {
   revealAppInFinder: () => invoke<ActionFeedback>("reveal_app_in_finder"),
   restartApp: () => invoke<void>("restart_app"),
   quitApp: () => invoke<void>("quit_app"),
+  getAppInstallContext: () =>
+    invoke<AppInstallContext>("get_app_install_context"),
+  installCurrentAppToApplications: () =>
+    invoke<ActionFeedback>("install_current_app_to_applications"),
+  checkAppUpdate: (downloadProxy?: string | null) =>
+    invoke<AppUpdateCheckResult>("check_app_update", {
+      downloadProxy: downloadProxy?.trim() || null,
+    }),
+  downloadAndInstallAppUpdate: (
+    tag?: string | null,
+    downloadProxy?: string | null
+  ) =>
+    invoke<ActionFeedback>("download_and_install_app_update", {
+      tag: tag?.trim() || null,
+      downloadProxy: downloadProxy?.trim() || null,
+    }),
+  pickAndInstallLocalAppUpdate: (path?: string | null) =>
+    invoke<ActionFeedback>("pick_and_install_local_app_update", {
+      path: path?.trim() || null,
+    }),
 
   // Multi-provider service accounts (Antigravity / future OpenAI) & Clash Verge Antigravity routing
   getServiceAccountsRuntime: (provider?: ServiceProvider | null) =>

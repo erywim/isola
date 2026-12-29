@@ -2,7 +2,9 @@ import React, { useState } from "react";
 import { Loader2 } from "lucide-react";
 import type {
   ActionFeedback,
+  AppInstallContext,
   AppState,
+  AppUpdateCheckResult,
   EngineStatus,
   PreflightReport,
 } from "../types";
@@ -11,6 +13,10 @@ interface Props {
   state: AppState | null;
   engine: EngineStatus | null;
   preflight: PreflightReport | null;
+  installContext: AppInstallContext | null;
+  updateInfo: AppUpdateCheckResult | null;
+  checkingUpdate: boolean;
+  installingUpdate: boolean;
   onUpdatePersistence: (input: {
     keepAppInBackground?: boolean;
     singboxAutostart?: boolean;
@@ -20,6 +26,10 @@ interface Props {
   onOpenLoginItems: () => Promise<void>;
   onStopEngine: () => Promise<void>;
   onQuitApp: () => Promise<void>;
+  onCheckAppUpdate: () => Promise<void>;
+  onDownloadAndInstallUpdate: (tag?: string | null) => Promise<void>;
+  onPickLocalAppUpdate: () => Promise<void>;
+  onInstallToApplications: () => Promise<void>;
 }
 
 const ToggleSwitch: React.FC<{
@@ -54,11 +64,19 @@ export const SettingsView: React.FC<Props> = React.memo(({
   state,
   engine,
   preflight,
+  installContext,
+  updateInfo,
+  checkingUpdate,
+  installingUpdate,
   onUpdatePersistence,
   onRunPreflightAction,
   onOpenLoginItems,
   onStopEngine,
   onQuitApp,
+  onCheckAppUpdate,
+  onDownloadAndInstallUpdate,
+  onPickLocalAppUpdate,
+  onInstallToApplications,
 }) => {
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
@@ -71,6 +89,12 @@ export const SettingsView: React.FC<Props> = React.memo(({
 
   const pfGuard = preflight?.pfGuard;
   const pfInstalled = Boolean(pfGuard?.daemonInstalled || pfGuard?.active);
+  const currentVersion =
+    updateInfo?.currentVersion ?? installContext?.currentVersion ?? "0.1.0";
+  const showInstallToAppsRow = Boolean(
+    installContext?.runningInBundle && !installContext.runningFromTarget
+  );
+  const anyBusy = busyKey !== null || checkingUpdate || installingUpdate;
 
   const runBusy = async (key: string, fn: () => Promise<unknown>) => {
     setBusyKey(key);
@@ -90,8 +114,6 @@ export const SettingsView: React.FC<Props> = React.memo(({
       })
     );
 
-  const showQuickExitBar = !keepApp || (engine?.running && !singboxAuto);
-
   return (
     <div className="space-y-6">
       {/* Section 1: Background Persistence */}
@@ -106,14 +128,14 @@ export const SettingsView: React.FC<Props> = React.memo(({
                 保持后台常驻与开机自启
               </div>
               <div className="text-[12px] text-[#86868b] mt-0.5">
-                默认开启；关闭后退出应用即停止后台与自启
+                默认开启；退出或更新应用时代理内核保持运行
               </div>
             </div>
             <div className="flex items-center gap-3 shrink-0">
               {isPartial && (
                 <button
                   type="button"
-                  disabled={busyKey !== null}
+                  disabled={anyBusy}
                   onClick={() => handleMasterToggle(true)}
                   className="btn-press text-[12px] font-medium text-[#0071e3] hover:underline disabled:opacity-50"
                 >
@@ -123,7 +145,7 @@ export const SettingsView: React.FC<Props> = React.memo(({
               <ToggleSwitch
                 checked={anyOn}
                 loading={busyKey === "master"}
-                disabled={busyKey !== null}
+                disabled={anyBusy}
                 ariaLabel="保持后台常驻与开机自启"
                 onChange={handleMasterToggle}
               />
@@ -136,13 +158,13 @@ export const SettingsView: React.FC<Props> = React.memo(({
                 关闭窗口时隐藏到菜单栏
               </div>
               <div className="text-[11.5px] text-[#86868b] mt-0.5">
-                保持监控与防护运行；关闭后点红叉或 Cmd+Q 直接退出
+                点关闭按钮隐藏到菜单栏；菜单栏或 Cmd+Q 可随时退出
               </div>
             </div>
             <ToggleSwitch
               checked={keepApp}
               loading={busyKey === "keep_app"}
-              disabled={busyKey !== null}
+              disabled={anyBusy}
               ariaLabel="关闭窗口时隐藏到菜单栏"
               onChange={(next) =>
                 void runBusy("keep_app", () =>
@@ -164,7 +186,7 @@ export const SettingsView: React.FC<Props> = React.memo(({
                     {" · "}
                     <button
                       type="button"
-                      disabled={busyKey !== null}
+                      disabled={anyBusy}
                       onClick={() => void runBusy("login_items", onOpenLoginItems)}
                       className="text-amber-700 font-medium hover:underline"
                     >
@@ -177,7 +199,7 @@ export const SettingsView: React.FC<Props> = React.memo(({
             <ToggleSwitch
               checked={singboxAuto}
               loading={busyKey === "singbox_auto"}
-              disabled={busyKey !== null}
+              disabled={anyBusy}
               ariaLabel="开机自启代理内核"
               onChange={(next) =>
                 void runBusy("singbox_auto", () =>
@@ -199,7 +221,7 @@ export const SettingsView: React.FC<Props> = React.memo(({
             <ToggleSwitch
               checked={brokerEnabled}
               loading={busyKey === "broker"}
-              disabled={busyKey !== null}
+              disabled={anyBusy}
               ariaLabel="沙箱登录浏览器中转"
               onChange={(next) =>
                 void runBusy("broker", () =>
@@ -209,34 +231,130 @@ export const SettingsView: React.FC<Props> = React.memo(({
             />
           </div>
 
-          {showQuickExitBar && (
-            <div className="px-4 py-2.5 bg-[#fbfbfd] flex items-center justify-end gap-2">
-              {engine?.running && !singboxAuto && (
+          <div className="px-4 py-2.5 bg-[#fbfbfd] flex items-center justify-end gap-2">
+            {engine?.running && !singboxAuto && (
+              <button
+                type="button"
+                disabled={anyBusy}
+                onClick={() => void runBusy("stop_engine", onStopEngine)}
+                className="btn-press px-3 py-1 rounded-lg bg-black/[0.05] hover:bg-black/[0.09] text-[#1d1d1f] text-[12px] font-medium disabled:opacity-50"
+              >
+                {busyKey === "stop_engine" ? "停止中..." : "停止代理内核"}
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={anyBusy}
+              onClick={() => void runBusy("quit", onQuitApp)}
+              className="btn-press px-3 py-1 rounded-lg bg-black/[0.05] hover:bg-rose-50 text-[#424245] hover:text-rose-700 text-[12px] font-medium disabled:opacity-50"
+            >
+              {singboxAuto ? "退出 Isola" : "退出并停止后台"}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Section 2: App Updates */}
+      <section>
+        <h2 className="px-1 mb-2 text-[12px] font-medium text-[#6e6e73]">
+          软件更新
+        </h2>
+        <div className="mac-card rounded-2xl overflow-hidden divide-y divide-black/[0.06]">
+          <div className="px-4 py-3.5 flex items-center justify-between gap-4">
+            <div className="min-w-0">
+              <div className="text-[13px] font-medium text-[#1d1d1f]">
+                Isola v{currentVersion}
+              </div>
+              <div className="text-[11.5px] text-[#86868b] mt-0.5 truncate">
+                {updateInfo
+                  ? updateInfo.message
+                  : "在线检查并原子替换新版本，更新期间代理不断线"}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {updateInfo?.hasUpdate && updateInfo.latestTag ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={anyBusy}
+                    onClick={() => void onCheckAppUpdate()}
+                    className="btn-press px-2.5 py-1.5 rounded-lg bg-black/[0.05] hover:bg-black/[0.09] text-[#424245] text-[12px] font-medium disabled:opacity-50"
+                  >
+                    {checkingUpdate ? "检查中..." : "重新检查"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={anyBusy}
+                    onClick={() =>
+                      void onDownloadAndInstallUpdate(updateInfo.latestTag)
+                    }
+                    className="btn-press px-3 py-1.5 rounded-lg bg-[#0071e3] hover:bg-[#0077ed] text-white text-[12px] font-medium disabled:opacity-50"
+                  >
+                    {installingUpdate ? "下载替换中..." : "更新并重启"}
+                  </button>
+                </>
+              ) : (
                 <button
                   type="button"
-                  disabled={busyKey !== null}
-                  onClick={() => void runBusy("stop_engine", onStopEngine)}
-                  className="btn-press px-3 py-1 rounded-lg bg-black/[0.05] hover:bg-black/[0.09] text-[#1d1d1f] text-[12px] font-medium disabled:opacity-50"
+                  disabled={anyBusy}
+                  onClick={() => void onCheckAppUpdate()}
+                  className="btn-press px-3 py-1.5 rounded-lg bg-black/[0.05] hover:bg-black/[0.09] text-[#1d1d1f] text-[12px] font-medium disabled:opacity-50"
                 >
-                  {busyKey === "stop_engine" ? "停止中..." : "停止代理内核"}
+                  {checkingUpdate ? "检查中..." : "检查更新"}
                 </button>
               )}
-              {!keepApp && (
-                <button
-                  type="button"
-                  disabled={busyKey !== null}
-                  onClick={() => void runBusy("quit", onQuitApp)}
-                  className="btn-press px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[12px] font-medium disabled:opacity-50"
-                >
-                  {singboxAuto ? "退出应用" : "退出并停止后台"}
-                </button>
-              )}
+            </div>
+          </div>
+
+          <div className="px-4 py-3 flex items-center justify-between gap-4">
+            <div className="min-w-0">
+              <div className="text-[13px] font-medium text-[#1d1d1f]">
+                本地安装包更新
+              </div>
+              <div className="text-[11.5px] text-[#86868b] mt-0.5">
+                选择 .app、.zip 或 .dmg，自动退出旧版并覆盖安装
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={anyBusy}
+              onClick={() => void onPickLocalAppUpdate()}
+              className="btn-press shrink-0 px-3 py-1.5 rounded-lg bg-black/[0.05] hover:bg-black/[0.09] text-[#1d1d1f] text-[12px] font-medium disabled:opacity-50"
+            >
+              {installingUpdate ? "替换中..." : "选择文件"}
+            </button>
+          </div>
+
+          {showInstallToAppsRow && (
+            <div className="px-4 py-3 flex items-center justify-between gap-4">
+              <div className="min-w-0">
+                <div className="text-[13px] font-medium text-[#1d1d1f]">
+                  安装到「应用程序」
+                </div>
+                <div className="text-[11.5px] text-[#86868b] mt-0.5">
+                  {installContext?.targetExists
+                    ? "自动退出旧版并替换「应用程序」中的 Isola"
+                    : "移入「应用程序」以保持权限稳定并支持一键更新"}
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={anyBusy}
+                onClick={() => void onInstallToApplications()}
+                className="btn-press shrink-0 px-3 py-1.5 rounded-lg bg-[#0071e3] hover:bg-[#0077ed] text-white text-[12px] font-medium disabled:opacity-50"
+              >
+                {installingUpdate
+                  ? "替换中..."
+                  : installContext?.targetExists
+                  ? "替换并重启"
+                  : "移动并重启"}
+              </button>
             </div>
           )}
         </div>
       </section>
 
-      {/* Section 2: Root System Guard */}
+      {/* Section 3: Root System Guard */}
       <section>
         <h2 className="px-1 mb-2 text-[12px] font-medium text-[#6e6e73]">
           系统护栏
@@ -255,7 +373,7 @@ export const SettingsView: React.FC<Props> = React.memo(({
             </div>
             <button
               type="button"
-              disabled={busyKey !== null}
+              disabled={anyBusy}
               onClick={() =>
                 void runBusy("pf_guard", () =>
                   onRunPreflightAction(
