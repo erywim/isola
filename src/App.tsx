@@ -3454,6 +3454,7 @@ export function App() {
               onDeleteCheckerSite={handleDeleteCheckerSite}
               onCopyText={handleCopyText}
               onGoToNodes={goToNodes}
+              onToggleNodeLocalSocks={handleToggleNodeLocalSocks}
               hardwareSlotsOverview={hardwareSlotsOverview}
               onPrepareHardwareSlotComponent={handlePrepareHardwareSlotComponent}
               onCreateHardwareSlot={handleCreateHardwareSlot}

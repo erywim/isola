@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowDownCircle,
   ArrowUpCircle,
+  BookOpen,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -29,6 +30,7 @@ import type {
   AppState,
   BrowserMode,
   DownloadNetworkMode,
+  EngineStatus,
   HardwareSlot,
   HardwareSlotComponentKey,
   HardwareSlotDownloadProgress,
@@ -38,9 +40,11 @@ import type {
   HardwareSlotsOverview,
   MagpieBridgeStatus,
 } from "../types";
+import { FingerprintBrowserTutorialModal } from "./FingerprintBrowserTutorialModal";
 
 export interface HardwareSlotsSectionProps {
   state: AppState;
+  engine?: EngineStatus | null;
   overview: HardwareSlotsOverview | null;
   magpieBridge: MagpieBridgeStatus | null;
   componentsPanelSignal: number;
@@ -86,6 +90,11 @@ export interface HardwareSlotsSectionProps {
   onOpenNodeReport: (nodeId: string) => void;
   onCopyText: (text: string, label: string) => void;
   onGoToNodes: () => void;
+  onToggleNodeLocalSocks?: (
+    nodeId: string,
+    enabled: boolean,
+    customPort?: number | null
+  ) => Promise<void>;
 }
 
 const EMPTY_SLOTS: HardwareSlot[] = [];
@@ -109,6 +118,7 @@ function formatSpeed(bytesPerSec: number): string {
 
 export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = React.memo(({
   state,
+  engine = null,
   overview,
   magpieBridge,
   componentsPanelSignal,
@@ -129,6 +139,7 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = React.m
   onOpenNodeReport,
   onCopyText,
   onGoToNodes,
+  onToggleNodeLocalSocks,
 }) => {
   const slots = state.hardwareSlots ?? EMPTY_SLOTS;
   const components = overview?.components;
@@ -152,6 +163,7 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = React.m
   const [signinCallbackInput, setSigninCallbackInput] = useState("");
   const [signinSubmitting, setSigninSubmitting] = useState(false);
   const [signinError, setSigninError] = useState<string | null>(null);
+  const [tutorialOpen, setTutorialOpen] = useState(false);
   const signinReqIdRef = useRef(0);
   const activeSigninSlotIdRef = useRef<string | null>(null);
   const onCancelSigninRef = useRef(onCancelSignin);
@@ -202,6 +214,7 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = React.m
     setSigninError(null);
     setSigninLoading(false);
     setSigninSubmitting(false);
+    setTutorialOpen(false);
     if (slotId) {
       void onCancelSignin(slotId);
     }
@@ -1708,6 +1721,38 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = React.m
                         <Copy className="w-3.5 h-3.5" />
                         复制登录链接（给指纹浏览器）
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => setTutorialOpen(true)}
+                        className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0071e3]/10 hover:bg-[#0071e3]/16 text-[#0071e3] text-[12px] font-medium"
+                        title="查看从开启 SOCKS5 到 AdsPower 填入代理及完成授权的保姆级教程"
+                      >
+                        <BookOpen className="w-3.5 h-3.5" />
+                        保姆级教程
+                      </button>
+                      {(() => {
+                        const pickedNode = signinModalSlot.nodeId
+                          ? nodeMap.get(signinModalSlot.nodeId)
+                          : undefined;
+                        if (!pickedNode?.localSocksEnabled || !pickedNode.localSocksPort) {
+                          return null;
+                        }
+                        return (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onCopyText(
+                                `socks5://127.0.0.1:${pickedNode.localSocksPort}`,
+                                "节点本地 SOCKS5 地址"
+                              )
+                            }
+                            className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-black/[0.05] hover:bg-black/[0.09] text-[#1d1d1f] text-[12px] font-mono"
+                          >
+                            <Copy className="w-3.5 h-3.5 text-[#6e6e73]" />
+                            socks5://127.0.0.1:{pickedNode.localSocksPort}
+                          </button>
+                        );
+                      })()}
                     </div>
                   </div>
 
@@ -1785,6 +1830,23 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = React.m
           </div>
         </div>
       )}
+
+      {/* Beginner-Friendly Fingerprint Browser (AdsPower) Tutorial Modal */}
+      <FingerprintBrowserTutorialModal
+        open={tutorialOpen && signinModalSlot !== null}
+        onClose={() => setTutorialOpen(false)}
+        node={
+          signinModalSlot?.nodeId
+            ? nodeMap.get(signinModalSlot.nodeId) ?? null
+            : null
+        }
+        engine={engine}
+        oauthUrl={signinSession?.oauthUrl ?? null}
+        contextLabel={signinModalSlot ? `硬件槽 · ${signinModalSlot.name}` : null}
+        onCopyText={onCopyText}
+        onToggleNodeLocalSocks={onToggleNodeLocalSocks}
+        onGoToNodes={onGoToNodes}
+      />
     </section>
   );
 });

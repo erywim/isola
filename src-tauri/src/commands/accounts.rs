@@ -1082,33 +1082,69 @@ pub async fn start_magpie_safe_signin(
     .await
     .map_err(|e| format!("安全登录前置检查线程异常: {e}"))??;
 
-    let (snapshot, slot, node_name, before) = {
-        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+    let (next_state, slot, node_name, before) = {
+        let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let mut next = guard.clone();
+        let before = capture_session_ports(&next);
         let slot =
-            prepare_and_launch_magpie_signin(&mut guard, &node_id, BrowserMode::CopyUrl, timezone)?;
-        let before = capture_session_ports(&guard);
-        let _ = auto_resolve_port_conflicts(&mut guard)?;
-        save_state(&guard)?;
-        sync_runtime_scripts(&guard)?;
-        let nname = guard
+            prepare_and_launch_magpie_signin(&mut next, &node_id, BrowserMode::CopyUrl, timezone)?;
+        let _ = auto_resolve_port_conflicts(&mut next)?;
+        sync_runtime_scripts(&next)?;
+        let nname = next
             .nodes
             .iter()
             .find(|n| n.id == slot.node_id)
             .map(|n| n.name.clone())
             .unwrap_or_else(|| slot.node_id.clone());
-        let latest_slot = guard.magpie_signin_slot.clone().unwrap_or(slot);
-        (guard.clone(), latest_slot, nname, before)
+        let latest_slot = next.magpie_signin_slot.clone().unwrap_or(slot);
+        (next, latest_slot, nname, before)
     };
     let singbox = Arc::clone(&mgr.singbox);
-    tokio::task::spawn_blocking(move || -> Result<MagpieSigninSessionInfo, String> {
-        terminate_sessions_on_moved_ports(&before, &snapshot)?;
-
-        // Ensure sing-box is listening on the slot's dedicated port BEFORE spawning hidden Magpie login!
-        singbox.start_or_reload(&snapshot)?;
-        start_magpie_signin_hidden_session(&slot, &node_name)
+    let next_for_reload = next_state.clone();
+    // Reload sing-box onto the new sign-in slot BEFORE committing `magpie_signin_slot` into live
+    // `mgr.app_state` so the 4s UI poller never sees an unlistening `:2081` or config-drift flash!
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        terminate_sessions_on_moved_ports(&before, &next_for_reload)?;
+        singbox.start_or_reload(&next_for_reload)?;
+        Ok(())
     })
     .await
-    .map_err(|e| format!("启动安全登录通道线程异常: {e}"))?
+    .map_err(|e| format!("重载安全登录端口线程异常: {e}"))??;
+
+    // sing-box is now live & listening on `slot.local_port`: commit state atomically.
+    {
+        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        *guard = next_state;
+        save_state(&guard)?;
+    }
+
+    let slot_for_spawn = slot.clone();
+    let node_name_for_spawn = node_name.clone();
+    let spawned = tokio::task::spawn_blocking(move || {
+        start_magpie_signin_hidden_session(&slot_for_spawn, &node_name_for_spawn)
+    })
+    .await
+    .map_err(|e| format!("启动安全登录通道线程异常: {e}"))?;
+
+    match spawned {
+        Ok(info) => Ok(info),
+        Err(err) => {
+            // Roll back the temporary sign-in slot cleanly so no dangling port remains in UI/sing-box.
+            let rollback_state = {
+                let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+                guard.magpie_signin_slot = None;
+                let _ = save_state(&guard);
+                let _ = sync_runtime_scripts(&guard);
+                guard.clone()
+            };
+            let sb = Arc::clone(&mgr.singbox);
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = auto_reload_singbox_if_running(&sb, &rollback_state);
+            })
+            .await;
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]

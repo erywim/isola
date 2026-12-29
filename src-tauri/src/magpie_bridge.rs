@@ -1137,6 +1137,9 @@ pub fn try_auto_bind_completed_signin(state: &mut AppState) -> Option<String> {
     }
     state.magpie_signin_slot = None;
     cancel_magpie_signin_hidden_session();
+    // Clear any stale pending OAuth URL from a previous attempt so the background banner never
+    // shows an outdated link behind the sign-in modal.
+    crate::accounts::clear_pending_login_url();
     Some(email_masked)
 }
 
@@ -1431,6 +1434,9 @@ pub fn start_magpie_signin_hidden_session(
     )?;
 
     cancel_magpie_signin_hidden_session();
+    // Clear any stale pending OAuth URL from a previous attempt so the background banner never
+    // shows an outdated link behind the sign-in modal.
+    crate::accounts::clear_pending_login_url();
 
     let home = home_dir();
     let path_env = format!(
@@ -1523,6 +1529,17 @@ pub fn start_magpie_signin_hidden_session(
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                if found_url.is_none() {
+                    if let Some(pending) = crate::accounts::read_pending_login_url() {
+                        if pending.account_id == "magpie-signin"
+                            && pending.url.starts_with("https://")
+                        {
+                            found_url = Some(pending.url);
+                            url_found_at = Some(Instant::now());
+                            crate::accounts::clear_pending_login_url();
+                        }
+                    }
+                }
                 if let Some(t) = url_found_at {
                     if t.elapsed() >= Duration::from_millis(500) {
                         break;
@@ -1569,6 +1586,14 @@ pub fn start_magpie_signin_hidden_session(
     } else {
         teardown_magpie_signin_session(sess);
         return Err("内部状态锁异常，无法保存 Magpie 登录会话".to_string());
+    }
+
+    // Consume any matching `magpie-signin` pending-login file so the link isn't duplicated behind
+    // the in-app modal.
+    if crate::accounts::read_pending_login_url()
+        .is_some_and(|p| p.account_id == "magpie-signin")
+    {
+        crate::accounts::clear_pending_login_url();
     }
 
     Ok(MagpieSigninSessionInfo {

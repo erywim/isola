@@ -4056,15 +4056,20 @@ impl SingboxManager {
         let autostart_loaded = is_launch_agent_loaded();
         let autostart_disabled_by_system = is_launch_agent_disabled_by_system();
 
+        // If `start_or_reload` is actively swapping sing-box right now, suppress transient
+        // "config drift" / "port not listening" alarms until the reload finishes moments later.
+        let reloading_now = self.lifecycle_lock.try_lock().is_err();
+
         let cfg_path = singbox_config_path();
         let cached_disk = read_cached_disk_config(&cfg_path);
         let mut fail_closed_verified = cached_disk.as_ref().map(|(_, fc)| *fc).unwrap_or(false);
-        let config_in_sync = is_live_config_in_sync_preloaded(
-            state,
-            pid,
-            cached_disk.as_ref().map(|(v, _)| v.as_ref()),
-            Some(autostart_loaded),
-        );
+        let config_in_sync = reloading_now
+            || is_live_config_in_sync_preloaded(
+                state,
+                pid,
+                cached_disk.as_ref().map(|(v, _)| v.as_ref()),
+                Some(autostart_loaded),
+            );
 
         let mut last_error = self.last_error.lock().ok().and_then(|g| g.clone());
 
@@ -4178,6 +4183,11 @@ impl SingboxManager {
                 b.consecutive_failures = rec.consecutive_failures;
             }
             if !b.listening {
+                if reloading_now && !foreign.contains(&b.port) {
+                    b.health = "checking".to_string();
+                    b.health_detail = Some("代理引擎正在重载端口...".to_string());
+                    continue;
+                }
                 b.health = "unhealthy".to_string();
                 b.health_detail = Some(if foreign.contains(&b.port) {
                     format!("本地端口 {} 被其他程序占用，未由 Isola 监听", b.port)

@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowDownCircle,
   ArrowUpCircle,
+  BookOpen,
   Copy,
   FileSearch,
   KeyRound,
@@ -40,6 +41,7 @@ import type {
   MultiAccountAuditReport,
   PendingLoginUrl,
 } from "../types";
+import { FingerprintBrowserTutorialModal } from "./FingerprintBrowserTutorialModal";
 import { HardwareSlotsSection } from "./HardwareSlotsSection";
 import { NetCoffeeInlineBadges, NetCoffeeReportModal } from "./NetCoffeeReportModal";
 
@@ -110,6 +112,11 @@ interface Props {
   onDeleteCheckerSite: (siteId: string) => Promise<void>;
   onCopyText: (text: string, label: string) => void;
   onGoToNodes: () => void;
+  onToggleNodeLocalSocks?: (
+    nodeId: string,
+    enabled: boolean,
+    customPort?: number | null
+  ) => Promise<void>;
   hardwareSlotsOverview: HardwareSlotsOverview | null;
   onPrepareHardwareSlotComponent: (
     component: HardwareSlotComponentKey,
@@ -191,6 +198,7 @@ export const AccountsView: React.FC<Props> = React.memo(({
   onDeleteCheckerSite,
   onCopyText,
   onGoToNodes,
+  onToggleNodeLocalSocks,
   hardwareSlotsOverview,
   onPrepareHardwareSlotComponent,
   onCreateHardwareSlot,
@@ -267,6 +275,11 @@ export const AccountsView: React.FC<Props> = React.memo(({
   const [magpieSigninCallback, setMagpieSigninCallback] = useState("");
   const [magpieSigninError, setMagpieSigninError] = useState<string | null>(null);
   const [magpieSigninSubmittingCode, setMagpieSigninSubmittingCode] = useState(false);
+  const [tutorialContext, setTutorialContext] = useState<{
+    nodeId: string | null;
+    oauthUrl: string | null;
+    contextLabel: string | null;
+  } | null>(null);
 
   const closeMagpieSigninModal = useCallback(() => {
     const hadSession = magpieSigninSession !== null;
@@ -274,6 +287,7 @@ export const AccountsView: React.FC<Props> = React.memo(({
     setMagpieSigninSession(null);
     setMagpieSigninCallback("");
     setMagpieSigninError(null);
+    setTutorialContext(null);
     if (hadSession) {
       void onCancelMagpieSignin();
     }
@@ -282,7 +296,7 @@ export const AccountsView: React.FC<Props> = React.memo(({
   useEffect(() => {
     if (!modalOpen && !magpieSigninOpen && !pendingSwapGuard) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
+      if (e.key !== "Escape" || tutorialContext !== null) return;
       if (pendingSwapGuard && !swapBusy) {
         setPendingSwapGuard(null);
       } else if (magpieSigninOpen && !signinSubmitting && !magpieSigninSubmittingCode) {
@@ -297,6 +311,7 @@ export const AccountsView: React.FC<Props> = React.memo(({
     modalOpen,
     magpieSigninOpen,
     pendingSwapGuard,
+    tutorialContext,
     submitting,
     signinSubmitting,
     magpieSigninSubmittingCode,
@@ -645,8 +660,9 @@ export const AccountsView: React.FC<Props> = React.memo(({
 
   return (
     <div className="space-y-6">
-      {/* Captured AdsPower OAuth URL Banner */}
-      {pendingLogin && (
+      {/* Captured AdsPower OAuth URL Banner (hidden while the in-app Magpie modal owns it) */}
+      {pendingLogin &&
+        !(magpieSigninOpen && pendingLogin.accountId === "magpie-signin") && (
         <div className="rounded-2xl px-4 py-3 bg-indigo-50/90 border border-indigo-200/80 flex items-center justify-between gap-4">
           <div className="min-w-0">
             <div className="text-[13px] font-medium text-indigo-950">
@@ -663,6 +679,29 @@ export const AccountsView: React.FC<Props> = React.memo(({
             >
               <Copy className="w-3.5 h-3.5" />
               复制链接
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const matchedAcc = state.accounts.find(
+                  (a) => a.id === pendingLogin.accountId
+                );
+                const fallbackNodeId =
+                  matchedAcc?.nodeId ??
+                  (pendingLogin.accountId === "magpie-signin"
+                    ? state.magpieSigninSlot?.nodeId ?? null
+                    : null);
+                setTutorialContext({
+                  nodeId: fallbackNodeId,
+                  oauthUrl: pendingLogin.url,
+                  contextLabel: pendingLogin.accountName,
+                });
+              }}
+              className="btn-press inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/85 hover:bg-white text-indigo-900 border border-indigo-200/80 text-[12px] font-medium"
+              title="查看从开启 SOCKS5 到 AdsPower 填入代理及完成授权的保姆级教程"
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+              保姆级教程
             </button>
             <button
               onClick={onDismissPendingLogin}
@@ -1334,9 +1373,11 @@ export const AccountsView: React.FC<Props> = React.memo(({
       {/* ==================== SECTION 1.5: Advanced Hardware Isolation Slots ==================== */}
       <HardwareSlotsSection
         state={state}
+        engine={engine}
         overview={hardwareSlotsOverview}
         magpieBridge={magpieBridge}
         componentsPanelSignal={hwComponentsSignal}
+        onToggleNodeLocalSocks={onToggleNodeLocalSocks}
         onPrepareComponent={onPrepareHardwareSlotComponent}
         onCreateSlot={onCreateHardwareSlot}
         onSwitchSlotMode={onSwitchHardwareSlotMode}
@@ -1801,6 +1842,21 @@ export const AccountsView: React.FC<Props> = React.memo(({
                       <Copy className="w-3.5 h-3.5" />
                       复制登录链接（给指纹浏览器）
                     </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setTutorialContext({
+                          nodeId: magpieSigninSession.nodeId,
+                          oauthUrl: magpieSigninSession.oauthUrl,
+                          contextLabel: "Magpie 官方账号",
+                        })
+                      }
+                      className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0071e3]/10 hover:bg-[#0071e3]/16 text-[#0071e3] text-[12px] font-medium"
+                      title="查看从开启 SOCKS5 到 AdsPower 填入代理及完成授权的保姆级教程"
+                    >
+                      <BookOpen className="w-3.5 h-3.5" />
+                      保姆级教程
+                    </button>
                     {(() => {
                       const pickedNode = nodeMap.get(magpieSigninSession.nodeId);
                       if (!pickedNode?.localSocksEnabled || !pickedNode.localSocksPort) {
@@ -2059,6 +2115,19 @@ export const AccountsView: React.FC<Props> = React.memo(({
           </div>
         </div>
       )}
+
+      {/* Beginner-Friendly Fingerprint Browser (AdsPower) Tutorial Modal */}
+      <FingerprintBrowserTutorialModal
+        open={tutorialContext !== null}
+        onClose={() => setTutorialContext(null)}
+        node={tutorialContext?.nodeId ? nodeMap.get(tutorialContext.nodeId) ?? null : null}
+        engine={engine}
+        oauthUrl={tutorialContext?.oauthUrl ?? null}
+        contextLabel={tutorialContext?.contextLabel ?? null}
+        onCopyText={onCopyText}
+        onToggleNodeLocalSocks={onToggleNodeLocalSocks}
+        onGoToNodes={onGoToNodes}
+      />
     </div>
   );
 });
