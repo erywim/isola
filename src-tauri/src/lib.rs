@@ -352,9 +352,11 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
     }
 
     // Deduplicate active ports by node_id (prioritize local SOCKS5 ports first so browser gateways check first).
-    // Lazy skip: detour nodes that are NOT currently in use while Clash is closed stay in standby
-    // (never triggering false drop alerts or desktop notifications).
+    // Lazy skip: detour nodes stay in silent standby whenever Clash Verge is switched off by the
+    // user (System Proxy & TUN both OFF) or Clash is not listening and the node is unused — never
+    // triggering false drop alerts, Clash node switching, or desktop notifications.
     let active_usage = crate::installer::inspect_active_workloads(&snapshot);
+    let clash_disabled_by_user = crate::antigravity::is_clash_verge_disabled_by_user();
     let mut targets: Vec<(crate::models::ProxyNode, u16, String, bool)> = Vec::new();
     let mut seen_nodes: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut ordered_ports = pre_status.active_ports.clone();
@@ -365,12 +367,16 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
             continue;
         }
         if let Some(node) = snapshot.nodes.iter().find(|n| n.id == pb.node_id) {
-            if node.detour_enabled
-                && node.detour_port != 0
-                && !is_port_listening(node.detour_port)
-                && !active_usage.is_node_in_use(&snapshot, &node.id)
-            {
-                continue;
+            if node.detour_enabled {
+                if clash_disabled_by_user {
+                    continue;
+                }
+                if node.detour_port != 0
+                    && !is_port_listening(node.detour_port)
+                    && !active_usage.is_node_in_use(&snapshot, &node.id)
+                {
+                    continue;
+                }
             }
             // `pb.listening` in `pre_status` was ALREADY verified against `foreign_held_ports`!
             targets.push((node.clone(), pb.port, pb.account_name.clone(), pb.listening));
@@ -434,7 +440,7 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
         })
         .collect();
 
-    if !failed_detour_indices.is_empty() {
+    if !clash_disabled_by_user && !failed_detour_indices.is_empty() {
         const FAILED_CANDIDATE_TTL: Duration = Duration::from_secs(300);
         let now = Instant::now();
         let last_attempt = mgr
@@ -754,15 +760,7 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
                         ))
                     }
                 } else {
-                    let hint = if effective_reason.contains("超时")
-                        || effective_reason.contains("重置")
-                        || effective_reason.contains("EOF")
-                    {
-                        "，建议开启 Clash 跳板"
-                    } else {
-                        ""
-                    };
-                    Err(format!("节点「{}」{}{hint}", node.name, effective_reason))
+                    Err(format!("节点「{}」{}", node.name, effective_reason))
                 }
             }
         };
@@ -1523,6 +1521,7 @@ pub fn run() {
             commands::accounts::set_magpie_auto_guard,
             commands::accounts::bind_magpie_account,
             commands::accounts::start_magpie_safe_signin,
+            commands::accounts::submit_magpie_signin_code,
             commands::accounts::cancel_magpie_signin,
             commands::accounts::terminate_magpie_binding_sessions,
             commands::accounts::set_singbox_autostart,
@@ -1585,6 +1584,7 @@ pub fn run() {
                 let mgr = app_handle.state::<ManagedState>();
                 mgr.traffic.flush_now();
                 cleanup_all_hardware_slot_signin_sessions();
+                crate::magpie_bridge::cancel_magpie_signin_hidden_session();
                 let restarting = mgr.is_restarting.load(Ordering::Acquire);
                 let keep_singbox = mgr
                     .app_state

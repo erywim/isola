@@ -513,6 +513,16 @@ export const NodesView: React.FC<Props> = React.memo(({
     return m;
   }, [engine?.activePorts]);
 
+  const nodeStandbyBindingMap = useMemo(() => {
+    const m = new Map<string, PortBinding>();
+    for (const p of engine?.activePorts ?? []) {
+      if (p.health === "standby" && !m.has(p.nodeId)) {
+        m.set(p.nodeId, p);
+      }
+    }
+    return m;
+  }, [engine?.activePorts]);
+
   const formatProbeAge = (checkedAt?: string | null): string | null => {
     if (!checkedAt) return null;
     const ms = Date.now() - Date.parse(checkedAt);
@@ -1643,6 +1653,10 @@ export const NodesView: React.FC<Props> = React.memo(({
               (socksBinding?.health === "unhealthy" ? socksBinding : null) ??
               nodeUnhealthyBindingMap.get(node.id) ??
               null;
+            const standbyBinding =
+              (socksBinding?.health === "standby" ? socksBinding : null) ??
+              nodeStandbyBindingMap.get(node.id) ??
+              null;
             const socksLive = socksBinding?.listening ?? false;
             const socksUnhealthy = Boolean(
               socksBinding && (socksBinding.health === "unhealthy" || !socksBinding.listening)
@@ -1714,7 +1728,7 @@ export const NodesView: React.FC<Props> = React.memo(({
                       className={`w-2 h-2 rounded-full shrink-0 ${
                         unhealthyBinding || clashDetourBadForNode
                           ? "bg-rose-500 animate-pulse"
-                          : socksChecking
+                          : socksChecking || standbyBinding
                           ? "bg-amber-400"
                           : !probe
                           ? "bg-slate-300"
@@ -1733,11 +1747,19 @@ export const NodesView: React.FC<Props> = React.memo(({
                     {node.detourEnabled && (
                       <span
                         className={`text-[11px] font-medium ${
-                          clashDetourBadForNode ? "text-rose-600" : "text-violet-700"
+                          clashDetourBadForNode
+                            ? "text-rose-600"
+                            : standbyBinding
+                            ? "text-amber-700"
+                            : "text-violet-700"
                         }`}
                       >
                         · {isHomeportProxy ? "Clash 握手" : "跳板"} :{node.detourPort}
-                        {clashDetourBadForNode ? "（异常）" : ""}
+                        {clashDetourBadForNode
+                          ? "（异常）"
+                          : standbyBinding
+                          ? "（待命）"
+                          : ""}
                       </span>
                     )}
                     {boundItems.map((b, idx) => (
@@ -1952,6 +1974,18 @@ export const NodesView: React.FC<Props> = React.memo(({
                       </div>
                     );
                   })()}
+
+                  {/* Quiet inline standby explanation (no false green dot, no panic banner) */}
+                  {!unhealthyBinding &&
+                    !clashDetourBadForNode &&
+                    standbyBinding?.healthDetail && (
+                      <div className="pl-4 pt-0.5 flex items-center gap-1.5 text-[11.5px] text-amber-700/90">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-500" />
+                        <span className="leading-snug">
+                          {standbyBinding.healthDetail}
+                        </span>
+                      </div>
+                    )}
 
                   {/* Fixed-Geometry Per-Node Traffic Strip (aligned columns, zero reflow on rate/byte ticks) */}
                   {showNodeTrafficRow && (

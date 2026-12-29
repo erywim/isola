@@ -4091,6 +4091,7 @@ impl SingboxManager {
         // Lazy workload usage snapshot: only middlewares & detour ports actually in use (or
         // recently demanded) raise required/unhealthy alerts; idle detour ports stay in standby.
         let active_usage = crate::installer::inspect_active_workloads(state);
+        let clash_disabled_by_user = crate::antigravity::is_clash_verge_disabled_by_user();
         let any_used_detour = active_ports.iter().any(|b| {
             node_map
                 .get(b.node_id.as_str())
@@ -4102,7 +4103,7 @@ impl SingboxManager {
                 .get(b.node_id.as_str())
                 .is_some_and(|n| n.detour_enabled && n.detour_port != 0 && port_up(n.detour_port))
         });
-        let mut clash_detour = if any_used_detour || any_detour_port_up {
+        let mut clash_detour = if !clash_disabled_by_user && (any_used_detour || any_detour_port_up) {
             Some(crate::antigravity::inspect_clash_detour_health())
         } else {
             None
@@ -4189,6 +4190,14 @@ impl SingboxManager {
                     let jump_up = *detour_port_alive_cache
                         .entry(node.detour_port)
                         .or_insert_with(|| port_up(node.detour_port));
+                    if clash_disabled_by_user {
+                        b.health = "standby".to_string();
+                        b.health_detail = Some(format!(
+                            "Clash 系统代理已关闭，当前未验证经 :{} 的跳板连通（开启 Clash 或编辑关闭跳板改为直连后可用）",
+                            node.detour_port
+                        ));
+                        continue;
+                    }
                     if !jump_up {
                         if active_usage.is_node_in_use(state, &b.node_id) {
                             b.health = "unhealthy".to_string();
@@ -4199,7 +4208,7 @@ impl SingboxManager {
                         } else {
                             b.health = "standby".to_string();
                             b.health_detail = Some(format!(
-                                "待命：当前未使用，使用前请开启 Clash（端口 {}）",
+                                "本地 Clash（端口 {}）未运行，开启 Clash 或编辑关闭跳板改为直连后可用",
                                 node.detour_port
                             ));
                         }

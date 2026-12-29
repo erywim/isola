@@ -744,6 +744,19 @@ pub async fn test_node_local_socks(
     if detour_enabled {
         let cd = inspect_clash_detour_health();
         if cd.checked && !cd.ok {
+            if crate::antigravity::is_clash_verge_disabled_by_user() {
+                let detail = format!(
+                    "Clash 系统代理与虚拟网卡已关闭且当前节点不可用；请开启 Clash 并切换可用节点，或在编辑中关闭「Clash 跳板」改为直连。（{}）",
+                    cd.detail.as_deref().unwrap_or("当前节点离线")
+                );
+                mgr.singbox
+                    .record_node_live_probe(&node_id, false, Some(detail.clone()));
+                return Ok(ActionFeedback {
+                    ok: false,
+                    message: format!("SOCKS5 127.0.0.1:{port} 无法连通：Clash 已关闭且当前节点离线"),
+                    detail: Some(detail),
+                });
+            }
             let switched = tokio::task::spawn_blocking(|| switch_clash_detour_to_healthy_node(None))
                 .await
                 .ok()

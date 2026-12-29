@@ -210,6 +210,14 @@ export interface MagpieSigninSlotStatus {
   remainingSecs: number;
 }
 
+export interface MagpieSigninSessionInfo {
+  nodeId: string;
+  nodeName: string;
+  localPort: number;
+  oauthUrl: string;
+  createdAtUnix: number;
+}
+
 export interface ServiceAccount {
   id: string;
   provider: ServiceProvider;

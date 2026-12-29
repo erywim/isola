@@ -135,6 +135,11 @@ async fn resolve_live_clash_port(cfg: &RelayConfig) -> Option<u16> {
     }
     let cfg_bg = cfg.clone();
     let detected = tokio::task::spawn_blocking(move || {
+        // When the user explicitly switched Clash Verge's System Proxy & TUN off (e.g. open Wi-Fi
+        // or unused expired airport), connect directly immediately instead of stalling on `:7897`.
+        if crate::antigravity::is_clash_verge_disabled_by_user() {
+            return None;
+        }
         let valid_upstream =
             |p: u16| p != 0 && p != cfg_bg.relay_port && !(cfg_bg.is_hub_port)(p);
         (cfg_bg.preferred_clash_port)()

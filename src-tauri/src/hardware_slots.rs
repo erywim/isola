@@ -4017,7 +4017,7 @@ pub(crate) fn active_hardware_slot_signin_ids() -> HashSet<String> {
 }
 
 /// Strip ANSI CSI/OSC escape sequences so error messages from `magpie` render cleanly in the GUI.
-fn strip_ansi_escapes(input: &str) -> String {
+pub(crate) fn strip_ansi_escapes(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
@@ -4052,7 +4052,7 @@ fn strip_ansi_escapes(input: &str) -> String {
 }
 
 /// Extract the official Claude OAuth URL printed by `magpie accounts add claude`.
-fn extract_oauth_authorize_url(raw: &str) -> Option<String> {
+pub(crate) fn extract_oauth_authorize_url(raw: &str) -> Option<String> {
     let cleaned = strip_ansi_escapes(raw);
     for prefix in [
         "https://claude.com/cai/oauth/authorize?",

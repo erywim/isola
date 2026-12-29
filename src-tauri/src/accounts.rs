@@ -11,9 +11,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::models::{
-    AccountKind, AccountProfile, AccountRuntimeInfo, ActionFeedback, AppState, BrowserMode,
-    McpServerFinding, MultiAccountAuditItem, MultiAccountAuditReport, PendingLoginUrl,
-    SecurityGuardReport, ServiceProvider, ShellProxyFinding, SystemProxyInfo,
+    AccountKind, AccountProfile, AccountRuntimeInfo, ActionFeedback, AppState, McpServerFinding,
+    MultiAccountAuditItem, MultiAccountAuditReport, PendingLoginUrl, SecurityGuardReport,
+    ServiceProvider, ShellProxyFinding, SystemProxyInfo,
 };
 use crate::singbox::probe_http_proxy;
 use crate::storage::{
@@ -679,10 +679,9 @@ pub fn sync_runtime_scripts(state: &AppState) -> Result<(), String> {
             AccountKind::Magpie => "magpie",
             AccountKind::Official => "official",
         };
-        let browser_mode_str = match acc.browser_mode {
-            BrowserMode::IsolatedChrome => "isolated_chrome",
-            BrowserMode::CopyUrl => "copy_url",
-        };
+        // Claude official accounts strictly use fingerprint-browser copy-URL mode so the host
+        // Mac's Chrome fingerprint is never exposed during Claude OAuth login.
+        let browser_mode_str = "copy_url";
         let node_bound = acc.kind == AccountKind::Official && bound_node.is_some();
         let port_str = if node_bound {
             acc.local_port.map(|p| p.to_string()).unwrap_or_default()
@@ -823,10 +822,8 @@ pub fn sync_runtime_scripts(state: &AppState) -> Result<(), String> {
     let now_unix = Utc::now().timestamp();
     if let Some(ref slot) = state.magpie_signin_slot {
         if slot.expires_at_unix > now_unix && node_map.contains_key(slot.node_id.as_str()) {
-            let mode_str = match slot.browser_mode {
-                BrowserMode::IsolatedChrome => "isolated_chrome",
-                BrowserMode::CopyUrl => "copy_url",
-            };
+            // Magpie Claude sign-in strictly uses fingerprint-browser copy-URL mode.
+            let mode_str = "copy_url";
             let node = node_map.get(slot.node_id.as_str()).copied();
             let node_name = node.map(|n| n.name.as_str()).unwrap_or("节点");
             let region_spec = region_locale_for_country(
@@ -2133,12 +2130,8 @@ pub fn open_account_browser(acc: &AccountProfile) -> Result<(), String> {
     let browser = browser_bin_path();
     // The Hub app is not sandboxed: launch directly (the script still re-checks the pf guard and
     // that the account port is held by our sing-box before Chrome starts).
-    // Copy-link mode opens nothing here: the fingerprint browser is still handed the Claude address.
-    let urls: &[&str] = if acc.browser_mode == BrowserMode::CopyUrl {
-        &["https://claude.ai"]
-    } else {
-        ServiceProvider::Claude.default_web_urls()
-    };
+    // Claude login strictly uses copy-link mode for fingerprint browsers (never opens host Chrome).
+    let urls: &[&str] = &["https://claude.ai"];
     let out = Command::new(&browser)
         .args(["--now", &acc.alias])
         .args(urls)

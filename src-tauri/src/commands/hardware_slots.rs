@@ -172,7 +172,7 @@ pub async fn create_hardware_slot(
             gateway_port: Some(gw_port),
             subnet_octet,
             timezone: tz,
-            browser_mode: input.browser_mode,
+            browser_mode: BrowserMode::CopyUrl,
             fingerprint: fp,
             gateway_key: generate_slot_gateway_key(),
             magpie_provider_id: slot_provider_id(&clean_alias),
@@ -334,7 +334,7 @@ pub async fn upgrade_magpie_account_to_hardware_slot(
                     .timezone
                     .clone()
                     .or_else(|| node.last_probe.as_ref().and_then(|p| p.timezone.clone())),
-                browser_mode: BrowserMode::IsolatedChrome,
+                browser_mode: BrowserMode::CopyUrl,
                 fingerprint: fp,
                 gateway_key: generate_slot_gateway_key(),
                 magpie_provider_id: slot_provider_id(&alias),
@@ -657,7 +657,7 @@ pub async fn update_hardware_slot(
             input.timezone.as_deref(),
             node.as_ref(),
         );
-        slot.browser_mode = input.browser_mode;
+        slot.browser_mode = BrowserMode::CopyUrl;
         slot.magpie_group_id = input
             .join_unified_group
             .then(|| DEFAULT_UNIFIED_GROUP_ID.to_string());

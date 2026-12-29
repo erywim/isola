@@ -12,7 +12,6 @@ import {
   Download,
   FileSearch,
   Fingerprint,
-  Globe,
   KeyRound,
   Layers,
   Loader2,
@@ -123,8 +122,8 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = React.m
   onStartSignin,
   onSubmitSignin,
   onCancelSignin,
-  onLaunchSignin,
-  onOpenBrowser,
+  onLaunchSignin: _onLaunchSignin,
+  onOpenBrowser: _onOpenBrowser,
   onSelfTestSlot,
   onSyncMagpie,
   onOpenNodeReport,
@@ -153,7 +152,6 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = React.m
   const [signinCallbackInput, setSigninCallbackInput] = useState("");
   const [signinSubmitting, setSigninSubmitting] = useState(false);
   const [signinError, setSigninError] = useState<string | null>(null);
-  const [signinBrowserBusy, setSigninBrowserBusy] = useState(false);
   const signinReqIdRef = useRef(0);
   const activeSigninSlotIdRef = useRef<string | null>(null);
   const onCancelSigninRef = useRef(onCancelSignin);
@@ -240,7 +238,7 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = React.m
   const [alias, setAlias] = useState("");
   const [nodeId, setNodeId] = useState("");
   const [timezone, setTimezone] = useState("");
-  const [browserMode, setBrowserMode] = useState<BrowserMode>("isolated_chrome");
+  const [browserMode, setBrowserMode] = useState<BrowserMode>("copy_url");
   const [joinUnifiedGroup, setJoinUnifiedGroup] = useState(true);
   const [hideSingleProvider, setHideSingleProvider] = useState(false);
   const [startImmediately, setStartImmediately] = useState(true);
@@ -430,7 +428,7 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = React.m
     setAlias(`slot${nextIdx}`);
     setNodeId(freeNode?.id ?? "");
     setTimezone(freeNode?.lastProbe?.timezone ?? "");
-    setBrowserMode("isolated_chrome");
+    setBrowserMode("copy_url");
     setJoinUnifiedGroup(true);
     setHideSingleProvider(false);
     setStartImmediately(allReady);
@@ -445,7 +443,7 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = React.m
     setAlias(slot.alias);
     setNodeId(slot.nodeId ?? "");
     setTimezone(slot.timezone ?? "");
-    setBrowserMode(slot.browserMode);
+    setBrowserMode("copy_url");
     setJoinUnifiedGroup(Boolean(slot.magpieGroupId));
     setHideSingleProvider(slot.hideSingleProvider);
     setStartImmediately(slot.enabled);
@@ -1114,23 +1112,6 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = React.m
 
                         <button
                           onClick={() =>
-                            runBusy(`browser-${slot.id}`, () =>
-                              onOpenBrowser(slot.id, null)
-                            )
-                          }
-                          disabled={busyKey !== null || !slot.nodeId}
-                          className="btn-press p-1.5 rounded-lg hover:bg-black/[0.05] text-[#515154] disabled:opacity-40"
-                          title="打开槽专属隔离 Chrome"
-                        >
-                          {busyKey === `browser-${slot.id}` ? (
-                            <Loader2 className="w-4 h-4 animate-spin" />
-                          ) : (
-                            <Globe className="w-4 h-4" />
-                          )}
-                        </button>
-
-                        <button
-                          onClick={() =>
                             runBusy(`selftest-${slot.id}`, async () => {
                               const res = await onSelfTestSlot(slot.id);
                               setSelfTests((prev) => ({ ...prev, [slot.id]: res }));
@@ -1719,31 +1700,13 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = React.m
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => onCopyText(signinSession.oauthUrl, "OAuth 登录链接")}
+                        onClick={() =>
+                          onCopyText(signinSession.oauthUrl, "OAuth 登录链接（指纹浏览器）")
+                        }
                         className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0071e3] hover:bg-[#0077ed] text-white text-[12px] font-medium"
                       >
                         <Copy className="w-3.5 h-3.5" />
-                        复制登录链接（给 AdsPower）
-                      </button>
-                      <button
-                        type="button"
-                        disabled={signinBrowserBusy || !signinModalSlot.nodeId}
-                        onClick={async () => {
-                          setSigninBrowserBusy(true);
-                          try {
-                            await onOpenBrowser(signinModalSlot.id, signinSession.oauthUrl);
-                          } finally {
-                            setSigninBrowserBusy(false);
-                          }
-                        }}
-                        className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-black/[0.06] hover:bg-black/[0.1] text-[#1d1d1f] text-[12px] font-medium disabled:opacity-45"
-                      >
-                        {signinBrowserBusy ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <Globe className="w-3.5 h-3.5" />
-                        )}
-                        用本槽隔离 Chrome 打开
+                        复制登录链接（给指纹浏览器）
                       </button>
                     </div>
                   </div>
@@ -1788,18 +1751,6 @@ export const HardwareSlotsSection: React.FC<HardwareSlotsSectionProps> = React.m
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
                     重新生成
-                  </button>
-                  <button
-                    type="button"
-                    disabled={signinSubmitting}
-                    onClick={() => {
-                      const targetId = signinModalSlot.id;
-                      closeInAppSignin();
-                      void runBusy(`signin-${targetId}`, () => onLaunchSignin(targetId));
-                    }}
-                    className="text-[11.5px] text-[#86868b] hover:text-[#515154] underline underline-offset-2"
-                  >
-                    改用终端
                   </button>
                 </div>
 

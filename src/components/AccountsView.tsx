@@ -5,7 +5,6 @@ import {
   ArrowUpCircle,
   Copy,
   FileSearch,
-  Globe,
   KeyRound,
   Loader2,
   Play,
@@ -37,6 +36,7 @@ import type {
   HardwareSlotsOverview,
   MagpieBridgeStatus,
   MagpieDiscoveredAccount,
+  MagpieSigninSessionInfo,
   MultiAccountAuditReport,
   PendingLoginUrl,
 } from "../types";
@@ -65,7 +65,8 @@ interface Props {
     nodeId: string,
     browserMode: BrowserMode,
     timezone: string | null
-  ) => Promise<void>;
+  ) => Promise<MagpieSigninSessionInfo>;
+  onSubmitMagpieSigninCode: (codeOrUrl: string) => Promise<ActionFeedback>;
   onCancelMagpieSignin: () => Promise<void>;
   onTerminateMagpieBindingSessions: (bindingId: string) => Promise<void>;
   onDismissPendingLogin: () => Promise<void>;
@@ -169,6 +170,7 @@ export const AccountsView: React.FC<Props> = React.memo(({
   onSetMagpieAutoGuard,
   onBindMagpieAccount,
   onStartMagpieSafeSignin,
+  onSubmitMagpieSigninCode,
   onCancelMagpieSignin,
   onTerminateMagpieBindingSessions,
   onDismissPendingLogin,
@@ -214,7 +216,7 @@ export const AccountsView: React.FC<Props> = React.memo(({
   const [name, setName] = useState("");
   const [alias, setAlias] = useState("");
   const [nodeId, setNodeId] = useState<string>("");
-  const [browserMode, setBrowserMode] = useState<BrowserMode>("isolated_chrome");
+  const [browserMode, setBrowserMode] = useState<BrowserMode>("copy_url");
   const [timezone, setTimezone] = useState("");
   const [shareSkills, setShareSkills] = useState(false);
   const [shareClaudeMd, setShareClaudeMd] = useState(false);
@@ -258,9 +260,24 @@ export const AccountsView: React.FC<Props> = React.memo(({
   const [magpieAdvancedOpen, setMagpieAdvancedOpen] = useState(false);
   const [magpieSigninOpen, setMagpieSigninOpen] = useState(false);
   const [signinNodeId, setSigninNodeId] = useState("");
-  const [signinBrowserMode, setSigninBrowserMode] = useState<BrowserMode>("isolated_chrome");
   const [signinTimezone, setSigninTimezone] = useState("");
   const [signinSubmitting, setSigninSubmitting] = useState(false);
+  const [magpieSigninSession, setMagpieSigninSession] =
+    useState<MagpieSigninSessionInfo | null>(null);
+  const [magpieSigninCallback, setMagpieSigninCallback] = useState("");
+  const [magpieSigninError, setMagpieSigninError] = useState<string | null>(null);
+  const [magpieSigninSubmittingCode, setMagpieSigninSubmittingCode] = useState(false);
+
+  const closeMagpieSigninModal = useCallback(() => {
+    const hadSession = magpieSigninSession !== null;
+    setMagpieSigninOpen(false);
+    setMagpieSigninSession(null);
+    setMagpieSigninCallback("");
+    setMagpieSigninError(null);
+    if (hadSession) {
+      void onCancelMagpieSignin();
+    }
+  }, [magpieSigninSession, onCancelMagpieSignin]);
 
   useEffect(() => {
     if (!modalOpen && !magpieSigninOpen && !pendingSwapGuard) return;
@@ -268,15 +285,24 @@ export const AccountsView: React.FC<Props> = React.memo(({
       if (e.key !== "Escape") return;
       if (pendingSwapGuard && !swapBusy) {
         setPendingSwapGuard(null);
-      } else if (magpieSigninOpen && !signinSubmitting) {
-        setMagpieSigninOpen(false);
+      } else if (magpieSigninOpen && !signinSubmitting && !magpieSigninSubmittingCode) {
+        closeMagpieSigninModal();
       } else if (modalOpen && !submitting) {
         setModalOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [modalOpen, magpieSigninOpen, pendingSwapGuard, submitting, signinSubmitting, swapBusy]);
+  }, [
+    modalOpen,
+    magpieSigninOpen,
+    pendingSwapGuard,
+    submitting,
+    signinSubmitting,
+    magpieSigninSubmittingCode,
+    swapBusy,
+    closeMagpieSigninModal,
+  ]);
   const [hwComponentsSignal, setHwComponentsSignal] = useState(0);
 
   const slotByMagpieDirHash = useMemo(() => {
@@ -346,7 +372,7 @@ export const AccountsView: React.FC<Props> = React.memo(({
     setName(`Claude 账号 ${nextIdx}`);
     setAlias(`acc${nextIdx}`);
     setNodeId(freeNode?.id ?? "");
-    setBrowserMode("isolated_chrome");
+    setBrowserMode("copy_url");
     setTimezone(freeNode?.lastProbe?.timezone ?? "");
     setShareSkills(false);
     setShareClaudeMd(false);
@@ -359,7 +385,7 @@ export const AccountsView: React.FC<Props> = React.memo(({
     setName(acc.name);
     setAlias(acc.alias);
     setNodeId(acc.nodeId ?? "");
-    setBrowserMode(acc.browserMode);
+    setBrowserMode("copy_url");
     setTimezone(acc.timezone ?? "");
     setShareSkills(acc.shareSkills);
     setShareClaudeMd(acc.shareClaudeMd);
@@ -501,8 +527,10 @@ export const AccountsView: React.FC<Props> = React.memo(({
   const openMagpieSigninModal = () => {
     const freeNode = state.nodes.find((n) => !nodeUsageMap.has(n.id)) ?? state.nodes[0];
     setSigninNodeId(freeNode?.id ?? "");
-    setSigninBrowserMode("isolated_chrome");
     setSigninTimezone(freeNode?.lastProbe?.timezone ?? "");
+    setMagpieSigninSession(null);
+    setMagpieSigninCallback("");
+    setMagpieSigninError(null);
     setMagpieSigninOpen(true);
   };
 
@@ -510,15 +538,41 @@ export const AccountsView: React.FC<Props> = React.memo(({
     e.preventDefault();
     if (!signinNodeId) return;
     setSigninSubmitting(true);
+    setMagpieSigninError(null);
+    setMagpieSigninCallback("");
     try {
-      await onStartMagpieSafeSignin(
+      const session = await onStartMagpieSafeSignin(
         signinNodeId,
-        signinBrowserMode,
+        "copy_url",
         signinTimezone.trim() || null
       );
-      setMagpieSigninOpen(false);
+      setMagpieSigninSession(session);
+    } catch (err) {
+      setMagpieSigninError(String(err));
     } finally {
       setSigninSubmitting(false);
+    }
+  };
+
+  const handleSubmitMagpieCallback = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = magpieSigninCallback.trim();
+    if (!raw || !magpieSigninSession) return;
+    setMagpieSigninSubmittingCode(true);
+    setMagpieSigninError(null);
+    try {
+      const res = await onSubmitMagpieSigninCode(raw);
+      if (res.ok) {
+        setMagpieSigninOpen(false);
+        setMagpieSigninSession(null);
+        setMagpieSigninCallback("");
+      } else {
+        setMagpieSigninError(res.detail || res.message);
+      }
+    } catch (err) {
+      setMagpieSigninError(String(err));
+    } finally {
+      setMagpieSigninSubmittingCode(false);
     }
   };
 
@@ -1466,9 +1520,9 @@ export const AccountsView: React.FC<Props> = React.memo(({
                         onClick={() => onLaunchBrowser(acc.id)}
                         disabled={!acc.nodeId}
                         className="btn-press p-1.5 rounded-lg hover:bg-black/[0.05] text-[#515154] disabled:opacity-35"
-                        title="隔离网页版"
+                        title="复制登录网址（给指纹浏览器）"
                       >
-                        <Globe className="w-4 h-4" />
+                        <Copy className="w-4 h-4" />
                       </button>
                       {node && (
                         <button
@@ -1590,120 +1644,251 @@ export const AccountsView: React.FC<Props> = React.memo(({
         </div>
       )}
 
-      {/* Safe Magpie Sign-In Modal */}
+      {/* Safe Magpie Sign-In Modal (100% in-app hidden sandboxed flow, fingerprint browser only) */}
       {magpieSigninOpen && (
         <div
           className="fixed inset-0 z-50 bg-black/25 backdrop-blur-[2px] flex items-center justify-center p-4"
           onClick={(e) => {
-            if (e.target === e.currentTarget && !signinSubmitting) setMagpieSigninOpen(false);
+            if (
+              e.target === e.currentTarget &&
+              !signinSubmitting &&
+              !magpieSigninSubmittingCode
+            ) {
+              closeMagpieSigninModal();
+            }
           }}
         >
-          <div className="mac-card modal-enter w-full max-w-md rounded-2xl p-5 space-y-4">
+          <div className="mac-card modal-enter w-full max-w-lg rounded-2xl p-5 space-y-4">
             <div className="flex items-center justify-between">
-              <h3 className="text-[15.5px] font-semibold text-[#1d1d1f]">
-                新增 Magpie 官方 Claude 账号
-              </h3>
+              <div className="min-w-0">
+                <h3 className="text-[15.5px] font-semibold text-[#1d1d1f]">
+                  新增 Magpie 官方 Claude 账号
+                </h3>
+                {magpieSigninSession && (
+                  <p className="text-[11.5px] text-[#86868b] mt-0.5">
+                    已在后台静默建立安全登录通道（{magpieSigninSession.nodeName} · 端口 :
+                    {magpieSigninSession.localPort}），免弹终端
+                  </p>
+                )}
+              </div>
               <button
-                onClick={() => setMagpieSigninOpen(false)}
-                className="p-1 rounded-lg hover:bg-black/[0.05] text-[#86868b]"
+                onClick={closeMagpieSigninModal}
+                disabled={signinSubmitting || magpieSigninSubmittingCode}
+                className="p-1 rounded-lg hover:bg-black/[0.05] text-[#86868b] disabled:opacity-40"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <p className="text-[12.5px] text-[#6e6e73]">
-              先选独享 IP 节点再登录；OAuth 授权将在隔离浏览器中经该 IP 完成，不会影响现有已登录老号。
-            </p>
+            {!magpieSigninSession ? (
+              <>
+                <p className="text-[12.5px] text-[#6e6e73]">
+                  先选独享 IP 节点；后台静默生成官方 OAuth 链接（不弹命令行窗口），复制给该节点专属 IP 的指纹浏览器完成授权，不会影响现有已登录老号。
+                </p>
 
-            <form onSubmit={handleSubmitMagpieSignin} className="space-y-3.5">
-              <div>
-                <label className="block text-[12px] font-medium text-[#515154] mb-1">
-                  绑定独享 IP 节点
-                </label>
-                <select
-                  value={signinNodeId}
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    setSigninNodeId(next);
-                    const picked = nodeMap.get(next);
-                    if (picked?.lastProbe?.timezone) {
-                      setSigninTimezone(picked.lastProbe.timezone);
-                    }
-                  }}
-                  required
-                  className="w-full rounded-xl border border-black/[0.12] px-3 py-2 text-[13px] bg-white focus:outline-none focus:ring-2 focus:ring-[#0071e3]/25"
-                >
-                  <option value="">-- 选择独立 IP 节点 --</option>
-                  {state.nodes.map((n) => {
-                    const usedBy = nodeUsageMap.get(n.id) ?? [];
-                    const otherUsed = otherProviderUsageMap.get(n.id) ?? [];
-                    const ipLabel = n.lastProbe?.exitIp ? ` · ${n.lastProbe.exitIp}` : "";
-                    return (
-                      <option key={n.id} value={n.id}>
-                        {n.name}
-                        {ipLabel}
-                        {usedBy.length > 0
-                          ? ` ⚠️已被 Claude (${usedBy.join(",")}) 使用`
-                          : otherUsed.length > 0
-                          ? ` · 跨平台可共用（${otherUsed.join(" / ")} 在用）`
-                          : ""}
-                      </option>
-                    );
-                  })}
-                </select>
-              </div>
+                <form onSubmit={handleSubmitMagpieSignin} className="space-y-3.5">
+                  <div>
+                    <label className="block text-[12px] font-medium text-[#515154] mb-1">
+                      绑定独享 IP 节点
+                    </label>
+                    <select
+                      value={signinNodeId}
+                      onChange={(e) => {
+                        const next = e.target.value;
+                        setSigninNodeId(next);
+                        const picked = nodeMap.get(next);
+                        if (picked?.lastProbe?.timezone) {
+                          setSigninTimezone(picked.lastProbe.timezone);
+                        }
+                      }}
+                      required
+                      disabled={signinSubmitting}
+                      className="w-full rounded-xl border border-black/[0.12] px-3 py-2 text-[13px] bg-white focus:outline-none focus:ring-2 focus:ring-[#0071e3]/25"
+                    >
+                      <option value="">-- 选择独立 IP 节点 --</option>
+                      {state.nodes.map((n) => {
+                        const usedBy = nodeUsageMap.get(n.id) ?? [];
+                        const otherUsed = otherProviderUsageMap.get(n.id) ?? [];
+                        const ipLabel = n.lastProbe?.exitIp ? ` · ${n.lastProbe.exitIp}` : "";
+                        return (
+                          <option key={n.id} value={n.id}>
+                            {n.name}
+                            {ipLabel}
+                            {usedBy.length > 0
+                              ? ` ⚠️已被 Claude (${usedBy.join(",")}) 使用`
+                              : otherUsed.length > 0
+                              ? ` · 跨平台可共用（${otherUsed.join(" / ")} 在用）`
+                              : ""}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[12px] font-medium text-[#515154] mb-1">
-                    登录浏览器
-                  </label>
-                  <select
-                    value={signinBrowserMode}
-                    onChange={(e) => setSigninBrowserMode(e.target.value as BrowserMode)}
-                    className="w-full rounded-xl border border-black/[0.12] px-3 py-2 text-[13px] bg-white"
-                  >
-                    <option value="isolated_chrome">隔离 Chrome</option>
-                    <option value="copy_url">复制给指纹浏览器</option>
-                  </select>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[12px] font-medium text-[#515154] mb-1">
+                        登录方式
+                      </label>
+                      <div className="w-full rounded-xl border border-black/[0.08] px-3 py-2 text-[13px] bg-[#f7f7f9] text-[#1d1d1f] flex items-center gap-1.5">
+                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        <span>仅限指纹浏览器</span>
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-[12px] font-medium text-[#515154] mb-1">
+                        时区（可选）
+                      </label>
+                      <input
+                        value={signinTimezone}
+                        onChange={(e) => setSigninTimezone(e.target.value)}
+                        disabled={signinSubmitting}
+                        placeholder="自动跟随 IP"
+                        className="w-full rounded-xl border border-black/[0.12] px-3 py-2 text-[13px]"
+                      />
+                    </div>
+                  </div>
+
+                  {magpieSigninError && (
+                    <div className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-[12px] text-rose-800 break-all">
+                      {magpieSigninError}
+                    </div>
+                  )}
+
+                  <div className="flex justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={closeMagpieSigninModal}
+                      disabled={signinSubmitting}
+                      className="btn-press px-4 py-2 rounded-xl bg-black/[0.05] hover:bg-black/[0.08] text-[13px] font-medium text-[#1d1d1f]"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={signinSubmitting || !signinNodeId}
+                      className="btn-press inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-[13px] font-medium disabled:opacity-50"
+                    >
+                      {signinSubmitting ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          后台生成链接中...
+                        </>
+                      ) : (
+                        "生成指纹浏览器登录链接"
+                      )}
+                    </button>
+                  </div>
+                </form>
+              </>
+            ) : (
+              <form onSubmit={handleSubmitMagpieCallback} className="space-y-4">
+                <div className="space-y-2">
+                  <div className="text-[12px] font-medium text-[#1d1d1f]">
+                    1. 复制官方授权链接，在对应 IP 的指纹浏览器中打开完成登录
+                  </div>
+                  <div className="rounded-xl border border-black/[0.1] bg-[#fafafa] px-3 py-2 text-[11.5px] font-mono text-[#515154] break-all max-h-20 overflow-y-auto selectable">
+                    {magpieSigninSession.oauthUrl}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onCopyText(magpieSigninSession.oauthUrl, "OAuth 登录链接（指纹浏览器）")
+                      }
+                      className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0071e3] hover:bg-[#0077ed] text-white text-[12px] font-medium"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      复制登录链接（给指纹浏览器）
+                    </button>
+                    {(() => {
+                      const pickedNode = nodeMap.get(magpieSigninSession.nodeId);
+                      if (!pickedNode?.localSocksEnabled || !pickedNode.localSocksPort) {
+                        return null;
+                      }
+                      return (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onCopyText(
+                              `socks5://127.0.0.1:${pickedNode.localSocksPort}`,
+                              "节点本地 SOCKS5 地址"
+                            )
+                          }
+                          className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-black/[0.05] hover:bg-black/[0.09] text-[#1d1d1f] text-[12px] font-mono"
+                        >
+                          <Copy className="w-3.5 h-3.5 text-[#6e6e73]" />
+                          socks5://127.0.0.1:{pickedNode.localSocksPort}
+                        </button>
+                      );
+                    })()}
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-[12px] font-medium text-[#515154] mb-1">
-                    时区（可选）
+
+                <div className="space-y-1.5">
+                  <label className="block text-[12px] font-medium text-[#1d1d1f]">
+                    2. 授权完成后，粘贴指纹浏览器地址栏的回调链接
                   </label>
-                  <input
-                    value={signinTimezone}
-                    onChange={(e) => setSigninTimezone(e.target.value)}
-                    placeholder="自动跟随 IP"
-                    className="w-full rounded-xl border border-black/[0.12] px-3 py-2 text-[13px]"
+                  <textarea
+                    rows={2}
+                    value={magpieSigninCallback}
+                    onChange={(e) => setMagpieSigninCallback(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        if (magpieSigninCallback.trim() && !magpieSigninSubmittingCode) {
+                          void handleSubmitMagpieCallback(e);
+                        }
+                      }
+                    }}
+                    placeholder="授权后页面会跳转到 http://localhost:xxxxx/callback?code=...，复制整个地址栏粘贴到这里并回车"
+                    className="w-full rounded-xl border border-black/[0.12] bg-white px-3 py-2 text-[12px] font-mono text-[#1d1d1f] focus:outline-none focus:ring-2 focus:ring-[#0071e3]/25 resize-none"
                   />
                 </div>
-              </div>
 
-              <div className="flex justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setMagpieSigninOpen(false)}
-                  className="btn-press px-4 py-2 rounded-xl bg-black/[0.05] hover:bg-black/[0.08] text-[13px] font-medium text-[#1d1d1f]"
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  disabled={signinSubmitting || !signinNodeId}
-                  className="btn-press inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-[13px] font-medium disabled:opacity-50"
-                >
-                  {signinSubmitting ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      准备中...
-                    </>
-                  ) : (
-                    "启动安全登录"
-                  )}
-                </button>
-              </div>
-            </form>
+                {magpieSigninError && (
+                  <div className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-[12px] text-rose-800 break-all">
+                    {magpieSigninError}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={signinSubmitting || magpieSigninSubmittingCode}
+                    onClick={(e) => void handleSubmitMagpieSignin(e)}
+                    className="btn-press inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[12px] text-[#6e6e73] hover:text-[#1d1d1f] hover:bg-black/[0.04] disabled:opacity-40"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    重新生成
+                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={closeMagpieSigninModal}
+                      disabled={magpieSigninSubmittingCode}
+                      className="btn-press px-3.5 py-1.5 rounded-xl bg-black/[0.05] hover:bg-black/[0.08] text-[12.5px] font-medium text-[#1d1d1f]"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={magpieSigninSubmittingCode || !magpieSigninCallback.trim()}
+                      className="btn-press inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-[#0071e3] hover:bg-[#0077ed] text-white text-[12.5px] font-medium disabled:opacity-45"
+                    >
+                      {magpieSigninSubmittingCode ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          换取凭据中...
+                        </>
+                      ) : (
+                        "完成登录"
+                      )}
+                    </button>
+                  </div>
+                </div>
+              </form>
+            )}
           </div>
         </div>
       )}
@@ -1802,16 +1987,12 @@ export const AccountsView: React.FC<Props> = React.memo(({
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-[12px] font-medium text-[#515154] mb-1">
-                    登录浏览器
+                    登录方式
                   </label>
-                  <select
-                    value={browserMode}
-                    onChange={(e) => setBrowserMode(e.target.value as BrowserMode)}
-                    className="w-full rounded-xl border border-black/[0.12] px-3 py-2 text-[13px] bg-white"
-                  >
-                    <option value="isolated_chrome">独立隔离 Chrome</option>
-                    <option value="copy_url">复制链接（指纹浏览器）</option>
-                  </select>
+                  <div className="w-full rounded-xl border border-black/[0.08] px-3 py-2 text-[13px] bg-[#f7f7f9] text-[#1d1d1f] flex items-center gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    <span>仅限指纹浏览器</span>
+                  </div>
                 </div>
                 <div>
                   <label className="block text-[12px] font-medium text-[#515154] mb-1">

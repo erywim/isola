@@ -17,6 +17,7 @@ import type {
   HardwareSlotsOverview,
   LegacyImportResult,
   MagpieBridgeStatus,
+  MagpieSigninSessionInfo,
   MultiAccountAuditReport,
   NodeProbeResult,
   PendingLoginUrl,
@@ -283,11 +284,13 @@ export const api = {
     browserMode: BrowserMode,
     timezone?: string | null
   ) =>
-    invoke<ActionFeedback>("start_magpie_safe_signin", {
+    invoke<MagpieSigninSessionInfo>("start_magpie_safe_signin", {
       nodeId,
       browserMode,
       timezone: timezone?.trim() || null,
     }),
+  submitMagpieSigninCode: (codeOrUrl: string) =>
+    invoke<ActionFeedback>("submit_magpie_signin_code", { codeOrUrl }),
   cancelMagpieSignin: () =>
     invoke<MagpieBridgeStatus>("cancel_magpie_signin"),
   terminateMagpieBindingSessions: (bindingId: string) =>

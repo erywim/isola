@@ -1975,11 +1975,28 @@ export function App() {
       timezone: string | null
     ) => {
       try {
-        const res = await api.startMagpieSafeSignin(nodeId, browserMode, timezone);
-        showToast(res.ok, res.message, res.detail);
+        const session = await api.startMagpieSafeSignin(nodeId, browserMode, timezone);
         await refreshClaudeDomain();
+        return session;
       } catch (err) {
         showToast(false, "启动 Magpie 安全登录失败", String(err));
+        throw err;
+      }
+    },
+    [refreshClaudeDomain, showToast]
+  );
+
+  const handleSubmitMagpieSigninCode = useCallback(
+    async (codeOrUrl: string) => {
+      try {
+        const res = await api.submitMagpieSigninCode(codeOrUrl);
+        showToast(res.ok, res.message, res.detail);
+        if (res.ok) {
+          await refreshClaudeDomain();
+        }
+        return res;
+      } catch (err) {
+        showToast(false, "完成 Magpie 登录失败", String(err));
         throw err;
       }
     },
@@ -3324,6 +3341,7 @@ export function App() {
               onSetMagpieAutoGuard={handleSetMagpieAutoGuard}
               onBindMagpieAccount={handleBindMagpieAccount}
               onStartMagpieSafeSignin={handleStartMagpieSafeSignin}
+              onSubmitMagpieSigninCode={handleSubmitMagpieSigninCode}
               onCancelMagpieSignin={handleCancelMagpieSignin}
               onTerminateMagpieBindingSessions={handleTerminateMagpieBindingSessions}
               onDismissPendingLogin={handleDismissPendingLogin}

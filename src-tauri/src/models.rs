@@ -533,6 +533,16 @@ pub struct MagpieSigninSlotStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MagpieSigninSessionInfo {
+    pub node_id: String,
+    pub node_name: String,
+    pub local_port: u16,
+    pub oauth_url: String,
+    pub created_at_unix: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MagpieDiscoveredAccount {
     /// Deterministic key: 16-hex dir hash or "held-default"
     pub dir_hash: String,

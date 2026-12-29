@@ -3,11 +3,12 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use crate::accounts::{
@@ -15,7 +16,8 @@ use crate::accounts::{
 };
 use crate::models::{
     AccountKind, ActionFeedback, AppState, BrowserMode, MagpieAccountBinding, MagpieBridgeStatus,
-    MagpieDiscoveredAccount, MagpieSigninSlot, MagpieSigninSlotStatus, ProxyNode, ServiceProvider,
+    MagpieDiscoveredAccount, MagpieSigninSessionInfo, MagpieSigninSlot, MagpieSigninSlotStatus,
+    ProxyNode, ServiceProvider,
 };
 use crate::storage::{
     allocate_port, atomic_write, ensure_hub_dirs, home_dir, hub_root, is_port_listening,
@@ -1134,6 +1136,7 @@ pub fn try_auto_bind_completed_signin(state: &mut AppState) -> Option<String> {
         });
     }
     state.magpie_signin_slot = None;
+    cancel_magpie_signin_hidden_session();
     Some(email_masked)
 }
 
@@ -1142,7 +1145,7 @@ pub fn try_auto_bind_completed_signin(state: &mut AppState) -> Option<String> {
 pub fn prepare_and_launch_magpie_signin(
     state: &mut AppState,
     node_id: &str,
-    browser_mode: BrowserMode,
+    _browser_mode: BrowserMode,
     timezone: Option<String>,
 ) -> Result<MagpieSigninSlot, String> {
     if magpie_binary_path().is_none() {
@@ -1197,7 +1200,8 @@ pub fn prepare_and_launch_magpie_signin(
     let slot = MagpieSigninSlot {
         node_id: node.id.clone(),
         local_port: port,
-        browser_mode,
+        // Claude login strictly uses fingerprint-browser copy-URL mode.
+        browser_mode: BrowserMode::CopyUrl,
         timezone: tz,
         chrome_profile_dir: chrome_dir.to_string_lossy().to_string(),
         expires_at_unix: Utc::now().timestamp() + 600,
@@ -1373,6 +1377,351 @@ printf '提示：若下方提示 "Sign in anyway? [y/N]"，输入 y 并回车；
     atomic_write(&script_path, script.as_bytes(), 0o700)?;
     let cmd = format!("'{}'", script_path.to_string_lossy().replace('\'', "'\\''"));
     run_terminal_script_safely(&cmd)
+}
+
+const MAGPIE_SIGNIN_SESSION_MAX_AGE_SECS: u64 = 600;
+
+struct ActiveMagpieSigninSession {
+    node_name: String,
+    created_at: Instant,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    output_rx: mpsc::Receiver<String>,
+}
+
+static MAGPIE_SIGNIN_SESSION: OnceLock<Mutex<Option<ActiveMagpieSigninSession>>> = OnceLock::new();
+
+fn magpie_signin_session_slot() -> &'static Mutex<Option<ActiveMagpieSigninSession>> {
+    MAGPIE_SIGNIN_SESSION.get_or_init(|| Mutex::new(None))
+}
+
+fn teardown_magpie_signin_session(mut sess: ActiveMagpieSigninSession) {
+    drop(sess.stdin.take());
+    let _ = sess.child.kill();
+    let _ = sess.child.wait();
+}
+
+pub fn cancel_magpie_signin_hidden_session() {
+    let removed = magpie_signin_session_slot()
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
+    if let Some(sess) = removed {
+        teardown_magpie_signin_session(sess);
+    }
+}
+
+/// Start a hidden, L1-sandboxed `magpie accounts add claude` process in the background (ZERO
+/// Terminal.app popup!). Automatically answers `Sign in anyway? [y/N]`, captures the official
+/// Claude OAuth authorization URL for pasting into a fingerprint browser, and keeps the process
+/// alive waiting for `submit_magpie_signin_callback` (or direct localhost callback completion).
+pub fn start_magpie_signin_hidden_session(
+    slot: &MagpieSigninSlot,
+    node_name: &str,
+) -> Result<MagpieSigninSessionInfo, String> {
+    let magpie_bin = magpie_binary_path()
+        .ok_or_else(|| "未检测到 Magpie 安装（/Applications/magpie.app）".to_string())?;
+    let port = slot.local_port;
+    let profile = build_signin_sandbox_profile(
+        port,
+        crate::accounts::magpie_gateway_port(),
+        magpie_gateway_uses_localhost_name(),
+        &hub_root(),
+        &home_dir(),
+    )?;
+
+    cancel_magpie_signin_hidden_session();
+
+    let home = home_dir();
+    let path_env = format!(
+        "{}/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        home.to_string_lossy().trim_end_matches('/')
+    );
+    let proxy = format!("http://127.0.0.1:{port}");
+
+    let mut child = Command::new("/usr/bin/sandbox-exec")
+        .args(["-p", &profile])
+        .arg(&magpie_bin)
+        .args(["accounts", "add", "claude"])
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .env("HTTP_PROXY", &proxy)
+        .env("HTTPS_PROXY", &proxy)
+        .env("ALL_PROXY", &proxy)
+        .env("http_proxy", &proxy)
+        .env("https_proxy", &proxy)
+        .env("all_proxy", &proxy)
+        .env("NO_PROXY", "localhost,127.0.0.1,::1")
+        .env("no_proxy", "localhost,127.0.0.1,::1")
+        .env("CC_SANDBOX_PORT", port.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("后台启动 Magpie 安全登录进程失败: {e}"))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "无法打开 Magpie 登录进程标准输入".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法打开 Magpie 登录进程标准输出".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "无法打开 Magpie 登录进程标准错误".to_string())?;
+
+    if let Err(e) = stdin.write_all(b"y\n").and_then(|_| stdin.flush()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("向后台 Magpie 发送登录确认失败: {e}"));
+    }
+
+    let (tx, rx) = mpsc::channel::<String>();
+    let spawn_reader = |mut pipe: Box<dyn Read + Send>, sender: mpsc::Sender<String>| {
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let s = String::from_utf8_lossy(&buf[..n]).to_string();
+                        if sender.send(s).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    };
+    spawn_reader(Box::new(stdout), tx.clone());
+    spawn_reader(Box::new(stderr), tx);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut collected = String::new();
+    let mut found_url: Option<String> = None;
+    let mut url_found_at: Option<Instant> = None;
+
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(120)) {
+            Ok(chunk) => {
+                collected.push_str(&chunk);
+                if found_url.is_none() {
+                    if let Some(u) = crate::hardware_slots::extract_oauth_authorize_url(&collected)
+                    {
+                        found_url = Some(u);
+                        url_found_at = Some(Instant::now());
+                    }
+                }
+                if found_url.is_some()
+                    && (collected.contains("press Enter")
+                        || collected.contains("paste its whole address"))
+                {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(t) = url_found_at {
+                    if t.elapsed() >= Duration::from_millis(500) {
+                        break;
+                    }
+                }
+                if let Ok(Some(st)) = child.try_wait() {
+                    let clean = crate::hardware_slots::strip_ansi_escapes(&collected)
+                        .trim()
+                        .to_string();
+                    return Err(format!(
+                        "后台 Magpie 登录进程提前退出 ({st})：{}",
+                        if clean.is_empty() { "无输出" } else { &clean }
+                    ));
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    let Some(oauth_url) = found_url else {
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        let clean = crate::hardware_slots::strip_ansi_escapes(&collected)
+            .trim()
+            .to_string();
+        return Err(format!(
+            "15 秒内未能从 Magpie 获取官方 OAuth 登录链接：{}",
+            if clean.is_empty() { "进程无输出" } else { &clean }
+        ));
+    };
+
+    let sess = ActiveMagpieSigninSession {
+        node_name: node_name.to_string(),
+        created_at: Instant::now(),
+        child,
+        stdin: Some(stdin),
+        output_rx: rx,
+    };
+    if let Ok(mut guard) = magpie_signin_session_slot().lock() {
+        if let Some(old) = guard.replace(sess) {
+            teardown_magpie_signin_session(old);
+        }
+    } else {
+        teardown_magpie_signin_session(sess);
+        return Err("内部状态锁异常，无法保存 Magpie 登录会话".to_string());
+    }
+
+    Ok(MagpieSigninSessionInfo {
+        node_id: slot.node_id.clone(),
+        node_name: node_name.to_string(),
+        local_port: slot.local_port,
+        oauth_url,
+        created_at_unix: Utc::now().timestamp(),
+    })
+}
+
+/// Submit the OAuth callback URL (e.g. `http://localhost:xxxxx/callback?code=...&state=...`)
+/// or authorization code back to the hidden background `magpie accounts add claude` session.
+pub fn submit_magpie_signin_callback(raw_input: &str) -> Result<ActionFeedback, String> {
+    let cleaned: String = raw_input
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("");
+    if cleaned.is_empty() {
+        return Err("请粘贴指纹浏览器授权完成后跳转的完整回调链接（或授权码）。".to_string());
+    }
+
+    let mut sess = {
+        let mut guard = magpie_signin_session_slot()
+            .lock()
+            .map_err(|_| "Magpie 登录会话锁异常".to_string())?;
+        let taken = guard.take().ok_or_else(|| {
+            "当前登录会话已过期或已关闭，请点击「重新生成」后再试。".to_string()
+        })?;
+        if taken.created_at.elapsed().as_secs() >= MAGPIE_SIGNIN_SESSION_MAX_AGE_SECS {
+            teardown_magpie_signin_session(taken);
+            return Err("当前登录会话已超过 10 分钟有效期，请重新发起登录。".to_string());
+        }
+        taken
+    };
+
+    // If the user's local fingerprint browser already hit Magpie's localhost callback directly
+    // and magpie exited cleanly, treat it as success immediately!
+    if let Ok(Some(status)) = sess.child.try_wait() {
+        let mut tail = String::new();
+        while let Ok(chunk) = sess.output_rx.try_recv() {
+            tail.push_str(&chunk);
+        }
+        let node_name = sess.node_name.clone();
+        drop(sess.stdin.take());
+        if status.success() {
+            return Ok(ActionFeedback {
+                ok: true,
+                message: format!("已通过节点「{node_name}」完成 Magpie OAuth 登录 ✓"),
+                detail: None,
+            });
+        }
+        let clean = crate::hardware_slots::strip_ansi_escapes(&tail)
+            .trim()
+            .to_string();
+        return Err(format!(
+            "后台登录会话已提前结束 ({status})：{}",
+            if clean.is_empty() { "请重新生成链接后再试" } else { &clean }
+        ));
+    }
+
+    while sess.output_rx.try_recv().is_ok() {}
+
+    if let Some(ref mut stdin) = sess.stdin {
+        if let Err(e) = stdin
+            .write_all(format!("{cleaned}\n").as_bytes())
+            .and_then(|_| stdin.flush())
+        {
+            teardown_magpie_signin_session(sess);
+            return Err(format!("提交回调地址失败 ({e})，请重新生成登录链接。"));
+        }
+    } else {
+        teardown_magpie_signin_session(sess);
+        return Err("后台登录输入通道已关闭，请重新生成登录链接。".to_string());
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(28);
+    let mut reply = String::new();
+    let mut last_chunk_at: Option<Instant> = None;
+
+    while Instant::now() < deadline {
+        match sess.output_rx.recv_timeout(Duration::from_millis(150)) {
+            Ok(chunk) => {
+                reply.push_str(&chunk);
+                last_chunk_at = Some(Instant::now());
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {}
+        }
+
+        if let Ok(Some(status)) = sess.child.try_wait() {
+            while let Ok(chunk) = sess.output_rx.recv_timeout(Duration::from_millis(80)) {
+                reply.push_str(&chunk);
+            }
+            let node_name = sess.node_name.clone();
+            drop(sess.stdin.take());
+            let clean_reply = crate::hardware_slots::strip_ansi_escapes(&reply)
+                .trim()
+                .to_string();
+            if status.success() {
+                return Ok(ActionFeedback {
+                    ok: true,
+                    message: format!("已通过节点「{node_name}」完成 Magpie OAuth 登录 ✓"),
+                    detail: (!clean_reply.is_empty()).then_some(clean_reply),
+                });
+            }
+            return Err(format!(
+                "换取 OAuth 令牌失败 ({status})：{}",
+                if clean_reply.is_empty() {
+                    "请检查所选代理节点连通性后重试"
+                } else {
+                    &clean_reply
+                }
+            ));
+        }
+
+        if let Some(t) = last_chunk_at {
+            let clean_now = crate::hardware_slots::strip_ansi_escapes(&reply)
+                .trim()
+                .to_string();
+            if !clean_now.is_empty() && t.elapsed() >= Duration::from_millis(1200) {
+                if let Ok(mut guard) = magpie_signin_session_slot().lock() {
+                    *guard = Some(sess);
+                } else {
+                    teardown_magpie_signin_session(sess);
+                }
+                return Ok(ActionFeedback {
+                    ok: false,
+                    message: "回调地址校验未通过，请重新粘贴正确的回调链接".into(),
+                    detail: Some(clean_now),
+                });
+            }
+        }
+    }
+
+    let clean_now = crate::hardware_slots::strip_ansi_escapes(&reply)
+        .trim()
+        .to_string();
+    if let Ok(mut guard) = magpie_signin_session_slot().lock() {
+        *guard = Some(sess);
+    } else {
+        teardown_magpie_signin_session(sess);
+    }
+    Err(format!(
+        "提交回调后 28 秒仍未完成换票（可能是代理节点响应慢或网络中断）{}。可稍等片刻或点击「重新生成」重试。",
+        if clean_now.is_empty() {
+            String::new()
+        } else {
+            format!("：{clean_now}")
+        }
+    ))
 }
 
 #[cfg(test)]

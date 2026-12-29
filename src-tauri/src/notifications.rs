@@ -544,8 +544,8 @@ pub(crate) mod macos_notifications {
 
 pub(crate) const CLASH_DETOUR_NOTIFY_KEY: &str = "__clash_detour__";
 const NOTIFY_REMIND_INTERVAL: Duration = Duration::from_secs(600);
-const CLASH_FAILOVER_COOLDOWN_WHEN_DEAD: Duration = Duration::from_secs(15);
-const CLASH_FAILOVER_COOLDOWN_WHEN_ALIVE: Duration = Duration::from_secs(60);
+const CLASH_FAILOVER_COOLDOWN_WHEN_DEAD: Duration = Duration::from_secs(300);
+const CLASH_FAILOVER_COOLDOWN_WHEN_ALIVE: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1253,28 +1253,28 @@ mod tests {
         assert!(should_attempt_clash_auto_failover(true, None, t0));
         assert!(should_attempt_clash_auto_failover(false, None, t0));
 
-        // When Clash leaf itself is dead, cooldown is 15s (immediate recovery without tight-looping)
+        // Cooldown is 300s (5 min) after any failover attempt so expired subscriptions or dead
+        // upstreams never churn through Clash nodes in a tight loop.
         assert!(!should_attempt_clash_auto_failover(
             true,
             Some(t0),
-            t0 + Duration::from_secs(10)
+            t0 + Duration::from_secs(120)
         ));
         assert!(should_attempt_clash_auto_failover(
             true,
             Some(t0),
-            t0 + Duration::from_secs(15)
+            t0 + Duration::from_secs(300)
         ));
 
-        // When Clash leaf passed gstatic, cooldown is 60s to avoid flapping on a dead residential IP
         assert!(!should_attempt_clash_auto_failover(
             false,
             Some(t0),
-            t0 + Duration::from_secs(30)
+            t0 + Duration::from_secs(120)
         ));
         assert!(should_attempt_clash_auto_failover(
             false,
             Some(t0),
-            t0 + Duration::from_secs(60)
+            t0 + Duration::from_secs(300)
         ));
 
         let ev = ClashAutoSwitchEvent {

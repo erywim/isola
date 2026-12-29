@@ -321,6 +321,31 @@ fn parse_yaml_top_scalar(yaml: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Parse Clash Verge Rev's `verge.yaml` to determine whether the user explicitly turned BOTH
+/// System Proxy (`enable_system_proxy: false`) and TUN mode (`enable_tun_mode` not `true`) off.
+pub fn parse_clash_verge_disabled(verge_yaml: &str) -> bool {
+    let sys_proxy = parse_yaml_top_scalar(verge_yaml, "enable_system_proxy")
+        .map(|v| v.eq_ignore_ascii_case("true"));
+    let tun_mode = parse_yaml_top_scalar(verge_yaml, "enable_tun_mode")
+        .map(|v| v.eq_ignore_ascii_case("true"));
+    sys_proxy == Some(false) && tun_mode != Some(true)
+}
+
+/// True when Clash Verge Rev is installed and the user explicitly turned BOTH System Proxy and
+/// TUN mode off in `verge.yaml` (even if the background `mihomo` process still listens on `:7897`).
+/// When true, background monitors must treat Clash as turned off — never switching nodes in Clash
+/// behind the user's back or spamming "Clash 节点离线 / 一键切换" alerts.
+pub fn is_clash_verge_disabled_by_user() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    let path = crate::installer::clash_verge_dir().join("verge.yaml");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    parse_clash_verge_disabled(&raw)
+}
+
 fn parse_clash_tun_enabled_with_cfg(
     dir: &Path,
     config_yaml_override: Option<&str>,
@@ -4820,5 +4845,22 @@ delete: []
                 "🇭🇰 Hong Kong | 03",
             ]
         );
+    }
+
+    #[test]
+    fn clash_verge_disabled_detection_respects_system_proxy_and_tun_flags() {
+        assert!(parse_clash_verge_disabled(
+            "enable_tun_mode: false\nenable_system_proxy: false\nverge_mixed_port: 7897\n"
+        ));
+        assert!(parse_clash_verge_disabled(
+            "enable_system_proxy: false\nverge_mixed_port: 7897\n"
+        ));
+        assert!(!parse_clash_verge_disabled(
+            "enable_tun_mode: false\nenable_system_proxy: true\n"
+        ));
+        assert!(!parse_clash_verge_disabled(
+            "enable_tun_mode: true\nenable_system_proxy: false\n"
+        ));
+        assert!(!parse_clash_verge_disabled("verge_mixed_port: 7897\n"));
     }
 }

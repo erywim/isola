@@ -24,18 +24,18 @@ use crate::installer::{
     uninstall_pf_guard, verify_firewall_ready_for_launch,
 };
 use crate::magpie_bridge::{
-    get_binding_active_claude_pids, harden_magpie_for_bridge, inspect_magpie_bridge_status,
-    magpie_config_dir, mask_email, prepare_and_launch_magpie_signin,
-    read_default_claude_oauth_email, read_magpie_claude_logins,
+    cancel_magpie_signin_hidden_session, get_binding_active_claude_pids, harden_magpie_for_bridge,
+    inspect_magpie_bridge_status, magpie_config_dir, mask_email,
+    prepare_and_launch_magpie_signin, read_default_claude_oauth_email, read_magpie_claude_logins,
     reconcile_magpie_drift_from_status, reconcile_magpie_drift_if_enabled,
-    spawn_magpie_signin_terminal, sync_magpie_providers_proxies,
-    terminate_magpie_binding_processes, try_auto_bind_completed_signin, HELD_DEFAULT_EMAIL,
-    HELD_DEFAULT_KEY,
+    start_magpie_signin_hidden_session, submit_magpie_signin_callback,
+    sync_magpie_providers_proxies, terminate_magpie_binding_processes,
+    try_auto_bind_completed_signin, HELD_DEFAULT_EMAIL, HELD_DEFAULT_KEY,
 };
 use crate::models::{
     AccountKind, AccountProfile, AccountRuntimeInfo, ActionFeedback, AppState, BrowserMode,
-    FullDiagnosticReport, MagpieAccountBinding, MagpieBridgeStatus, MultiAccountAuditReport,
-    PendingLoginUrl, SecurityGuardReport,
+    FullDiagnosticReport, MagpieAccountBinding, MagpieBridgeStatus, MagpieSigninSessionInfo,
+    MultiAccountAuditReport, PendingLoginUrl, SecurityGuardReport,
 };
 use crate::parser::parse_link;
 use crate::singbox::{auto_resolve_port_conflicts, probe_node_ephemeral};
@@ -108,7 +108,8 @@ pub fn create_account(
             alias,
             node_id: input.node_id,
             local_port: Some(port),
-            browser_mode: input.browser_mode,
+            // Claude official accounts strictly use fingerprint-browser copy-URL mode.
+            browser_mode: BrowserMode::CopyUrl,
             timezone: input.timezone.filter(|s| !s.trim().is_empty()),
             share_skills: input.share_skills,
             share_claude_md: input.share_claude_md,
@@ -180,7 +181,7 @@ pub fn update_account(
             .ok_or_else(|| "未找到该账号".to_string())?;
         acc.name = input.name.trim().to_string();
         acc.node_id = input.node_id;
-        acc.browser_mode = input.browser_mode;
+        acc.browser_mode = BrowserMode::CopyUrl;
         acc.timezone = input.timezone.filter(|s| !s.trim().is_empty());
         acc.share_skills = input.share_skills;
         acc.share_claude_md = input.share_claude_md;
@@ -469,7 +470,7 @@ pub async fn quick_setup_first_node(
                 alias: "main".to_string(),
                 node_id: Some(node_id),
                 local_port: Some(port),
-                browser_mode: BrowserMode::IsolatedChrome,
+                browser_mode: BrowserMode::CopyUrl,
                 timezone: tz,
                 share_skills: false,
                 share_claude_md: false,
@@ -1051,10 +1052,10 @@ pub async fn bind_magpie_account(
 #[tauri::command]
 pub async fn start_magpie_safe_signin(
     node_id: String,
-    browser_mode: BrowserMode,
+    _browser_mode: Option<BrowserMode>,
     timezone: Option<String>,
     mgr: State<'_, ManagedState>,
-) -> Result<ActionFeedback, String> {
+) -> Result<MagpieSigninSessionInfo, String> {
     let selected_node = {
         let guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
         guard.nodes.iter().find(|n| n.id == node_id).cloned()
@@ -1083,7 +1084,8 @@ pub async fn start_magpie_safe_signin(
 
     let (snapshot, slot, node_name, before) = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
-        let slot = prepare_and_launch_magpie_signin(&mut guard, &node_id, browser_mode, timezone)?;
+        let slot =
+            prepare_and_launch_magpie_signin(&mut guard, &node_id, BrowserMode::CopyUrl, timezone)?;
         let before = capture_session_ports(&guard);
         let _ = auto_resolve_port_conflicts(&mut guard)?;
         save_state(&guard)?;
@@ -1098,43 +1100,74 @@ pub async fn start_magpie_safe_signin(
         (guard.clone(), latest_slot, nname, before)
     };
     let singbox = Arc::clone(&mgr.singbox);
-    tokio::task::spawn_blocking(move || -> Result<ActionFeedback, String> {
+    tokio::task::spawn_blocking(move || -> Result<MagpieSigninSessionInfo, String> {
         terminate_sessions_on_moved_ports(&before, &snapshot)?;
 
-        // Ensure sing-box is listening on the slot's dedicated port BEFORE spawning Magpie login!
+        // Ensure sing-box is listening on the slot's dedicated port BEFORE spawning hidden Magpie login!
         singbox.start_or_reload(&snapshot)?;
-        spawn_magpie_signin_terminal(&slot, &node_name)?;
-
-        Ok(ActionFeedback {
-            ok: true,
-            message: format!(
-                "已为节点「{node_name}」打开 10 分钟安全登录通道（端口 127.0.0.1:{}）",
-                slot.local_port
-            ),
-            detail: Some(
-                "请在弹出的终端输入 y 确认后，在自动打开的隔离浏览器完成登录；登录成功会自动绑定到该 IP 节点。".into(),
-            ),
-        })
+        start_magpie_signin_hidden_session(&slot, &node_name)
     })
     .await
     .map_err(|e| format!("启动安全登录通道线程异常: {e}"))?
 }
 
 #[tauri::command]
+pub async fn submit_magpie_signin_code(
+    code_or_url: String,
+    mgr: State<'_, ManagedState>,
+) -> Result<ActionFeedback, String> {
+    let mut res = tokio::task::spawn_blocking(move || submit_magpie_signin_callback(&code_or_url))
+        .await
+        .map_err(|e| format!("提交 Magpie 回调线程异常: {e}"))??;
+
+    if !res.ok {
+        return Ok(res);
+    }
+
+    // Immediately auto-bind the newly signed-in Magpie account to the chosen IP node & sync proxies.
+    let (bound_email, snapshot) = {
+        let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
+        let bound = try_auto_bind_completed_signin(&mut guard);
+        if bound.is_some() {
+            let _ = auto_resolve_port_conflicts(&mut guard);
+            save_state(&guard)?;
+            sync_runtime_scripts(&guard)?;
+        }
+        (bound, guard.clone())
+    };
+
+    let singbox = Arc::clone(&mgr.singbox);
+    let sync_err = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let _ = sync_magpie_providers_proxies(&snapshot);
+        auto_reload_singbox_if_running(&singbox, &snapshot)
+    })
+    .await
+    .map_err(|e| format!("同步 Magpie 代理线程异常: {e}"))?;
+    if let Err(e) = sync_err {
+        res.detail = Some(format!("登录已完成，但同步代理引擎提示：{e}"));
+    } else if let Some(email) = bound_email {
+        res.message = format!("已登录并自动绑定「{email}」到独享 IP 节点 ✓");
+    }
+
+    Ok(res)
+}
+
+#[tauri::command]
 pub async fn cancel_magpie_signin(mgr: State<'_, ManagedState>) -> Result<MagpieBridgeStatus, String> {
-    // Close the sign-in Chrome before its port is freed and possibly handed to another node.
+    // Kill hidden background Magpie sign-in process and close any leftover browser before freeing the port.
     let slot = mgr
         .app_state
         .lock()
         .map_err(|e| e.to_string())?
         .magpie_signin_slot
         .clone();
-    if let Some(slot) = slot {
-        let _ = tokio::task::spawn_blocking(move || {
+    let _ = tokio::task::spawn_blocking(move || {
+        cancel_magpie_signin_hidden_session();
+        if let Some(slot) = slot {
             crate::magpie_bridge::kill_signin_slot_browser(&slot);
-        })
-        .await;
-    }
+        }
+    })
+    .await;
     let snapshot = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
         guard.magpie_signin_slot = None;
