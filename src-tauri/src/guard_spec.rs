@@ -73,6 +73,10 @@ pub const CLAUDE_REJECT_DOMAINS: &[&str] = &[
 pub const SPLIT_PORT_OFFSET: u16 = 20000;
 /// Split inbound for sessions bound to no account (Magpie frontends): Claude is refused there.
 pub const SHELL_SPLIT_PORT: u16 = 22080;
+/// Built-in loopback split relay for non-protected everyday web traffic behind `via-clash`.
+/// Forwards via local Clash when listening and falls back to direct when Clash is closed/absent,
+/// keeping `sing-box` strictly fail-closed with zero `direct` outbound.
+pub const SPLIT_RELAY_PORT: u16 = 22089;
 
 pub fn split_port(port: u16) -> Option<u16> {
     port.checked_add(SPLIT_PORT_OFFSET)

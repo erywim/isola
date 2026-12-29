@@ -122,6 +122,8 @@ pub fn trust_score_label(score: u32) -> &'static str {
 }
 
 pub const LIVE_MONITOR_INTERVAL_SECS: u64 = 30;
+/// Faster recovery sweep cadence while any active port is currently unhealthy.
+pub const LIVE_MONITOR_FAST_RETRY_SECS: u64 = 10;
 
 #[derive(Debug, Clone)]
 pub struct NodeLiveHealthRecord {
@@ -284,9 +286,120 @@ impl SingboxManager {
     }
 }
 
+/// Summarize a `reqwest::Error` by walking its `std::error::Error::source()` chain instead of
+/// returning the opaque default `"error sending request for url (...)"` string.
+pub fn format_reqwest_error_summary(err: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur: Option<&dyn std::error::Error> = err.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !s.is_empty() && parts.last().map(|p| p != &s).unwrap_or(true) {
+            parts.push(s);
+        }
+        cur = src.source();
+    }
+    let joined = parts.join(": ");
+    let lower = joined.to_ascii_lowercase();
+
+    if err.is_timeout() || lower.contains("timed out") || lower.contains("timeout") {
+        return "连接超时".to_string();
+    }
+    if lower.contains("unsuccessful tunnel")
+        || lower.contains("bad gateway")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+    {
+        return "代理隧道握手失败".to_string();
+    }
+    if lower.contains("connection refused") {
+        return "连接被拒绝".to_string();
+    }
+    if lower.contains("connection reset") || lower.contains("reset by peer") {
+        return "连接被重置".to_string();
+    }
+    if lower.contains("unexpected eof")
+        || lower.contains("closed before message")
+        || lower.contains("incomplete message")
+        || lower.contains("eof")
+    {
+        return "上游断连 (EOF)".to_string();
+    }
+    if lower.contains("failed to lookup") || lower.contains("dns error") {
+        return "DNS 解析失败".to_string();
+    }
+    if lower.contains("tls") || lower.contains("certificate") || lower.contains("handshake") {
+        return "TLS 握手失败".to_string();
+    }
+    if let Some(deepest) = parts.last() {
+        let trimmed = deepest.trim();
+        if !trimmed.is_empty() {
+            return trimmed.chars().take(80).collect();
+        }
+    }
+    if err.is_connect() {
+        "代理连接失败".to_string()
+    } else {
+        "网络请求失败".to_string()
+    }
+}
+
+/// Convert a raw `sing-box.log` outbound failure reason into a concise, actionable summary.
+pub fn summarize_singbox_outbound_error(raw: &str, detour_enabled: bool) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+
+    // Extract target `ip:port` from `dial tcp 1.2.3.4:30000: ...` when present.
+    let dial_target: Option<&str> = trimmed
+        .find("dial tcp ")
+        .map(|i| &trimmed[i + "dial tcp ".len()..])
+        .and_then(|rest| rest.split(": ").next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if lower.contains("network is unreachable") {
+        return "本机网络不可达".to_string();
+    }
+    if lower.contains("i/o timeout") || lower.contains("timeout") {
+        return match dial_target {
+            Some(addr) if !detour_enabled => format!("直连 {addr} TCP 握手超时"),
+            Some(addr) => format!("经跳板连接 {addr} 超时"),
+            None if !detour_enabled => "直连节点超时".to_string(),
+            None => "上游响应超时".to_string(),
+        };
+    }
+    if lower.contains("connection refused") {
+        return match dial_target {
+            Some(addr) => format!("节点 {addr} 拒绝连接"),
+            None => "节点拒绝连接".to_string(),
+        };
+    }
+    if lower.contains("no route to host") || lower.contains("host is unreachable") {
+        return match dial_target {
+            Some(addr) => format!("节点 {addr} 路由不可达"),
+            None => "节点路由不可达".to_string(),
+        };
+    }
+    if lower.contains("connection reset") || lower.contains("reset by peer") {
+        return "上游重置连接".to_string();
+    }
+    if lower == "eof" || lower.ends_with(": eof") || lower.contains("unexpected eof") {
+        return "上游断连 (EOF)".to_string();
+    }
+    if lower.contains("407") || lower.contains("authentication") || lower.contains("unauthorized") {
+        return "上游代理鉴权失败".to_string();
+    }
+    if trimmed.is_empty() {
+        "出站连接失败".to_string()
+    } else {
+        trimmed.chars().take(80).collect()
+    }
+}
+
 /// Async, zero-subprocess HTTP-204 heartbeat through a live local `sing-box` mixed inbound
-/// (`127.0.0.1:{port}`). Retries once against a second neutral 204 endpoint to eliminate
-/// single-packet jitter while allowing concurrent sweeps across all active nodes.
+/// (`127.0.0.1:{port}`). Retries once against a second neutral 204 endpoint after a 1s backoff
+/// to eliminate transient jitter while allowing concurrent sweeps across all active nodes.
 pub async fn run_lightweight_heartbeat_via_port_async(port: u16) -> Result<u64, String> {
     let proxy_url = format!("http://127.0.0.1:{port}");
     let proxy = reqwest::Proxy::all(&proxy_url).map_err(|e| format!("初始化心跳代理失败: {e}"))?;
@@ -295,8 +408,10 @@ pub async fn run_lightweight_heartbeat_via_port_async(port: u16) -> Result<u64, 
         .proxy(proxy)
         .redirect(reqwest::redirect::Policy::none())
         .https_only(true)
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(8))
+        // Allow slow residential proxies (~1.5-2.5s RTT) to complete CONNECT+TLS cleanly while
+        // still letting sing-box's own 5s dial timeout surface first as a concrete outbound error.
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| format!("初始化心跳客户端失败: {e}"))?;
 
@@ -314,7 +429,7 @@ pub async fn run_lightweight_heartbeat_via_port_async(port: u16) -> Result<u64, 
                         Err(format!("HTTP {code}"))
                     }
                 }
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err(format_reqwest_error_summary(&e)),
             }
         }
     };
@@ -322,7 +437,7 @@ pub async fn run_lightweight_heartbeat_via_port_async(port: u16) -> Result<u64, 
     match run_once("https://www.gstatic.com/generate_204").await {
         Ok(ms) => Ok(ms),
         Err(first_err) => {
-            tokio::time::sleep(Duration::from_millis(350)).await;
+            tokio::time::sleep(Duration::from_millis(1000)).await;
             match run_once("https://cp.cloudflare.com/generate_204").await {
                 Ok(ms) => Ok(ms),
                 Err(second_err) => Err(if second_err == first_err {
@@ -332,6 +447,33 @@ pub async fn run_lightweight_heartbeat_via_port_async(port: u16) -> Result<u64, 
                 }),
             }
         }
+    }
+}
+
+/// Fast single-shot HTTPS-204 probe used while iterating candidate Clash nodes during automatic
+/// failover so we can test 5-6 diverse candidates quickly without blocking the monitor for a minute.
+pub async fn run_fast_failover_probe_via_port_async(port: u16) -> Result<u64, String> {
+    let proxy_url = format!("http://127.0.0.1:{port}");
+    let proxy = reqwest::Proxy::all(&proxy_url).map_err(|e| format!("初始化心跳代理失败: {e}"))?;
+    let client = reqwest::Client::builder()
+        .proxy(proxy)
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|e| format!("初始化心跳客户端失败: {e}"))?;
+    let started = Instant::now();
+    match client.get("https://www.gstatic.com/generate_204").send().await {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            if code == 204 || code == 200 {
+                Ok(started.elapsed().as_millis() as u64)
+            } else {
+                Err(format!("HTTP {code}"))
+            }
+        }
+        Err(e) => Err(format_reqwest_error_summary(&e)),
     }
 }
 
@@ -1182,17 +1324,43 @@ const ANTIGRAVITY_SPLIT_TAG: &str = "in-split-antigravity";
 const NORMAL_OUTBOUND_TAG: &str = "via-clash";
 
 /// Port of the user's everyday local proxy (Clash Verge Rev, ClashX, Mihomo Party, Surge, etc.).
+/// Prefers a currently listening non-hub proxy port so a stale Clash Verge config never shadows a
+/// live ClashX/Surge/detour port; falls back to configured expected/detour port or 7897 otherwise.
 pub(crate) fn normal_clash_port(state: &AppState) -> u16 {
-    crate::installer::detect_clash_verge_expected_port(&crate::installer::clash_verge_dir())
-        .or_else(|| {
-            state
-                .nodes
-                .iter()
-                .find(|n| n.detour_enabled && n.detour_port != 0)
-                .map(|n| n.detour_port)
-        })
-        .or_else(crate::installer::detect_clash_local)
+    let verge_expected =
+        crate::installer::detect_clash_verge_expected_port(&crate::installer::clash_verge_dir());
+    let detour_port = state
+        .nodes
+        .iter()
+        .find(|n| n.detour_enabled && n.detour_port != 0)
+        .map(|n| n.detour_port);
+    if !cfg!(test) {
+        let hub_ports = crate::storage::hub_used_ports(state);
+        let is_live_upstream =
+            |p: u16| p != 0 && !hub_ports.contains(&p) && crate::storage::is_port_listening(p);
+        if let Some(p) = verge_expected.filter(|&p| is_live_upstream(p)) {
+            return p;
+        }
+        if let Some(p) = detour_port.filter(|&p| is_live_upstream(p)) {
+            return p;
+        }
+        if let Some(p) =
+            crate::installer::detect_clash_local().filter(|&p| !hub_ports.contains(&p))
+        {
+            return p;
+        }
+    }
+    verge_expected
+        .or(detour_port)
+        .or_else(|| (!cfg!(test)).then(crate::installer::detect_clash_local).flatten())
         .unwrap_or(7897)
+}
+
+/// Target loopback port for `sing-box`'s `via-clash` outbound: routes through Isola's built-in
+/// fail-closed split relay when active (Clash-first with automatic direct fallback when Clash is
+/// closed/absent), otherwise falls back to `normal_clash_port(state)`.
+pub(crate) fn normal_outbound_port(state: &AppState) -> u16 {
+    crate::split_relay::active_split_relay_port().unwrap_or_else(|| normal_clash_port(state))
 }
 
 /// Every split port the current bindings call for (engine config, watchdog, port bookkeeping).
@@ -1693,7 +1861,7 @@ fn build_multi_account_config_parts(
             "type": "http",
             "tag": NORMAL_OUTBOUND_TAG,
             "server": "127.0.0.1",
-            "server_port": normal_clash_port(state)
+            "server_port": normal_outbound_port(state)
         }));
     }
 
@@ -4078,13 +4246,19 @@ impl SingboxManager {
                 }
             }
             if let Some(ei) = err_info {
-                if ei.count > 0 {
+                if ei.count >= 2 {
                     b.health = "unhealthy".to_string();
                     b.health_detail = Some(format!(
-                        "最近 3 分钟内有 {} 次出站连接失败（{}），实际流量无法通过！",
-                        ei.count, ei.last_reason
+                        "最近 3 分钟有 {} 次出站失败（{}）",
+                        ei.count,
+                        summarize_singbox_outbound_error(&ei.last_reason, is_detour_node)
                     ));
+                    self.request_health_recheck_debounced();
                     continue;
+                } else if ei.count > 0 {
+                    // Single transient log error: trigger an active background re-check instead of
+                    // immediately flashing a false-positive outage alert.
+                    self.request_health_recheck_debounced();
                 }
             }
             if probe_snapshot.get(&b.node_id).is_some_and(|r| r.ok) {
@@ -5788,8 +5962,25 @@ mod tests {
             let _ = fs::remove_file(&tmp);
             assert!(res.is_ok(), "{res:?}");
         }
-        // The engine's own sandbox may dial the Clash port.
-        assert!(extract_singbox_sandbox_spec(&cfg).jump_ports.contains(&normal_clash_port(&st)));
+        // The engine's own sandbox may dial the Clash/relay port.
+        let base_spec = extract_singbox_sandbox_spec(&cfg);
+        assert!(base_spec.jump_ports.contains(&normal_outbound_port(&st)));
+
+        // Routing `via-clash` to the built-in loopback split relay keeps fail-closed and L4 sandbox
+        // invariants intact (zero direct outbound, zero additional public direct ports opened).
+        let mut relay_cfg = cfg.clone();
+        let via_clash = relay_cfg["outbounds"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|o| o["tag"] == NORMAL_OUTBOUND_TAG)
+            .unwrap();
+        via_clash["server_port"] = json!(crate::guard_spec::SPLIT_RELAY_PORT);
+        assert!(verify_fail_closed(&relay_cfg));
+        let relay_spec = extract_singbox_sandbox_spec(&relay_cfg);
+        assert!(relay_spec.jump_ports.contains(&crate::guard_spec::SPLIT_RELAY_PORT));
+        assert_eq!(relay_spec.direct_ports, base_spec.direct_ports);
+        assert!(!relay_spec.direct_ports.contains(&80));
     }
 
     #[test]
@@ -6219,6 +6410,39 @@ mod tests {
         );
         let errs_after = parse_recent_outbound_errors(&lines, now, 180, &cleared);
         assert!(errs_after.is_empty());
+    }
+
+    #[test]
+    fn summarize_singbox_outbound_error_extracts_actionable_causes() {
+        assert_eq!(
+            summarize_singbox_outbound_error(
+                "dial tcp 144.34.153.239:30000: i/o timeout",
+                false
+            ),
+            "直连 144.34.153.239:30000 TCP 握手超时"
+        );
+        assert_eq!(
+            summarize_singbox_outbound_error(
+                "dial tcp 144.34.153.239:30000: i/o timeout",
+                true
+            ),
+            "经跳板连接 144.34.153.239:30000 超时"
+        );
+        assert_eq!(
+            summarize_singbox_outbound_error(
+                "dial tcp 144.34.153.239:30000: connect: network is unreachable",
+                false
+            ),
+            "本机网络不可达"
+        );
+        assert_eq!(
+            summarize_singbox_outbound_error(
+                "dial tcp 127.0.0.1:7897: connect: connection refused",
+                true
+            ),
+            "节点 127.0.0.1:7897 拒绝连接"
+        );
+        assert_eq!(summarize_singbox_outbound_error("EOF", true), "上游断连 (EOF)");
     }
 
     #[test]

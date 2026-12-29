@@ -2654,12 +2654,16 @@ fn split_env_content(state: &AppState) -> String {
         .collect();
     blocked.sort_unstable();
     blocked.dedup();
+    let relay_port = crate::split_relay::active_split_relay_port()
+        .map(|p| p.to_string())
+        .unwrap_or_default();
     format!(
-        "SPLIT_SHELL_PORT={}\nSPLIT_AG_PORT={}\nAG_DETOUR_PORT={}\nSPLIT_ACCOUNT_PORTS={}\nCLASH_PORT={}\nBLOCKED_PORTS={}\n",
+        "SPLIT_SHELL_PORT={}\nSPLIT_AG_PORT={}\nAG_DETOUR_PORT={}\nSPLIT_ACCOUNT_PORTS={}\nSPLIT_RELAY_PORT={}\nCLASH_PORT={}\nBLOCKED_PORTS={}\n",
         crate::guard_spec::SHELL_SPLIT_PORT,
         shell_quote(&ag.map(|p| p.to_string()).unwrap_or_default()),
         shell_quote(&ag_detour_port),
         shell_quote(&port_list(&account_splits)),
+        shell_quote(&relay_port),
         clash,
         shell_quote(&port_list(&blocked)),
     )
@@ -3209,7 +3213,7 @@ if [[ "$PROFILE_KIND" == "magpie" ]]; then
 
   # Tools use the split port: Claude is refused there, everything else goes through Clash.
   if load_split_env && {{ already_confined || require_hub_listener "$SPLIT_SHELL_PORT"; }}; then
-    if ! already_confined && [[ -n "${{CLASH_PORT:-}}" ]] && ! check_local_clash_port "$CLASH_PORT"; then
+    if ! already_confined && [[ -n "${{CLASH_PORT:-}}" ]] && ! check_local_clash_port "$CLASH_PORT" && ! {{ [[ -n "${{SPLIT_RELAY_PORT:-}}" ]] && check_local_clash_port "$SPLIT_RELAY_PORT"; }}; then
       printf '[Isola] 提示：未检测到本机 Clash (127.0.0.1:%s)；Magpie 对话不受影响，但本次会话内访问 GitHub / pnpm 等日常外网需要开启 Clash（规则模式）。\n' "$CLASH_PORT" >&2
     fi
     proxy="http://127.0.0.1:$SPLIT_SHELL_PORT"
@@ -3266,7 +3270,7 @@ if ! already_confined && [[ -n "${{PROFILE_DETOUR_PORT:-}}" ]] && ! check_local_
   printf '已阻止启动：账号 "%s" 绑定的节点已开启 Clash 跳板，但本机 Clash (127.0.0.1:%s) 未运行。\n请先启动 Clash Verge（规则模式）后再试。\n' "$PROFILE_NAME" "$PROFILE_DETOUR_PORT" >&2
   exit 1
 fi
-if ! already_confined && [[ -z "${{PROFILE_DETOUR_PORT:-}}" && -n "${{CLASH_PORT:-}}" ]] && ! check_local_clash_port "$CLASH_PORT"; then
+if ! already_confined && [[ -z "${{PROFILE_DETOUR_PORT:-}}" && -n "${{CLASH_PORT:-}}" ]] && ! check_local_clash_port "$CLASH_PORT" && ! {{ [[ -n "${{SPLIT_RELAY_PORT:-}}" ]] && check_local_clash_port "$SPLIT_RELAY_PORT"; }}; then
   printf '[Isola] 提示：未检测到本机 Clash (127.0.0.1:%s)；Claude 对话不受影响，但本次会话内访问 GitHub / pnpm 等日常外网需要开启 Clash（规则模式）。\n' "$CLASH_PORT" >&2
 fi
 

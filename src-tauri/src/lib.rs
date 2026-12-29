@@ -11,6 +11,7 @@ pub mod models;
 pub mod notifications;
 pub mod parser;
 pub mod singbox;
+pub mod split_relay;
 pub mod storage;
 pub mod sys_fast;
 pub mod traffic;
@@ -49,8 +50,10 @@ use crate::notifications::{
     CLASH_DETOUR_NOTIFY_KEY,
 };
 use crate::singbox::{
-    auto_resolve_port_conflicts, read_log_tail, run_lightweight_heartbeat_via_port_async,
-    SingboxManager, LIVE_MONITOR_INTERVAL_SECS,
+    auto_resolve_port_conflicts, parse_recent_outbound_errors, read_log_tail,
+    run_fast_failover_probe_via_port_async, run_lightweight_heartbeat_via_port_async,
+    summarize_singbox_outbound_error, SingboxManager, LIVE_MONITOR_FAST_RETRY_SECS,
+    LIVE_MONITOR_INTERVAL_SECS,
 };
 use crate::storage::{is_port_listening, load_state, save_state};
 use crate::traffic::{
@@ -86,10 +89,15 @@ pub struct ManagedState {
     pub watchdog_alert: Mutex<Option<String>>,
     /// Signal pair to wake the 24/7 live proxy health monitor thread immediately on reload/failover.
     pub monitor_wake: Arc<(Mutex<bool>, Condvar)>,
+    /// Single-flight lock preventing concurrent background + manual sweeps from overlapping.
+    pub monitor_sweep_lock: Mutex<()>,
     /// Per-node / Clash-detour last desktop notification state to prevent notification spam.
     pub monitor_last_notified: Mutex<HashMap<String, MonitorNotifyRecord>>,
     /// Timestamp of the last automatic Clash detour failover attempt (anti-flapping cooldown).
     pub last_clash_auto_failover: Mutex<Option<Instant>>,
+    /// Candidates that recently failed residential retest during Clash failover (5-min cooldown
+    /// so subsequent failover cycles rotate across fresh regions/nodes instead of looping on the same 3).
+    pub recent_failed_clash_candidates: Mutex<HashMap<String, Instant>>,
     /// Pending click target from a native macOS notification (for cold-launch or pre-mount clicks).
     pub pending_notification_target: Mutex<Option<NotificationClickTarget>>,
     /// Live health summary line inside the macOS menu bar tray menu.
@@ -313,10 +321,24 @@ pub(crate) fn poll_required_middlewares_tick(app: &AppHandle, state: &AppState) 
 /// edge-triggered desktop notifications on drop/recovery.
 fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
     let mgr = app.state::<ManagedState>();
+    let _sweep_guard = mgr
+        .monitor_sweep_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let snapshot = match mgr.app_state.lock() {
         Ok(g) => g.clone(),
         Err(_) => return mgr.singbox.status(&crate::storage::default_state()),
     };
+    // Coalesce back-to-back triggers (e.g. manual click right behind a background sweep):
+    // if a full sweep just completed within 2 seconds, return the fresh status without double-probing.
+    if let Some(last_ts) = mgr.singbox.monitor_last_sweep_at() {
+        if chrono::Utc::now().timestamp().saturating_sub(last_ts) < 2 {
+            let eng = mgr.singbox.status(&snapshot);
+            update_tray_health_indicator(app, &eng);
+            let _ = app.emit("proxy-health-updated", &eng);
+            return eng;
+        }
+    }
 
     let mut pre_status = mgr.singbox.status(&snapshot);
     // Sync middleware alerts on startup sweep too (so missing Clash/Magpie/Docker surfaces within 2s of launch).
@@ -413,6 +435,7 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
         .collect();
 
     if !failed_detour_indices.is_empty() {
+        const FAILED_CANDIDATE_TTL: Duration = Duration::from_secs(300);
         let now = Instant::now();
         let last_attempt = mgr
             .last_clash_auto_failover
@@ -420,45 +443,86 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
             .ok()
             .and_then(|g| *g);
         let (mut cd, mut plan_opt) = prepare_clash_detour_failover(false);
-        let clash_itself_bad = cd.checked && !cd.ok && cd.clash_running;
+        let mut clash_itself_bad = cd.checked && !cd.ok && cd.clash_running;
 
         if cd.clash_running
             && should_attempt_clash_auto_failover(clash_itself_bad, last_attempt, now)
         {
             if !clash_itself_bad {
                 // Clash leaf answered gstatic.com, yet residential proxy handshake via Clash failed:
-                // refresh group delays so we can test up to 2 alternative fast Clash nodes.
+                // refresh group delays across the selector chain so we have verified fresh candidates.
                 let (refreshed_cd, refreshed_plan) = prepare_clash_detour_failover(true);
                 cd = refreshed_cd;
                 plan_opt = refreshed_plan;
+                // CRITICAL: recompute after full group refresh! A flaky leaf that barely passed the
+                // initial single probe may flip to `alive: false` during group refresh — never roll
+                // Clash back onto a node that just died!
+                clash_itself_bad = cd.checked && !cd.ok && cd.clash_running;
             }
 
             if let Some(plan) = plan_opt {
-                let max_tries = if clash_itself_bad { 4 } else { 3 };
-                let chosen_steps = plan.pick_steps_for_failover(max_tries, 2);
+                let recently_failed: std::collections::HashSet<String> = mgr
+                    .recent_failed_clash_candidates
+                    .lock()
+                    .map(|mut map| {
+                        map.retain(|_, ts| now.duration_since(*ts) < FAILED_CANDIDATE_TTL);
+                        map.keys().cloned().collect()
+                    })
+                    .unwrap_or_default();
+
+                let max_tries = if clash_itself_bad { 6 } else { 5 };
+                let chosen_steps =
+                    plan.pick_steps_for_failover_diverse(max_tries, 2, &recently_failed);
                 if !chosen_steps.is_empty() {
                     let sample_idx = failed_detour_indices[0];
                     let sample_port = raw_results[sample_idx].1;
-                    let mut first_healthy_clash_step: Option<(String, String)> = None;
+                    // `(group, proxy_name, delay_ms)` — prefers a candidate with verified live latency.
+                    let mut best_healthy_clash_step: Option<(String, String, Option<u64>)> = None;
                     let mut verified_switch: Option<(String, String, u64)> = None;
                     let mut touched_groups: Vec<String> = Vec::new();
+                    let mut failed_this_round: Vec<String> = Vec::new();
+                    let mut prev_active_leaf = plan.original_leaf.clone();
 
                     for step in &chosen_steps {
                         if !touched_groups.contains(&step.selector_group) {
                             touched_groups.push(step.selector_group.clone());
                         }
+                        let evict_target = if prev_active_leaf.is_empty() {
+                            None
+                        } else {
+                            Some(prev_active_leaf.as_str())
+                        };
                         match select_clash_group_proxy(
                             &step.selector_group,
                             &step.proxy_name,
-                            Some(&plan.original_leaf),
+                            evict_target,
                         ) {
                             Ok(after) if after.ok => {
-                                first_healthy_clash_step.get_or_insert_with(|| {
-                                    (step.selector_group.clone(), step.proxy_name.clone())
-                                });
-                                std::thread::sleep(Duration::from_millis(120));
+                                prev_active_leaf = after
+                                    .leaf_proxy
+                                    .clone()
+                                    .unwrap_or_else(|| step.proxy_name.clone());
+                                let candidate_delay = step.delay_ms.or(after.leaf_delay_ms);
+                                let replace_best = match &best_healthy_clash_step {
+                                    None => true,
+                                    Some((_, _, None)) if candidate_delay.is_some() => true,
+                                    Some((_, _, Some(prev_d)))
+                                        if candidate_delay.is_some_and(|d| d < *prev_d) =>
+                                    {
+                                        true
+                                    }
+                                    _ => false,
+                                };
+                                if replace_best {
+                                    best_healthy_clash_step = Some((
+                                        step.selector_group.clone(),
+                                        step.proxy_name.clone(),
+                                        candidate_delay,
+                                    ));
+                                }
+                                std::thread::sleep(Duration::from_millis(250));
                                 let retest = tauri::async_runtime::block_on(
-                                    run_lightweight_heartbeat_via_port_async(sample_port),
+                                    run_fast_failover_probe_via_port_async(sample_port),
                                 );
                                 if let Ok(ms) = retest {
                                     verified_switch = Some((
@@ -468,8 +532,11 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
                                     ));
                                     break;
                                 }
+                                failed_this_round.push(step.proxy_name.clone());
                             }
-                            _ => {}
+                            _ => {
+                                failed_this_round.push(step.proxy_name.clone());
+                            }
                         }
                     }
 
@@ -478,6 +545,9 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
                     }
 
                     if let Some((winning_group, new_proxy, sample_ms)) = verified_switch {
+                        if let Ok(mut f_map) = mgr.recent_failed_clash_candidates.lock() {
+                            f_map.clear();
+                        }
                         raw_results[sample_idx].3 = Ok(sample_ms);
 
                         // Immediately re-verify all other failed detour nodes over the newly selected Clash node.
@@ -534,30 +604,86 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
                             label: first_label.clone(),
                             latency_ms: Some(sample_ms),
                         });
-                    } else if !clash_itself_bad {
-                        // Original Clash node was healthy and switching Clash did not fix the residential proxy:
-                        // restore EVERY touched Clash selector group back to user's original selection.
-                        for grp in touched_groups.iter().rev() {
-                            if let Some((_, orig_sel)) =
-                                plan.original_selections.iter().find(|(g, _)| g == grp)
-                            {
-                                let _ = select_clash_group_proxy(grp, orig_sel, None);
+                    } else {
+                        if !failed_this_round.is_empty() {
+                            if let Ok(mut f_map) = mgr.recent_failed_clash_candidates.lock() {
+                                let ts = Instant::now();
+                                for name in failed_this_round {
+                                    f_map.insert(name, ts);
+                                }
                             }
                         }
-                        clash_live_checked = Some(inspect_clash_detour_health());
-                    } else if let Some((healthy_grp, healthy_cand)) = first_healthy_clash_step {
-                        // Original Clash node was dead: keep Clash switched onto a healthy node even though
-                        // the upstream residential proxy itself is also failing.
-                        let after = select_clash_group_proxy(
-                            &healthy_grp,
-                            &healthy_cand,
-                            Some(&plan.original_leaf),
-                        )
-                        .unwrap_or_else(|_| inspect_clash_detour_health());
-                        clash_live_checked = Some(after);
-                        auto_switched_clash_only_to = Some(healthy_cand);
-                    } else {
-                        clash_live_checked = Some(cd);
+
+                        let mut keep_healthy_step = clash_itself_bad;
+                        if !keep_healthy_step {
+                            // Original Clash node appeared healthy before testing: restore touched
+                            // groups, then verify it is STILL healthy — never leave Clash on a dead leaf!
+                            for grp in touched_groups.iter().rev() {
+                                if let Some((_, orig_sel)) =
+                                    plan.original_selections.iter().find(|(g, _)| g == grp)
+                                {
+                                    let _ = select_clash_group_proxy(grp, orig_sel, None);
+                                }
+                            }
+                            let restored = inspect_clash_detour_health();
+                            if restored.checked && !restored.ok && best_healthy_clash_step.is_some()
+                            {
+                                keep_healthy_step = true;
+                            } else {
+                                clash_live_checked = Some(restored);
+                            }
+                        }
+
+                        if keep_healthy_step {
+                            if let Some((healthy_grp, healthy_cand, healthy_delay)) =
+                                best_healthy_clash_step
+                            {
+                                // Original Clash node is dead: restore any other touched selector
+                                // groups first (in case a parent group was also touched), then pin
+                                // `healthy_grp` onto the fastest verified-alive Clash node so Clash
+                                // never stays stuck on an offline leaf!
+                                for grp in touched_groups.iter().rev() {
+                                    if grp != &healthy_grp {
+                                        if let Some((_, orig_sel)) =
+                                            plan.original_selections.iter().find(|(g, _)| g == grp)
+                                        {
+                                            let _ = select_clash_group_proxy(grp, orig_sel, None);
+                                        }
+                                    }
+                                }
+                                let evict_target = if prev_active_leaf.is_empty() {
+                                    Some(plan.original_leaf.as_str())
+                                } else {
+                                    Some(prev_active_leaf.as_str())
+                                };
+                                let after = select_clash_group_proxy(
+                                    &healthy_grp,
+                                    &healthy_cand,
+                                    evict_target,
+                                )
+                                .unwrap_or_else(|_| inspect_clash_detour_health());
+                                clash_live_checked = Some(after);
+                                auto_switched_clash_only_to = Some(healthy_cand.clone());
+                                let (ref first_node, first_port, ref first_label, _) =
+                                    raw_results[sample_idx];
+                                auto_switch_event = Some(ClashAutoSwitchEvent {
+                                    group: healthy_grp,
+                                    old_leaf: if plan.original_leaf.is_empty() {
+                                        plan.original_selection
+                                    } else {
+                                        plan.original_leaf
+                                    },
+                                    new_proxy: healthy_cand,
+                                    recovered_count: 0,
+                                    node_id: first_node.id.clone(),
+                                    port: first_port,
+                                    label: first_label.clone(),
+                                    latency_ms: healthy_delay,
+                                });
+                            } else {
+                                clash_live_checked = Some(cd);
+                            }
+                        }
                     }
                 } else {
                     if let Ok(mut g) = mgr.last_clash_auto_failover.lock() {
@@ -574,12 +700,30 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
     }
 
     let mut notify_inputs: Vec<SweepNodeNotificationInput> = Vec::with_capacity(raw_results.len());
+    // When any heartbeat fails, read the recent sing-box outbound errors once (last 30s) so we can
+    // show the exact root cause (e.g. `dial tcp 144.34.153.239:30000: i/o timeout`) instead of a
+    // generic HTTP client wrapper error.
+    let recent_sb_errors = if raw_results.iter().any(|(_, _, _, r)| r.is_err()) {
+        let empty = HashMap::new();
+        parse_recent_outbound_errors(
+            &read_log_tail(160),
+            chrono::Utc::now().timestamp(),
+            30,
+            &empty,
+        )
+    } else {
+        HashMap::new()
+    };
 
     for (node, port, label, raw_outcome) in raw_results {
         let mut clash_detour_failed = false;
         let probe_outcome: Result<u64, String> = match raw_outcome {
             Ok(ms) => Ok(ms),
             Err(raw_err) => {
+                let effective_reason = recent_sb_errors
+                    .get(&node.id)
+                    .map(|ei| summarize_singbox_outbound_error(&ei.last_reason, node.detour_enabled))
+                    .unwrap_or_else(|| raw_err.clone());
                 if raw_err.starts_with("本地 Clash 跳板端口 ") {
                     clash_detour_failed = true;
                     Err(raw_err)
@@ -595,25 +739,30 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
                             format!(
                                 "Clash 跳板节点「{}」已离线（{}）",
                                 cd.leaf_proxy.as_deref().unwrap_or("当前节点"),
-                                raw_err
+                                effective_reason
                             )
                         }))
                     } else if let Some(ref switched_to) = auto_switched_clash_only_to {
                         Err(format!(
-                            "上游节点「{}」心跳超时/断连（已自动切换 Clash 至「{}」仍无法连通：{}）",
-                            node.name, switched_to, raw_err
+                            "上游节点「{}」{}（已自动切换 Clash 至「{}」仍未连通）",
+                            node.name, effective_reason, switched_to
                         ))
                     } else {
                         Err(format!(
-                            "上游节点「{}」心跳超时/断连（{}）",
-                            node.name, raw_err
+                            "上游节点「{}」{}",
+                            node.name, effective_reason
                         ))
                     }
                 } else {
-                    Err(format!(
-                        "节点「{}」心跳超时/断连（{}）",
-                        node.name, raw_err
-                    ))
+                    let hint = if effective_reason.contains("超时")
+                        || effective_reason.contains("重置")
+                        || effective_reason.contains("EOF")
+                    {
+                        "，建议开启 Clash 跳板"
+                    } else {
+                        ""
+                    };
+                    Err(format!("节点「{}」{}{hint}", node.name, effective_reason))
                 }
             }
         };
@@ -1014,8 +1163,10 @@ pub fn run() {
         last_maintenance_warnings: Mutex::new(Vec::new()),
         watchdog_alert: Mutex::new(None),
         monitor_wake: Arc::new((Mutex::new(false), Condvar::new())),
+        monitor_sweep_lock: Mutex::new(()),
         monitor_last_notified: Mutex::new(HashMap::new()),
         last_clash_auto_failover: Mutex::new(None),
+        recent_failed_clash_candidates: Mutex::new(HashMap::new()),
         pending_notification_target: Mutex::new(None),
         tray_status_item: Mutex::new(None),
         tray_quit_item: Mutex::new(None),
@@ -1040,6 +1191,30 @@ pub fn run() {
             // Register native macOS UNUserNotificationCenter delegate during applicationDidFinishLaunching
             // so notifications come from Isola (not Script Editor) and clicking routes directly to the detail view.
             macos_notifications::init(app.handle().clone());
+
+            // Start the built-in fail-closed loopback split relay (127.0.0.1:22089) synchronously
+            // before runtime scripts or sing-box config are generated, so everyday non-protected
+            // web traffic in split sessions works via Clash when running and seamlessly falls back
+            // to direct connection when Clash is closed or not installed.
+            {
+                let h_pref = app.handle().clone();
+                let h_hub = app.handle().clone();
+                let _ = crate::split_relay::start_split_relay(
+                    Arc::new(move || {
+                        let mgr = h_pref.state::<ManagedState>();
+                        let st = mgr.app_state.lock().ok().map(|g| g.clone())?;
+                        Some(crate::singbox::normal_clash_port(&st))
+                    }),
+                    Arc::new(move |port| {
+                        let mgr = h_hub.state::<ManagedState>();
+                        mgr.app_state
+                            .lock()
+                            .ok()
+                            .map(|st| crate::storage::hub_used_ports(&st).contains(&port))
+                            .unwrap_or(false)
+                    }),
+                );
+            }
 
             // Failsafe reveal: main window starts hidden to prevent native white flash while WebView boots.
             // Frontend calls `reveal_main_window` right after first painted frame (~80-180ms); this
@@ -1089,7 +1264,8 @@ pub fn run() {
                 });
             }
             // 24/7 Active End-to-End Proxy Health Monitor (runs even when GUI is closed/hidden):
-            // Sweeps 2s after launch, then every LIVE_MONITOR_INTERVAL_SECS (30s) or immediately on wake.
+            // Sweeps 2s after launch, then every LIVE_MONITOR_INTERVAL_SECS (30s) when healthy
+            // or LIVE_MONITOR_FAST_RETRY_SECS (10s) while any port is unhealthy for fast recovery.
             {
                 let handle = app.handle().clone();
                 let wake = app.state::<ManagedState>().monitor_wake.clone();
@@ -1097,23 +1273,29 @@ pub fn run() {
                     std::thread::sleep(Duration::from_secs(2));
                     loop {
                         let h = handle.clone();
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                            let _ = run_live_health_monitor_sweep(&h);
-                        }));
+                        let has_unhealthy = std::panic::catch_unwind(
+                            std::panic::AssertUnwindSafe(move || {
+                                let eng = run_live_health_monitor_sweep(&h);
+                                eng.active_ports.iter().any(|p| p.health == "unhealthy")
+                            }),
+                        )
+                        .unwrap_or(false);
+                        let wait_secs = if has_unhealthy {
+                            LIVE_MONITOR_FAST_RETRY_SECS
+                        } else {
+                            LIVE_MONITOR_INTERVAL_SECS
+                        };
                         let (lock, cv) = &*wake;
                         if let Ok(mut flagged) = lock.lock() {
                             if !*flagged {
                                 let (guard, _) = cv
-                                    .wait_timeout(
-                                        flagged,
-                                        Duration::from_secs(LIVE_MONITOR_INTERVAL_SECS),
-                                    )
+                                    .wait_timeout(flagged, Duration::from_secs(wait_secs))
                                     .unwrap_or_else(|e| e.into_inner());
                                 flagged = guard;
                             }
                             *flagged = false;
                         } else {
-                            std::thread::sleep(Duration::from_secs(LIVE_MONITOR_INTERVAL_SECS));
+                            std::thread::sleep(Duration::from_secs(wait_secs));
                         }
                     }
                 });
@@ -1141,24 +1323,27 @@ pub fn run() {
                     }
                 });
             }
-            // If sing-box autostart is enabled and its LaunchAgent plist exists & system allows it,
-            // ensure LaunchAgent + sing-box are online on a background thread so `.setup()` never blocks UI.
+            // Ensure LaunchAgent + sing-box are online (when autostart is enabled) AND reload any
+            // already-running sing-box whose config is out of sync (e.g. after upgrading Isola to
+            // route `via-clash` through the built-in split relay). Runs off the main thread.
             {
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {
-                    let plist_exists = crate::singbox::launch_agent_plist_path().is_file();
-                    if plist_exists && !crate::singbox::is_launch_agent_disabled_by_system() {
-                        let mgr = handle.state::<ManagedState>();
-                        let snapshot = mgr.app_state.lock().ok().map(|g| g.clone());
-                        if let Some(st) = snapshot {
-                            if st.persistence.singbox_autostart {
-                                let eng = mgr.singbox.status(&st);
-                                if !eng.autostart_loaded || !eng.running || !eng.config_in_sync {
-                                    if let Ok(updated) = mgr.singbox.start_or_reload(&st) {
-                                        update_tray_health_indicator(&handle, &updated);
-                                        let _ = handle.emit("proxy-health-updated", &updated);
-                                    }
-                                }
+                    let mgr = handle.state::<ManagedState>();
+                    let snapshot = mgr.app_state.lock().ok().map(|g| g.clone());
+                    if let Some(st) = snapshot {
+                        let plist_exists = crate::singbox::launch_agent_plist_path().is_file();
+                        let autostart_ready = st.persistence.singbox_autostart
+                            && plist_exists
+                            && !crate::singbox::is_launch_agent_disabled_by_system();
+                        let eng = mgr.singbox.status(&st);
+                        let need_start =
+                            autostart_ready && (!eng.autostart_loaded || !eng.running);
+                        let need_sync = eng.running && !eng.config_in_sync;
+                        if need_start || need_sync {
+                            if let Ok(updated) = mgr.singbox.start_or_reload(&st) {
+                                update_tray_health_indicator(&handle, &updated);
+                                let _ = handle.emit("proxy-health-updated", &updated);
                             }
                         }
                     }
@@ -1407,9 +1592,20 @@ pub fn run() {
                     .map(|g| g.persistence.singbox_autostart)
                     .unwrap_or(true);
                 if !restarting && !keep_singbox {
+                    crate::split_relay::clear_active_split_relay_port();
                     let _ = mgr.singbox.stop();
                 } else {
-                    // Leave main sing-box running independently even after GUI exits
+                    // Leave main sing-box running independently even after GUI exits.
+                    // When explicitly quitting (not restarting), the in-process split relay stops
+                    // with this GUI process, so revert sing-box's `via-clash` back to direct Clash.
+                    if !restarting {
+                        crate::split_relay::clear_active_split_relay_port();
+                        if mgr.singbox.is_running_fast() {
+                            if let Some(st) = mgr.app_state.lock().ok().map(|g| g.clone()) {
+                                let _ = mgr.singbox.start_or_reload(&st);
+                            }
+                        }
+                    }
                     mgr.singbox.cleanup_inspector_only();
                 }
             }

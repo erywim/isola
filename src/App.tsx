@@ -1444,7 +1444,9 @@ export function App() {
         const sw = ev.payload;
         const lat = sw.latencyMs ? ` (${sw.latencyMs}ms)` : "";
         const scope =
-          sw.recoveredCount <= 1
+          sw.recoveredCount === 0
+            ? `已切离离线节点${lat}，上游通道继续验证中`
+            : sw.recoveredCount === 1
             ? `${sw.label} (:${sw.port}) 已恢复${lat}`
             : `${sw.label} 等 ${sw.recoveredCount} 个通道已恢复${lat}`;
         showToast(
@@ -3164,9 +3166,13 @@ export function App() {
             const unhealthyPorts = (engine?.activePorts ?? []).filter(
               (p) => p.health === "unhealthy"
             );
-            const hasUnhealthyDetourPort = unhealthyPorts.some((p) =>
-              Boolean(state?.nodes.find((n) => n.id === p.nodeId)?.detourEnabled)
-            );
+            const engineNeedsStartOrReload =
+              !engine?.running || unhealthyPorts.some((p) => !p.listening);
+            const hasUnhealthyDetourPort =
+              !engineNeedsStartOrReload &&
+              unhealthyPorts.some((p) =>
+                Boolean(state?.nodes.find((n) => n.id === p.nodeId)?.detourEnabled)
+              );
             const canSwitchClash = Boolean(
               hasUnhealthyDetourPort &&
                 (!engine?.clashDetour?.checked ||
@@ -3189,6 +3195,26 @@ export function App() {
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
+                  {engineNeedsStartOrReload && (
+                    <button
+                      onClick={() => void handleSyncReloadEngine()}
+                      disabled={syncReloading}
+                      className="btn-press inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[12px] font-medium disabled:opacity-60"
+                    >
+                      {syncReloading ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <RotateCw className="w-3.5 h-3.5" />
+                      )}
+                      {syncReloading
+                        ? engine?.running
+                          ? "重载中..."
+                          : "启动中..."
+                        : engine?.running
+                        ? "重载代理引擎"
+                        : "启动代理引擎"}
+                    </button>
+                  )}
                   {canSwitchClash && (
                     <button
                       onClick={() =>
@@ -3211,7 +3237,7 @@ export function App() {
                         : "一键切换 Clash 节点"}
                     </button>
                   )}
-                  {tab !== "nodes" ? (
+                  {!engineNeedsStartOrReload && tab !== "nodes" ? (
                     <button
                       onClick={() => setTab("nodes")}
                       className={`btn-press inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-[12px] font-medium ${
@@ -3222,7 +3248,7 @@ export function App() {
                     >
                       前往节点池实测
                     </button>
-                  ) : !canSwitchClash ? (
+                  ) : !engineNeedsStartOrReload && !canSwitchClash ? (
                     <button
                       onClick={() => void handleSweepHealthNow()}
                       disabled={sweepingHealth}
@@ -3373,14 +3399,30 @@ export function App() {
               engine={engine}
               traffic={traffic}
               onResetTrafficStats={handleResetTrafficStats}
-              detectedClashPort={preflight?.clashPort ?? null}
-              clashDetected={preflight?.clashDetected ?? false}
+              detectedClashPort={
+                engine?.clashRequirement?.detectedPort ??
+                (engine?.clashRequirement?.clashListening
+                  ? engine.clashRequirement.expectedPort
+                  : null) ??
+                preflight?.clashPort ??
+                null
+              }
+              clashDetected={
+                engine?.clashRequirement
+                  ? Boolean(
+                      engine.clashRequirement.clashListening ||
+                        engine.clashRequirement.detectedPort !== null
+                    )
+                  : (preflight?.clashDetected ?? false)
+              }
               legacyAvailable={preflight?.legacyImportAvailable ?? false}
               onImportBatch={handleImportNodesBatch}
               onAddResidentialNode={handleAddResidentialNode}
               onToggleNodeLocalSocks={handleToggleNodeLocalSocks}
               onSwitchClashDetour={handleSwitchClashDetour}
               switchingClashDetour={switchingClashDetour}
+              onReloadEngine={handleSyncReloadEngine}
+              reloadingEngine={syncReloading}
               onTestNodeLocalSocks={handleTestNodeLocalSocks}
               onCopyText={handleCopyText}
               onExportNodes={handleExportNodes}

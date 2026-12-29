@@ -308,7 +308,9 @@ pub fn launch_account_terminal(
             mgr.singbox.start_or_reload(&snapshot)?;
         }
         let clash_port = crate::singbox::normal_clash_port(&snapshot);
-        if !crate::storage::is_port_listening(clash_port) {
+        if crate::split_relay::active_split_relay_port().is_none()
+            && !crate::storage::is_port_listening(clash_port)
+        {
             clash_split_hint = Some(format!(
                 "提示：未检测到本机 Clash（端口 {clash_port}）；Claude 对话不受影响，但终端内访问 GitHub / pnpm 等日常流量需要开启 Clash（规则模式）。"
             ));
@@ -326,7 +328,9 @@ pub fn launch_account_terminal(
             ));
         }
         let clash_port = crate::singbox::normal_clash_port(&snapshot);
-        if !crate::storage::is_port_listening(clash_port) {
+        if crate::split_relay::active_split_relay_port().is_none()
+            && !crate::storage::is_port_listening(clash_port)
+        {
             clash_split_hint = Some(format!(
                 "提示：未检测到本机 Clash（端口 {clash_port}）；Magpie 对话不受影响，但终端内访问 GitHub / pnpm 等日常流量需要开启 Clash（规则模式）。"
             ));

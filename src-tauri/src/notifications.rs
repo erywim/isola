@@ -605,7 +605,12 @@ pub(crate) fn build_test_clash_notification(
 }
 
 pub(crate) fn build_clash_auto_switched_notification(ev: &ClashAutoSwitchEvent) -> HealthNotificationDispatch {
-    let subtitle = if ev.recovered_count <= 1 {
+    let subtitle = if ev.recovered_count == 0 {
+        format!(
+            "原节点「{}」已离线 · 已自动切离，上游通道待恢复",
+            ev.old_leaf
+        )
+    } else if ev.recovered_count == 1 {
         format!(
             "原节点「{}」异常 · {} (:{}) 已恢复",
             ev.old_leaf, ev.label, ev.port
@@ -1292,6 +1297,17 @@ mod tests {
         assert_eq!(notif.target.kind, "clash_switched");
         assert_eq!(notif.category.as_deref(), Some(CLASH_ALERT_CATEGORY));
         assert!(!notif.urgent);
+
+        // When Clash switched off a dead node while upstream residential proxy is still failing
+        // (recovered_count == 0), notification must NOT falsely claim channels recovered.
+        let ev_clash_only = ClashAutoSwitchEvent {
+            recovered_count: 0,
+            ..ev
+        };
+        let notif_clash_only = build_clash_auto_switched_notification(&ev_clash_only);
+        assert!(notif_clash_only.title.contains("JP-01"));
+        assert!(notif_clash_only.subtitle.contains("已自动切离"));
+        assert!(!notif_clash_only.subtitle.contains("已恢复"));
 
         let test_notif = build_test_clash_notification("TW-07", Some("JP-01".into()));
         assert_eq!(test_notif.target.kind, "clash_test");

@@ -1039,6 +1039,7 @@ pub async fn update_node(input: UpdateNodeInput, mgr: State<'_, ManagedState>) -
     })
     .await
     .map_err(|e| format!("更新节点线程异常: {e}"))??;
+    mgr.wake_health_monitor();
     Ok(snapshot.redacted_for_ui())
 }
 

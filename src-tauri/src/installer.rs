@@ -4624,6 +4624,11 @@ pub struct ActiveWorkloadUsage {
     pub docker_live_session: bool,
     pub docker_demand: Option<MiddlewareDemand>,
     pub antigravity_live: bool,
+    /// True ONLY when an Antigravity process that relies on Clash Verge Rev rules (i.e. the
+    /// desktop `Antigravity.app` bundle or user-configured `extra_process_names`) is running.
+    /// `agy` CLI, Orca `agy-sessions`, and isolated Chrome connect directly to Isola's `sing-box`
+    /// (`:22200` / `:2201`) and do NOT require Clash on direct-connectable IP nodes.
+    pub antigravity_clash_app_live: bool,
     pub antigravity_demand: Option<MiddlewareDemand>,
     pub active_service_account_ids: std::collections::HashSet<String>,
     pub active_local_socks_node_ids: std::collections::HashSet<String>,
@@ -4733,7 +4738,9 @@ fn read_live_claude_pids_in_dir(dir_name: &str, proc_snap: &[(u32, String)]) -> 
     pids
 }
 
-fn is_antigravity_process_entry(
+/// True ONLY for Antigravity desktop app processes (or user-configured `extra_process_names`)
+/// whose traffic relies on Clash Verge Rev routing rules rather than `isola-ag-launch` (`:22200`).
+fn is_antigravity_clash_app_entry(
     pid: u32,
     exe_path: Option<&Path>,
     cmd: &str,
@@ -4753,11 +4760,38 @@ fn is_antigravity_process_entry(
     if exe_base == "claude-proxy-hub" {
         return false;
     }
-    if exe_str.contains("/Antigravity.app/Contents/") {
+    if exe_str.contains("/Antigravity.app/Contents/") || exe_base == "antigravity" {
         return true;
     }
-    if exe_base == "antigravity"
-        || exe_base == "agy"
+    extra_names
+        .iter()
+        .any(|n| !n.trim().is_empty() && exe_base == n.trim().to_ascii_lowercase())
+}
+
+fn is_antigravity_process_entry(
+    pid: u32,
+    exe_path: Option<&Path>,
+    cmd: &str,
+    extra_names: &[String],
+) -> bool {
+    if is_antigravity_clash_app_entry(pid, exe_path, cmd, extra_names) {
+        return true;
+    }
+    if pid == std::process::id() {
+        return false;
+    }
+    let exe_str = exe_path
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| cmd.split_whitespace().next().unwrap_or("").to_string());
+    let exe_base = exe_path
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or_else(|| exe_str.rsplit('/').next().unwrap_or(&exe_str))
+        .to_ascii_lowercase();
+    if exe_base == "claude-proxy-hub" {
+        return false;
+    }
+    if exe_base == "agy"
         || exe_base.starts_with("agy.")
         || exe_base.starts_with("agy-")
         || exe_base.starts_with("agy_")
@@ -4774,12 +4808,7 @@ fn is_antigravity_process_entry(
             return true;
         }
     }
-    if cmd.contains("isola-ag-launch") || cmd.contains("/antigravity/agy") {
-        return true;
-    }
-    extra_names
-        .iter()
-        .any(|n| !n.trim().is_empty() && exe_base == n.trim().to_ascii_lowercase())
+    cmd.contains("isola-ag-launch") || cmd.contains("/antigravity/agy")
 }
 
 fn is_real_claude_cli_entry(
@@ -4854,7 +4883,12 @@ pub fn inspect_active_workloads(state: &AppState) -> ActiveWorkloadUsage {
     let extra_ag = &state.antigravity.extra_process_names;
     for (pid, cmd) in proc_snap.iter() {
         let exe_path = sys_fast::pid_exe_path(*pid);
-        if !usage.antigravity_live
+        if !usage.antigravity_clash_app_live
+            && is_antigravity_clash_app_entry(*pid, exe_path.as_deref(), cmd, extra_ag)
+        {
+            usage.antigravity_clash_app_live = true;
+            usage.antigravity_live = true;
+        } else if !usage.antigravity_live
             && is_antigravity_process_entry(*pid, exe_path.as_deref(), cmd, extra_ag)
         {
             usage.antigravity_live = true;
@@ -4951,6 +4985,18 @@ pub fn inspect_clash_requirement(state: &AppState) -> crate::models::ClashRequir
 pub fn inspect_clash_requirement_with_usage(
     state: &AppState,
     usage: &ActiveWorkloadUsage,
+) -> crate::models::ClashRequirementStatus {
+    inspect_clash_requirement_inner(
+        state,
+        usage,
+        crate::split_relay::active_split_relay_port().is_some(),
+    )
+}
+
+fn inspect_clash_requirement_inner(
+    state: &AppState,
+    usage: &ActiveWorkloadUsage,
+    split_relay_active: bool,
 ) -> crate::models::ClashRequirementStatus {
     use std::collections::{HashMap, HashSet};
     let normal_port = crate::singbox::normal_clash_port(state);
@@ -5050,11 +5096,19 @@ pub fn inspect_clash_requirement_with_usage(
         usage.antigravity_active() && crate::singbox::antigravity_split_port(state).is_some();
     let has_magpie_split = usage.magpie_active() && detect_magpie().0;
     let has_split_traffic = has_official_split || has_ag_split || has_magpie_split;
-    let ag_clash_active = usage.antigravity_active() && state.antigravity.clash_routing_enabled;
+    // When Isola's built-in split relay (`127.0.0.1:22089`) is running, everyday non-protected web
+    // traffic automatically uses Clash when present and falls back to direct when Clash is absent,
+    // so split sessions on direct IP nodes do NOT require Clash to be running.
+    let split_needs_clash = has_split_traffic && !split_relay_active;
+    // Only the desktop Antigravity.app bundle (or custom Clash-routed process names) relies on
+    // Clash Verge Rev rules; `agy` CLI / Orca `agy-sessions` / isolated Chrome talk directly to
+    // Isola's sing-box (`:22200` / `:2201`) and work directly on direct-connectable IP nodes.
+    let ag_clash_active = (usage.antigravity_clash_app_live || usage.antigravity_demand.is_some())
+        && state.antigravity.clash_routing_enabled;
     let clash_demand_active = usage.clash_demand.is_some();
 
     let strict_required = detour_node_count > 0 || ag_clash_active || clash_demand_active;
-    let needed = strict_required || has_split_traffic;
+    let needed = strict_required || split_needs_clash;
 
     let missing_detour_port = detour_ports.iter().copied().find(|p| !is_port_listening(*p));
     let normal_listening = is_port_listening(normal_port);
@@ -5065,7 +5119,7 @@ pub fn inspect_clash_requirement_with_usage(
         } else {
             detect_clash_local().is_some()
         }
-    } else if has_split_traffic || ag_clash_active {
+    } else if split_needs_clash || ag_clash_active {
         missing_detour_port.is_none() && normal_listening
     } else {
         missing_detour_port.is_none()
@@ -5085,14 +5139,14 @@ pub fn inspect_clash_requirement_with_usage(
         reasons.push(format!("{detour_node_count} 个正在使用的节点已开启 Clash 跳板"));
     }
     if ag_clash_active {
-        reasons.push("Antigravity 正在运行且已开启 Clash 分流".to_string());
+        reasons.push("Antigravity 桌面端正在运行且已开启 Clash 分流".to_string());
     }
     if let Some(ref d) = usage.clash_demand {
         if !d.reason.is_empty() && !reasons.iter().any(|r| r == &d.reason) {
             reasons.push(d.reason.clone());
         }
     }
-    if has_split_traffic {
+    if split_needs_clash {
         reasons.push("会话内 GitHub / pnpm 等日常流量分流走 Clash".to_string());
     }
 
@@ -7095,14 +7149,34 @@ mod tests {
         assert!(!by_id(&mws_idle, "docker").needed);
         assert!(!idle.is_node_in_use(&st, &nid_detour));
 
-        // 2. ONLY Antigravity active (NOT using Claude): Clash IS required (clash_routing_enabled),
-        //    Magpie & Docker are NOT required!
-        let mut ag_only = ActiveWorkloadUsage::default();
-        ag_only.antigravity_live = true;
-        let mws_ag = inspect_middleware_statuses_with_usage(&st, &ag_only);
+        // 2a. Antigravity desktop app (`Antigravity.app`) active with clash_routing_enabled ->
+        //     Clash IS required; Magpie & Docker are NOT required!
+        let mut ag_app = ActiveWorkloadUsage::default();
+        ag_app.antigravity_live = true;
+        ag_app.antigravity_clash_app_live = true;
+        let mws_ag = inspect_middleware_statuses_with_usage(&st, &ag_app);
         assert!(by_id(&mws_ag, "clash").needed && by_id(&mws_ag, "clash").strict_required);
         assert!(!by_id(&mws_ag, "magpie").needed, "Antigravity alone must NOT demand Magpie");
         assert!(!by_id(&mws_ag, "docker").needed, "Antigravity alone must NOT demand Docker");
+
+        // 2b. `agy` CLI / Orca `agy-sessions` on a direct-connectable IP with built-in split relay
+        //     active -> ZERO Clash required!
+        let mut agy_cli_direct = ActiveWorkloadUsage::default();
+        agy_cli_direct.antigravity_live = true;
+        let req_agy_direct = inspect_clash_requirement_inner(&st, &agy_cli_direct, true);
+        assert!(
+            !req_agy_direct.needed && !req_agy_direct.strict_required,
+            "direct IP + agy + split_relay must NOT demand Clash: {req_agy_direct:?}"
+        );
+
+        // 2c. Official Claude on a direct-connectable IP with built-in split relay active -> ZERO Clash required!
+        let mut off_direct_relay = ActiveWorkloadUsage::default();
+        off_direct_relay.active_official_account_ids.insert("a1".into());
+        let req_off_direct_relay = inspect_clash_requirement_inner(&st, &off_direct_relay, true);
+        assert!(
+            !req_off_direct_relay.needed && !req_off_direct_relay.strict_required,
+            "direct IP + Claude + split_relay must NOT demand Clash: {req_off_direct_relay:?}"
+        );
 
         // 3. ONLY Official Claude active on direct node: Clash is soft-needed (split traffic),
         //    Magpie & Docker are NOT required!
@@ -7157,7 +7231,26 @@ mod tests {
         clear_middleware_demand("clash");
         assert!(ensure_node_clash_detour_listening(&st.nodes[0]).is_ok());
 
-        // 8. Process classifier precision: matches Antigravity/agy/Orca agy-sessions, rejects Isola & unrelated tools
+        // 8. Process classifier precision: matches Antigravity/agy/Orca agy-sessions, rejects Isola & unrelated tools;
+        //    only desktop Antigravity.app (and custom extra_names) requires Clash Verge routing.
+        assert!(is_antigravity_clash_app_entry(
+            999999,
+            Some(Path::new("/Applications/Antigravity.app/Contents/MacOS/Antigravity")),
+            "/Applications/Antigravity.app/Contents/MacOS/Antigravity",
+            &[],
+        ));
+        assert!(!is_antigravity_clash_app_entry(
+            999999,
+            Some(Path::new("/Users/x/Library/Application Support/ClaudeProxyHub/antigravity/agy")),
+            "/Users/x/Library/Application Support/ClaudeProxyHub/antigravity/agy",
+            &[],
+        ));
+        assert!(!is_antigravity_clash_app_entry(
+            999999,
+            Some(Path::new("/Applications/Orca.app/Contents/Resources/bin/language_server_macos_arm64")),
+            "language_server_macos_arm64 --app_data_dir /Users/x/Library/Application Support/orca/agy-sessions/abc",
+            &[],
+        ));
         assert!(is_antigravity_process_entry(
             999999,
             Some(Path::new("/Applications/Antigravity.app/Contents/MacOS/Antigravity")),

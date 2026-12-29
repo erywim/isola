@@ -735,6 +735,27 @@ pub struct ClashFailoverPlan {
     pub original_selections: Vec<(String, String)>,
 }
 
+/// Extract a region/cluster prefix from a Clash proxy name (e.g. `"🇭🇰 Hong Kong | 01"` ->
+/// `"🇭🇰 Hong Kong"`, `"TW-07"` -> `"TW"`, `"US 03"` -> `"US"`) so failover tries distinct
+/// regions first instead of burning all retries on clones of the same broken cluster.
+fn clash_proxy_region_key(name: &str) -> String {
+    let trimmed = name.trim();
+    if let Some((left, _)) = trimmed.split_once('|') {
+        let k = left.trim();
+        if !k.is_empty() {
+            return k.to_ascii_lowercase();
+        }
+    }
+    let stripped = trimmed.trim_end_matches(|c: char| {
+        c.is_ascii_digit() || matches!(c, ' ' | '-' | '_' | '#' | '·' | '|' | '.')
+    });
+    if stripped.is_empty() {
+        trimmed.to_ascii_lowercase()
+    } else {
+        stripped.to_ascii_lowercase()
+    }
+}
+
 impl ClashFailoverPlan {
     /// Pick up to `max_total` failover steps while capping any single selector group to
     /// `max_per_group` on the first pass so multi-level Clash setups (e.g. `Proxies → TW → node`)
@@ -744,32 +765,94 @@ impl ClashFailoverPlan {
         max_total: usize,
         max_per_group: usize,
     ) -> Vec<ClashFailoverStep> {
+        self.pick_steps_for_failover_diverse(max_total, max_per_group, &HashSet::new())
+    }
+
+    /// Region-diverse, failure-aware failover step picker:
+    /// 1. Deprioritizes candidates in `recently_failed` so subsequent failover cycles explore fresh
+    ///    nodes instead of looping on the same 3 broken peers forever.
+    /// 2. Within each selector group (respecting `max_per_group` for multi-level escalation),
+    ///    prefers one fastest candidate per distinct region/cluster before picking a second node
+    ///    from the same region.
+    /// 3. Falls back to same-region peers and then `recently_failed` nodes only if slots remain.
+    pub fn pick_steps_for_failover_diverse(
+        &self,
+        max_total: usize,
+        max_per_group: usize,
+        recently_failed: &HashSet<String>,
+    ) -> Vec<ClashFailoverStep> {
         if max_total == 0 || self.steps.is_empty() {
             return Vec::new();
         }
         let cap = max_per_group.max(1);
-        let mut chosen_idx: Vec<usize> = Vec::with_capacity(max_total.min(self.steps.len()));
-        let mut per_group: HashMap<&str, usize> = HashMap::new();
+
+        // Preserve selector-group priority order (deepest -> parent, e.g. `TW` then `Proxies`),
+        // while ordering each group's steps as:
+        // 1) fresh candidates from distinct regions first (e.g. HK-01, JP-01, SG-01, US-01),
+        // 2) remaining fresh candidates in the same regions,
+        // 3) recently-failed candidates last (fallback only when fresh pool is exhausted).
+        let mut group_order: Vec<&str> = Vec::new();
+        let mut by_group: HashMap<&str, Vec<usize>> = HashMap::new();
         for (i, step) in self.steps.iter().enumerate() {
-            if chosen_idx.len() >= max_total {
-                break;
+            let g = step.selector_group.as_str();
+            if !by_group.contains_key(g) {
+                group_order.push(g);
             }
-            let cnt = per_group.entry(step.selector_group.as_str()).or_insert(0);
-            if *cnt < cap {
-                *cnt += 1;
-                chosen_idx.push(i);
-            }
+            by_group.entry(g).or_default().push(i);
         }
-        if chosen_idx.len() < max_total {
-            for (i, _) in self.steps.iter().enumerate() {
+
+        let mut ordered_by_group: Vec<(&str, Vec<usize>)> = Vec::with_capacity(group_order.len());
+        for g in group_order {
+            let indices = &by_group[g];
+            let mut distinct_fresh = Vec::new();
+            let mut extra_fresh = Vec::new();
+            let mut failed_fallback = Vec::new();
+            let mut seen_regions: HashSet<String> = HashSet::new();
+
+            for &i in indices {
+                let step = &self.steps[i];
+                if recently_failed.contains(&step.proxy_name) {
+                    failed_fallback.push(i);
+                    continue;
+                }
+                let region = clash_proxy_region_key(&step.proxy_name);
+                if seen_regions.insert(region) {
+                    distinct_fresh.push(i);
+                } else {
+                    extra_fresh.push(i);
+                }
+            }
+            let mut merged =
+                Vec::with_capacity(distinct_fresh.len() + extra_fresh.len() + failed_fallback.len());
+            merged.extend(distinct_fresh);
+            merged.extend(extra_fresh);
+            merged.extend(failed_fallback);
+            ordered_by_group.push((g, merged));
+        }
+
+        let mut chosen_idx: Vec<usize> = Vec::with_capacity(max_total.min(self.steps.len()));
+        // Pass 1: up to `cap` candidates per group so nested selectors try same-region peers
+        // first and then escalate to parent selector groups.
+        for (_, list) in &ordered_by_group {
+            for &i in list.iter().take(cap) {
                 if chosen_idx.len() >= max_total {
                     break;
                 }
-                if !chosen_idx.contains(&i) {
+                chosen_idx.push(i);
+            }
+        }
+        // Pass 2: fill any remaining slots with the rest of the diverse-ordered candidates.
+        if chosen_idx.len() < max_total {
+            for (_, list) in &ordered_by_group {
+                for &i in list.iter().skip(cap) {
+                    if chosen_idx.len() >= max_total {
+                        break;
+                    }
                     chosen_idx.push(i);
                 }
             }
         }
+
         chosen_idx
             .into_iter()
             .map(|i| self.steps[i].clone())
@@ -4668,6 +4751,73 @@ delete: []
                     proxy_name: "🇸🇬 Singapore | 01".to_string(),
                     delay_ms: Some(95),
                 },
+            ]
+        );
+    }
+
+    #[test]
+    fn flat_proxies_failover_diversifies_regions_and_rotates_past_recently_failed() {
+        let proxies = json!({
+            "proxies": {
+                "Final": { "type": "Selector", "now": "Proxies", "all": ["Proxies", "DIRECT"] },
+                "Proxies": {
+                    "type": "Selector",
+                    "now": "🇭🇰 Hong Kong | 07",
+                    "all": [
+                        "🇭🇰 Hong Kong | 01",
+                        "🇭🇰 Hong Kong | 02",
+                        "🇭🇰 Hong Kong | 03",
+                        "🇭🇰 Hong Kong | 07",
+                        "🇯🇵 Japan | 01",
+                        "🇸🇬 Singapore | 01",
+                        "🇺🇸 United States | 01"
+                    ]
+                },
+                "🇭🇰 Hong Kong | 01": { "type": "Trojan", "alive": true, "history": [{"delay": 45}] },
+                "🇭🇰 Hong Kong | 02": { "type": "Trojan", "alive": true, "history": [{"delay": 50}] },
+                "🇭🇰 Hong Kong | 03": { "type": "Trojan", "alive": true, "history": [{"delay": 55}] },
+                "🇭🇰 Hong Kong | 07": { "type": "Trojan", "alive": false, "history": [{"delay": 0}] },
+                "🇯🇵 Japan | 01": { "type": "Trojan", "alive": true, "history": [{"delay": 90}] },
+                "🇸🇬 Singapore | 01": { "type": "Trojan", "alive": true, "history": [{"delay": 110}] },
+                "🇺🇸 United States | 01": { "type": "Trojan", "alive": true, "history": [{"delay": 210}] }
+            }
+        });
+        let rules = json!({
+            "rules": [{ "type": "Match", "payload": "", "proxy": "Final" }]
+        });
+
+        let plan = collect_clash_detour_failover_plan(Some("rule"), &proxies, Some(&rules))
+            .expect("should build failover plan");
+
+        // Pass 1 must diversify across HK / JP / SG / US instead of 4 HK clones!
+        let round1 = plan.pick_steps_for_failover_diverse(4, 2, &HashSet::new());
+        let names1: Vec<&str> = round1.iter().map(|s| s.proxy_name.as_str()).collect();
+        assert_eq!(
+            names1,
+            vec![
+                "🇭🇰 Hong Kong | 01",
+                "🇯🇵 Japan | 01",
+                "🇸🇬 Singapore | 01",
+                "🇺🇸 United States | 01",
+            ]
+        );
+
+        // Once HK-01 and JP-01 recently failed, round 2 skips them and explores HK-02 / SG-01 / US-01!
+        let failed: HashSet<String> = [
+            "🇭🇰 Hong Kong | 01".to_string(),
+            "🇯🇵 Japan | 01".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let round2 = plan.pick_steps_for_failover_diverse(4, 2, &failed);
+        let names2: Vec<&str> = round2.iter().map(|s| s.proxy_name.as_str()).collect();
+        assert_eq!(
+            names2,
+            vec![
+                "🇭🇰 Hong Kong | 02",
+                "🇸🇬 Singapore | 01",
+                "🇺🇸 United States | 01",
+                "🇭🇰 Hong Kong | 03",
             ]
         );
     }

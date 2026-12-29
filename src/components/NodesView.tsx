@@ -96,6 +96,8 @@ interface Props {
   onTestNodeLocalSocks: (nodeId: string) => Promise<void>;
   onSwitchClashDetour?: (preferredProxy?: string | null) => Promise<void>;
   switchingClashDetour?: boolean;
+  onReloadEngine?: () => Promise<void>;
+  reloadingEngine?: boolean;
   onCopyText: (text: string, label: string) => void;
   onExportNodes: (nodeIds?: string[] | null) => Promise<ExportNodesResult>;
   onImportLegacy: () => Promise<void>;
@@ -313,6 +315,8 @@ export const NodesView: React.FC<Props> = React.memo(({
   onTestNodeLocalSocks,
   onSwitchClashDetour,
   switchingClashDetour = false,
+  onReloadEngine,
+  reloadingEngine = false,
   onCopyText,
   onExportNodes,
   onImportLegacy,
@@ -1884,44 +1888,70 @@ export const NodesView: React.FC<Props> = React.memo(({
                   </div>
 
                   {/* Live channel failure detail (never hidden behind stale probe green) */}
-                  {(unhealthyBinding || clashDetourBadForNode) && (
-                    <div className="pl-4 pt-0.5 flex items-center gap-2 flex-wrap text-[11.5px] text-rose-700">
-                      <span className="inline-flex items-center gap-1 leading-snug">
-                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-rose-600" />
-                        {unhealthyBinding?.healthDetail ??
-                          engine?.clashDetour?.detail ??
-                          "代理通道异常，实际连接无法通过"}
-                      </span>
-                      {node.detourEnabled &&
-                        (clashDetourBadForNode || Boolean(unhealthyBinding)) &&
-                        (!engine?.clashDetour?.checked ||
-                          (engine.clashDetour.clashRunning &&
-                            engine.clashDetour.mode !== "direct")) &&
-                        onSwitchClashDetour && (
+                  {(unhealthyBinding || clashDetourBadForNode) && (() => {
+                    const needsEngineReload =
+                      !engine?.running || unhealthyBinding?.listening === false;
+                    return (
+                      <div className="pl-4 pt-0.5 flex items-center gap-2 flex-wrap text-[11.5px] text-rose-700">
+                        <span className="inline-flex items-center gap-1 leading-snug">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-rose-600" />
+                          {unhealthyBinding?.healthDetail ??
+                            engine?.clashDetour?.detail ??
+                            "代理通道异常，实际连接无法通过"}
+                        </span>
+                        {needsEngineReload && onReloadEngine && (
                           <button
                             type="button"
-                            onClick={() =>
-                              void onSwitchClashDetour(
-                                engine?.clashDetour?.recommendedProxy ?? null
-                              )
-                            }
-                            disabled={switchingClashDetour}
+                            onClick={() => void onReloadEngine()}
+                            disabled={reloadingEngine}
                             className="btn-press inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-medium disabled:opacity-50"
                           >
-                            {switchingClashDetour ? (
+                            {reloadingEngine ? (
                               <Loader2 className="w-3 h-3 animate-spin" />
                             ) : (
                               <RotateCw className="w-3 h-3" />
                             )}
-                            {switchingClashDetour
-                              ? "切换中..."
-                              : engine?.clashDetour?.recommendedProxy
-                              ? `一键切换 Clash 至 ${engine.clashDetour.recommendedProxy}`
-                              : "一键切换 Clash 节点"}
+                            {reloadingEngine
+                              ? engine?.running
+                                ? "重载中..."
+                                : "启动中..."
+                              : engine?.running
+                              ? "重载代理引擎"
+                              : "启动代理引擎"}
                           </button>
                         )}
-                    </div>
-                  )}
+                        {!needsEngineReload &&
+                          node.detourEnabled &&
+                          (clashDetourBadForNode || Boolean(unhealthyBinding)) &&
+                          (!engine?.clashDetour?.checked ||
+                            (engine.clashDetour.clashRunning &&
+                              engine.clashDetour.mode !== "direct")) &&
+                          onSwitchClashDetour && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void onSwitchClashDetour(
+                                  engine?.clashDetour?.recommendedProxy ?? null
+                                )
+                              }
+                              disabled={switchingClashDetour}
+                              className="btn-press inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-medium disabled:opacity-50"
+                            >
+                              {switchingClashDetour ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <RotateCw className="w-3 h-3" />
+                              )}
+                              {switchingClashDetour
+                                ? "切换中..."
+                                : engine?.clashDetour?.recommendedProxy
+                                ? `一键切换 Clash 至 ${engine.clashDetour.recommendedProxy}`
+                                : "一键切换 Clash 节点"}
+                            </button>
+                          )}
+                      </div>
+                    );
+                  })()}
 
                   {/* Fixed-Geometry Per-Node Traffic Strip (aligned columns, zero reflow on rate/byte ticks) */}
                   {showNodeTrafficRow && (

@@ -309,16 +309,22 @@ pub fn hub_used_ports(state: &AppState) -> HashSet<u16> {
     );
     used.extend(crate::singbox::split_ports(state));
     used.insert(crate::guard_spec::SINGBOX_STATS_PORT);
+    used.insert(crate::guard_spec::SPLIT_RELAY_PORT);
+    if let Some(relay_port) = crate::split_relay::active_split_relay_port() {
+        used.insert(relay_port);
+    }
     used
 }
 
 /// Ports that must NEVER become a hub inbound: well-known local proxy ports (Clash/mihomo/Surge/
 /// v2rayN/legacy docker…, see `guard_spec::KNOWN_LOCAL_PROXY_PORTS`), Isola's internal stats port,
-/// and every node's Clash jump (`detour_port`). Binding one of them would either steal or shadow
-/// another proxy or control endpoint.
+/// the built-in split relay port, and every node's Clash jump (`detour_port`). Binding one of them
+/// would either steal or shadow another proxy or control endpoint.
 pub fn is_reserved_local_port(state: &AppState, port: u16) -> bool {
     port == 0
         || port == crate::guard_spec::SINGBOX_STATS_PORT
+        || port == crate::guard_spec::SPLIT_RELAY_PORT
+        || crate::split_relay::active_split_relay_port() == Some(port)
         || crate::guard_spec::KNOWN_LOCAL_PROXY_PORTS.contains(&port)
         || state.nodes.iter().any(|n| n.detour_port == port)
 }
