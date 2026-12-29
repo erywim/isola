@@ -1179,10 +1179,16 @@ pub fn prepare_and_launch_magpie_signin(
     // Ensure signInLinkOnly=on & claudeCodeNoDownload=on BEFORE starting login.
     // Deliberately keep `isolated` as-is so an already-logged-in `~/.claude` (held) account stays active!
     // Magpie automatically stores every additional account in `~/.config/magpie/claude-accounts/<16hex>`.
-    let _ = disable_magpie_claude_auto_download();
+    // Skip redundant CLI invocations when `settings.json` already enforces both flags.
+    let flags = read_magpie_settings_flags();
+    if !flags.claude_code_no_download {
+        let _ = disable_magpie_claude_auto_download();
+    }
     // Must succeed: otherwise Magpie may auto-open the daily browser for the OAuth link.
-    enable_magpie_signin_link_only()
-        .map_err(|e| format!("无法锁定 Magpie signInLinkOnly=on，已拒绝发起登录: {e}"))?;
+    if !flags.sign_in_link_only {
+        enable_magpie_signin_link_only()
+            .map_err(|e| format!("无法锁定 Magpie signInLinkOnly=on，已拒绝发起登录: {e}"))?;
+    }
 
     let port = allocate_port(state)?;
     let tz = timezone

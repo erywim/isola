@@ -145,6 +145,7 @@ pub struct RecentOutboundErrors {
 
 pub struct SingboxManager {
     lifecycle_lock: Mutex<()>,
+    reloading: std::sync::atomic::AtomicBool,
     child: Mutex<Option<Child>>,
     last_error: Mutex<Option<String>>,
     inspector_procs: Arc<Mutex<Vec<(u32, PathBuf)>>>,
@@ -154,10 +155,19 @@ pub struct SingboxManager {
     last_recheck_wake_at: std::sync::atomic::AtomicI64,
 }
 
+struct ReloadingGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for ReloadingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 impl Default for SingboxManager {
     fn default() -> Self {
         Self {
             lifecycle_lock: Mutex::new(()),
+            reloading: std::sync::atomic::AtomicBool::new(false),
             child: Mutex::new(None),
             last_error: Mutex::new(None),
             inspector_procs: Arc::new(Mutex::new(Vec::new())),
@@ -170,6 +180,15 @@ impl Default for SingboxManager {
 }
 
 impl SingboxManager {
+    pub fn is_reloading(&self) -> bool {
+        self.reloading.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn begin_reload(&self) -> ReloadingGuard<'_> {
+        self.reloading
+            .store(true, std::sync::atomic::Ordering::Release);
+        ReloadingGuard(&self.reloading)
+    }
     pub fn record_node_live_probe(&self, node_id: &str, ok: bool, detail: Option<String>) {
         let _ = self.record_node_live_heartbeat_with_clash(node_id, ok, None, detail, false, None);
     }
@@ -546,7 +565,10 @@ pub fn run_lightweight_heartbeat_via_port(port: u16) -> Result<u64, String> {
 
 /// Parse recent `sing-box.log` `ERROR` lines for outbound failures, e.g.:
 /// `+0800 2026-12-24 13:50:56 ERROR [2296578607 5.0s] connection: open connection to ... using outbound/socks[node-<id>]: EOF`
-/// Ignores entries older than `window_secs` or older than that node's `cleared_after` unix timestamp.
+/// Ignores entries older than `window_secs`, older than that node's `cleared_after` unix timestamp,
+/// emitted before the latest `sing-box` restart boundary (`INFO sing-box started` / inbound start),
+/// or caused by local context cancellation (`operation was canceled` / `context canceled`) such as
+/// in-flight dials aborted during a planned `sing-box` reload.
 pub fn parse_recent_outbound_errors(
     lines: &[String],
     now_unix: i64,
@@ -556,7 +578,18 @@ pub fn parse_recent_outbound_errors(
     let mut out: HashMap<String, RecentOutboundErrors> = HashMap::new();
     let cutoff = now_unix.saturating_sub(window_secs.max(1));
 
-    for line in lines {
+    // Only inspect lines from the current `sing-box` process lifecycle so teardown errors from a
+    // superseded instance (e.g. `kickstart -k` during sign-in port reload) never trigger false
+    // outage banners after the new instance comes online.
+    let active_lines = match lines.iter().rposition(|l| {
+        l.contains(" INFO sing-box started")
+            || (l.contains(" INFO inbound/") && l.contains("tcp server started at "))
+    }) {
+        Some(idx) => &lines[idx + 1..],
+        None => lines,
+    };
+
+    for line in active_lines {
         if !line.contains(" ERROR ") || !line.contains("using outbound/") {
             continue;
         }
@@ -603,6 +636,15 @@ pub fn parse_recent_outbound_errors(
             .trim_start_matches(':')
             .trim()
             .to_string();
+        let reason_lower = reason.to_ascii_lowercase();
+        // Local dial cancellations (`operation was canceled` / `context canceled`) happen when
+        // sing-box shuts down on reload or a client aborts an in-flight request; real upstream
+        // timeouts surface as `i/o timeout` or `context deadline exceeded`.
+        if reason_lower.contains("operation was canceled")
+            || reason_lower.contains("context canceled")
+        {
+            continue;
+        }
         let reason = if reason.is_empty() {
             "连接失败".to_string()
         } else {
@@ -3572,6 +3614,7 @@ impl SingboxManager {
 
     pub fn start_or_reload(&self, state: &AppState) -> Result<EngineStatus, String> {
         let _lock = self.lifecycle_lock.lock().map_err(|e| e.to_string())?;
+        let reloading_guard = self.begin_reload();
         ensure_hub_dirs()?;
         let bin = find_singbox_binary()
             .ok_or_else(|| "尚未安装内置 sing-box，请先在「环境引导」点击一键下载。".to_string())?;
@@ -3832,6 +3875,7 @@ impl SingboxManager {
         if !refused.is_empty() {
             *self.last_error.lock().unwrap() = Some(refused_bindings_warning(&refused));
         }
+        drop(reloading_guard);
         Ok(self.status(state))
     }
 
@@ -4058,7 +4102,7 @@ impl SingboxManager {
 
         // If `start_or_reload` is actively swapping sing-box right now, suppress transient
         // "config drift" / "port not listening" alarms until the reload finishes moments later.
-        let reloading_now = self.lifecycle_lock.try_lock().is_err();
+        let reloading_now = self.is_reloading();
 
         let cfg_path = singbox_config_path();
         let cached_disk = read_cached_disk_config(&cfg_path);
@@ -6433,6 +6477,41 @@ mod tests {
         );
         let errs_after = parse_recent_outbound_errors(&lines, now, 180, &cleared);
         assert!(errs_after.is_empty());
+    }
+
+    #[test]
+    fn recent_outbound_error_scanner_ignores_reload_cancellations_and_pre_restart_errors() {
+        let now = chrono::DateTime::parse_from_str("+0800 2026-12-29 17:47:13", "%z %Y-%m-%d %H:%M:%S")
+            .unwrap()
+            .timestamp();
+
+        // 1. Shutdown `operation was canceled` errors right before `INFO sing-box started`
+        let reload_lines = vec![
+            "+0800 2026-12-29 17:47:12 ERROR [2102674521 163ms] connection: open connection to api.anthropic.com:443 using outbound/vmess[node-fe14972f]: dial tcp 144.34.153.239:30012: operation was canceled".to_string(),
+            "+0800 2026-12-29 17:47:12 ERROR [2367512922 192ms] connection: open connection to api.anthropic.com:443 using outbound/vmess[node-fe14972f]: dial tcp 144.34.153.239:30012: operation was canceled".to_string(),
+            "+0800 2026-12-29 17:47:12 ERROR [2375644524 163ms] connection: open connection to api.anthropic.com:443 using outbound/vmess[node-fe14972f]: dial tcp 144.34.153.239:30012: EOF".to_string(),
+            "+0800 2026-12-29 17:47:12 INFO inbound/mixed[in-magpie-held-default]: tcp server started at 127.0.0.1:2082".to_string(),
+            "+0800 2026-12-29 17:47:12 INFO sing-box started (0.00s)".to_string(),
+        ];
+        assert!(
+            parse_recent_outbound_errors(&reload_lines, now, 180, &HashMap::new()).is_empty(),
+            "errors before sing-box restart boundary must not leak into new process status"
+        );
+
+        // 2. Local context cancellations without a restart marker are also ignored, while real
+        //    timeouts (`context deadline exceeded` / `i/o timeout`) and `EOF` still trigger.
+        let live_lines = vec![
+            "+0800 2026-12-29 17:47:12 INFO sing-box started (0.00s)".to_string(),
+            "+0800 2026-12-29 17:47:12 ERROR [1 50ms] connection: open connection to api.anthropic.com:443 using outbound/vmess[node-cancel-only]: dial tcp 1.2.3.4:443: operation was canceled".to_string(),
+            "+0800 2026-12-29 17:47:12 ERROR [2 60ms] connection: open connection to api.anthropic.com:443 using outbound/vmess[node-cancel-only]: context canceled".to_string(),
+            "+0800 2026-12-29 17:47:13 ERROR [3 5.0s] connection: open connection to api.anthropic.com:443 using outbound/vmess[node-real-drop]: dial tcp 1.2.3.4:443: context deadline exceeded".to_string(),
+            "+0800 2026-12-29 17:47:13 ERROR [4 5.0s] connection: open connection to api.anthropic.com:443 using outbound/vmess[node-real-drop]: dial tcp 1.2.3.4:443: i/o timeout".to_string(),
+        ];
+        let errs = parse_recent_outbound_errors(&live_lines, now, 180, &HashMap::new());
+        assert!(!errs.contains_key("cancel-only"));
+        let real = errs.get("real-drop").expect("real post-restart outages must be reported");
+        assert_eq!(real.count, 2);
+        assert!(real.last_reason.contains("i/o timeout"));
     }
 
     #[test]

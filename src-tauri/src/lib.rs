@@ -336,6 +336,12 @@ fn run_live_health_monitor_sweep(app: &AppHandle) -> EngineStatus {
         }
     }
 
+    // If `start_or_reload` is actively swapping sing-box right now, defer probing until it finishes
+    // so we never record transient mid-reload port drops as unhealthy heartbeats.
+    if mgr.singbox.is_reloading() {
+        return mgr.singbox.status(&snapshot);
+    }
+
     let mut pre_status = mgr.singbox.status(&snapshot);
     // Sync middleware alerts on startup sweep too (so missing Clash/Magpie/Docker surfaces within 2s of launch).
     poll_required_middlewares_tick(app, &snapshot);

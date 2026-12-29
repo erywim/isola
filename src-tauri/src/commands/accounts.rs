@@ -1117,6 +1117,7 @@ pub async fn start_magpie_safe_signin(
         *guard = next_state;
         save_state(&guard)?;
     }
+    mgr.wake_health_monitor();
 
     let slot_for_spawn = slot.clone();
     let node_name_for_spawn = node_name.clone();
