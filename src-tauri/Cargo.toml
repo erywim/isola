@@ -1,6 +1,6 @@
 [package]
 name = "claude-proxy-hub"
-version = "0.1.2"
+version = "0.1.3"
 description = "Isola — macOS Multi-Platform AI Proxy & Account Isolation Manager"
 authors = ["erywim"]
 license = "MIT"
