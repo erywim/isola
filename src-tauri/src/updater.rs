@@ -336,8 +336,12 @@ fn extract_xml_plist_string(xml: &str, key: &str) -> Option<String> {
     }
 }
 
+fn is_split_relay_cmdline(cmd: &str) -> bool {
+    cmd.split_whitespace().any(|arg| arg == "--split-relay")
+}
+
 /// Find all OTHER live Isola GUI processes owned by the current user (works even for pre-fix builds
-/// that do not expose `i.sock`).
+/// that do not expose `i.sock`). Excludes headless `--split-relay` helper daemons.
 pub fn find_other_isola_processes() -> Vec<RunningPeerInfo> {
     let self_pid = std::process::id();
     let mut found = Vec::new();
@@ -345,6 +349,9 @@ pub fn find_other_isola_processes() -> Vec<RunningPeerInfo> {
 
     for (pid, cmd) in process_snapshot_fresh() {
         if pid == self_pid || pid == 0 || !seen.insert(pid) {
+            continue;
+        }
+        if is_split_relay_cmdline(&cmd) {
             continue;
         }
         let exe = pid_exe_path(pid);
@@ -2123,6 +2130,22 @@ not-a-valid-hash  broken.zip
         assert!(err2.contains("缺少主程序"), "unexpected err: {err2}");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn split_relay_helper_cmdline_is_excluded_from_gui_peer_detection() {
+        assert!(is_split_relay_cmdline(
+            "/Applications/Isola.app/Contents/MacOS/claude-proxy-hub --split-relay"
+        ));
+        assert!(is_split_relay_cmdline(
+            "/Applications/Isola.app/Contents/MacOS/claude-proxy-hub --split-relay --port 22089"
+        ));
+        assert!(!is_split_relay_cmdline(
+            "/Applications/Isola.app/Contents/MacOS/claude-proxy-hub"
+        ));
+        assert!(!is_split_relay_cmdline(
+            "/Applications/Isola.app/Contents/MacOS/claude-proxy-hub --wait-pid 1234"
+        ));
     }
 
     #[test]

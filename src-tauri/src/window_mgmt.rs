@@ -537,6 +537,17 @@ pub(crate) fn watchdog_tick(handle: &AppHandle) {
     reconcile_ag_and_note(&mgr, &st);
     // Every 5s tick: verify required local middlewares (Clash / Magpie / Docker) are running.
     crate::poll_required_middlewares_tick(handle, &st);
+    // Every 15s (3 × 5s): self-heal split relay if an external daemon died unexpectedly so
+    // `sing-box` `via-clash` never stays pointed at a closed loopback port.
+    if tick % 3 == 0 && crate::split_relay::active_split_relay_port().is_none() {
+        let revived = crate::ensure_split_relay_for_app(handle, &st);
+        if revived.is_some()
+            && mgr.singbox.is_running_fast()
+            && !crate::singbox::is_live_config_in_sync(&st)
+        {
+            let _ = mgr.singbox.start_or_reload(&st);
+        }
+    }
     if tick % 6 == 0 {
         let mut notes = crate::installer::redirect_ide_bundled_claude();
         notes.extend(crate::installer::repoint_global_shim_if_needed());

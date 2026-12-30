@@ -3153,6 +3153,10 @@ pub fn set_autostart_launch_agent(
             .output();
         sys_fast::invalidate_launchctl_cache();
         let _ = fs::remove_file(&plist_path);
+        // Remove persistent split-relay LaunchAgent/daemon and switch to in-process relay while
+        // the GUI stays open, so disabling persistence leaves zero background daemons after quit.
+        crate::split_relay::uninstall_split_relay_agent();
+        let _ = crate::split_relay::start_split_relay_from_state_file();
         // Keep sing-box running detached in background so disabling boot autostart NEVER cuts off active Claude!
         if was_running {
             let _ = manager.start_or_reload(state);
@@ -3161,12 +3165,15 @@ pub fn set_autostart_launch_agent(
             ok: true,
             message: "已关闭 sing-box 开机自启与退出后常驻".into(),
             detail: Some(
-                "已卸载 LaunchAgent；退出 Isola 时将同步停止 sing-box，不再常驻后台。".into(),
+                "已卸载 LaunchAgent；退出 Isola 时将同步停止 sing-box 与分流中继，不再常驻后台。".into(),
             ),
         });
     }
 
     ensure_hub_dirs()?;
+    // Register/start the persistent `--split-relay` daemon alongside sing-box BEFORE building
+    // `config.json`, so `via-clash` always points at a 24/7 relay that survives GUI exit & reboot.
+    let _ = crate::split_relay::ensure_split_relay_persistent();
     let bin = find_singbox_binary()
         .ok_or_else(|| "请先安装内置 sing-box 后再开启开机自启".to_string())?;
     let cfg_path = singbox_config_path();

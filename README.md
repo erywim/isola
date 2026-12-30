@@ -142,7 +142,7 @@ xattr -cr /Applications/Isola.app
 | 功能模块 | 触及路径 | 用途说明 |
 | --- | --- | --- |
 | 应用状态与二进制 | `~/Library/Application Support/ClaudeProxyHub/` | 保存节点配置、`state.json`、`traffic-stats.json`、下载的 `sing-box` 二进制、各账号独立 `CLAUDE_CONFIG_DIR` 与日志 |
-| 后台引擎自启 | `~/Library/LaunchAgents/local.claude-proxy-hub.singbox.plist`<br>`~/Library/LaunchAgents/local.claude-proxy-hub.browser-broker.plist` | 用户级 LaunchAgent，用于开机自启代理引擎与浏览器代理桥接 |
+| 后台引擎自启 | `~/Library/LaunchAgents/local.claude-proxy-hub.singbox.plist`<br>`~/Library/LaunchAgents/local.claude-proxy-hub.split-relay.plist`<br>`~/Library/LaunchAgents/local.claude-proxy-hub.browser-broker.plist` | 用户级 LaunchAgent，用于开机自启代理引擎、日常分流中继与浏览器代理桥接 |
 | L2 `pf` 护栏（可选） | `/Library/LaunchDaemons/local.claude-proxy-hub.pfguard.plist`<br>`/Library/Application Support/ClaudeProxyHubGuard/` | 仅在用户点击安装 `pf` 护栏并输入管理员密码后创建，用于加载 `com.apple/claude-proxy-hub` 锚点规则 |
 | Claude CLI 垫片（可选） | `~/.local/bin/claude`、`~/.local/bin/claude-<alias>` | 代理入口垫片；安装前会备份原有 `claude`，可在界面一键还原 |
 | Antigravity 护栏（可选） | `~/.local/bin/agy`、`~/.zshrc`（`# >>> isola antigravity >>>` 标记区块） | 仅在开启「Antigravity 走节点」时生效；不修改 `/Applications/Antigravity.app` 包内文件，关闭开关自动还原 `agy` 并移除受管区块 |
@@ -156,8 +156,10 @@ xattr -cr /Applications/Isola.app
 ```bash
 # 1. 卸载用户级 LaunchAgents
 launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/local.claude-proxy-hub.singbox.plist 2>/dev/null || true
+launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/local.claude-proxy-hub.split-relay.plist 2>/dev/null || true
 launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/local.claude-proxy-hub.browser-broker.plist 2>/dev/null || true
 rm -f ~/Library/LaunchAgents/local.claude-proxy-hub.singbox.plist \
+      ~/Library/LaunchAgents/local.claude-proxy-hub.split-relay.plist \
       ~/Library/LaunchAgents/local.claude-proxy-hub.browser-broker.plist
 
 # 2. 若曾安装过 L2 pf 护栏，卸载 LaunchDaemon 并清空锚点（需 sudo）

@@ -142,7 +142,7 @@ Isola only touches system locations outside its data directory when you explicit
 | Feature | System Paths Touched | Notes |
 | --- | --- | --- |
 | App state & runtime binaries | `~/Library/Application Support/ClaudeProxyHub/` | Stores `state.json`, `traffic-stats.json`, downloaded `sing-box`, per-account `CLAUDE_CONFIG_DIR`, and logs |
-| Background LaunchAgents | `~/Library/LaunchAgents/local.claude-proxy-hub.singbox.plist`<br>`~/Library/LaunchAgents/local.claude-proxy-hub.browser-broker.plist` | Optional user-level autostart for `sing-box` and browser proxy broker |
+| Background LaunchAgents | `~/Library/LaunchAgents/local.claude-proxy-hub.singbox.plist`<br>`~/Library/LaunchAgents/local.claude-proxy-hub.split-relay.plist`<br>`~/Library/LaunchAgents/local.claude-proxy-hub.browser-broker.plist` | Optional user-level autostart for `sing-box`, persistent split-traffic relay, and browser proxy broker |
 | L2 `pf` Guard (optional) | `/Library/LaunchDaemons/local.claude-proxy-hub.pfguard.plist`<br>`/Library/Application Support/ClaudeProxyHubGuard/` | Installed only on explicit admin prompt; manages the `com.apple/claude-proxy-hub` pf anchor |
 | Claude CLI Shim (optional) | `~/.local/bin/claude`, `~/.local/bin/claude-<alias>` | Backs up any pre-existing `claude` binary and supports one-click restore |
 | Antigravity Guard (optional) | `~/.local/bin/agy`, `~/.zshrc` (`# >>> isola antigravity >>>` block) | Active only while Antigravity node routing is enabled; never modifies `/Applications/Antigravity.app` bundle files, and cleanly restores `agy` / removes the shell block when toggled off |
@@ -156,8 +156,10 @@ Isola only touches system locations outside its data directory when you explicit
 ```bash
 # 1. Unload and remove user LaunchAgents
 launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/local.claude-proxy-hub.singbox.plist 2>/dev/null || true
+launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/local.claude-proxy-hub.split-relay.plist 2>/dev/null || true
 launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/local.claude-proxy-hub.browser-broker.plist 2>/dev/null || true
 rm -f ~/Library/LaunchAgents/local.claude-proxy-hub.singbox.plist \
+      ~/Library/LaunchAgents/local.claude-proxy-hub.split-relay.plist \
       ~/Library/LaunchAgents/local.claude-proxy-hub.browser-broker.plist
 
 # 2. If L2 pf guard was installed, unload LaunchDaemon and flush the anchor (requires sudo)

@@ -1077,6 +1077,27 @@ async fn get_guard_health(mgr: State<'_, ManagedState>) -> Result<GuardHealth, S
     .map_err(|e| format!("检查护栏健康线程异常: {e}"))
 }
 
+pub(crate) fn ensure_split_relay_for_app(app: &AppHandle, state: &AppState) -> Option<u16> {
+    let h_pref = app.clone();
+    let h_hub = app.clone();
+    crate::split_relay::ensure_split_relay_for_state(
+        state,
+        Arc::new(move || {
+            let mgr = h_pref.state::<ManagedState>();
+            let st = mgr.app_state.lock().ok().map(|g| g.clone())?;
+            Some(crate::singbox::normal_clash_port(&st))
+        }),
+        Arc::new(move |port| {
+            let mgr = h_hub.state::<ManagedState>();
+            mgr.app_state
+                .lock()
+                .ok()
+                .map(|st| crate::storage::hub_used_ports(&st).contains(&port))
+                .unwrap_or(false)
+        }),
+    )
+}
+
 pub(crate) async fn start_or_reload_engine_inner(mgr: &ManagedState) -> Result<EngineStatus, String> {
     let (snapshot, notes, before) = {
         let mut guard = mgr.app_state.lock().map_err(|e| e.to_string())?;
@@ -1090,6 +1111,13 @@ pub(crate) async fn start_or_reload_engine_inner(mgr: &ManagedState) -> Result<E
     };
     let singbox = Arc::clone(&mgr.singbox);
     let (st, warnings) = tokio::task::spawn_blocking(move || -> Result<(EngineStatus, Vec<String>), String> {
+        if crate::split_relay::active_split_relay_port().is_none() {
+            if snapshot.persistence.singbox_autostart {
+                let _ = crate::split_relay::ensure_split_relay_persistent();
+            } else {
+                let _ = crate::split_relay::start_split_relay_from_state_file();
+            }
+        }
         terminate_sessions_on_moved_ports(&before, &snapshot)?;
         let warnings = run_automatic_maintenance(&snapshot, false);
         let mut st = singbox.start_or_reload(&snapshot)?;
@@ -1193,30 +1221,6 @@ pub fn run() {
             // so notifications come from Isola (not Script Editor) and clicking routes directly to the detail view.
             macos_notifications::init(app.handle().clone());
 
-            // Start the built-in fail-closed loopback split relay (127.0.0.1:22089) synchronously
-            // before runtime scripts or sing-box config are generated, so everyday non-protected
-            // web traffic in split sessions works via Clash when running and seamlessly falls back
-            // to direct connection when Clash is closed or not installed.
-            {
-                let h_pref = app.handle().clone();
-                let h_hub = app.handle().clone();
-                let _ = crate::split_relay::start_split_relay(
-                    Arc::new(move || {
-                        let mgr = h_pref.state::<ManagedState>();
-                        let st = mgr.app_state.lock().ok().map(|g| g.clone())?;
-                        Some(crate::singbox::normal_clash_port(&st))
-                    }),
-                    Arc::new(move |port| {
-                        let mgr = h_hub.state::<ManagedState>();
-                        mgr.app_state
-                            .lock()
-                            .ok()
-                            .map(|st| crate::storage::hub_used_ports(&st).contains(&port))
-                            .unwrap_or(false)
-                    }),
-                );
-            }
-
             // Failsafe reveal: main window starts hidden to prevent native white flash while WebView boots.
             // Frontend calls `reveal_main_window` right after first painted frame (~80-180ms); this
             // guarantees the window is always shown within 500ms even on slow cold starts.
@@ -1230,10 +1234,42 @@ pub fn run() {
                     }
                 });
             }
-            // Background runtime script sync + automatic maintenance (never block main thread on startup).
+            // Background startup coordinator (never blocks main thread on launch):
+            // 1. Ensure the persistent `--split-relay` LaunchAgent / detached daemon (or in-process
+            //    relay when `singbox_autostart` is off) is bound & verified FIRST so `split.env`
+            //    and `sing-box/config.json` always point at a live relay port.
+            // 2. Immediately sync LaunchAgent + `sing-box` config in a parallel thread.
+            // 3. Run runtime script sync, automatic maintenance, and Antigravity guard reconcile.
             if let Some(st) = app.state::<ManagedState>().app_state.lock().ok().map(|g| g.clone()) {
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {
+                    let _ = ensure_split_relay_for_app(&handle, &st);
+
+                    // Sync LaunchAgent + sing-box right after split-relay is live.
+                    {
+                        let handle_sb = handle.clone();
+                        std::thread::spawn(move || {
+                            let mgr = handle_sb.state::<ManagedState>();
+                            let snapshot = mgr.app_state.lock().ok().map(|g| g.clone());
+                            if let Some(st_sb) = snapshot {
+                                let plist_exists = crate::singbox::launch_agent_plist_path().is_file();
+                                let autostart_ready = st_sb.persistence.singbox_autostart
+                                    && plist_exists
+                                    && !crate::singbox::is_launch_agent_disabled_by_system();
+                                let eng = mgr.singbox.status(&st_sb);
+                                let need_start =
+                                    autostart_ready && (!eng.autostart_loaded || !eng.running);
+                                let need_sync = eng.running && !eng.config_in_sync;
+                                if need_start || need_sync {
+                                    if let Ok(updated) = mgr.singbox.start_or_reload(&st_sb) {
+                                        update_tray_health_indicator(&handle_sb, &updated);
+                                        let _ = handle_sb.emit("proxy-health-updated", &updated);
+                                    }
+                                }
+                            }
+                        });
+                    }
+
                     if state_loaded_cleanly {
                         let _ = sync_runtime_scripts(&st);
                     }
@@ -1324,33 +1360,6 @@ pub fn run() {
                     }
                 });
             }
-            // Ensure LaunchAgent + sing-box are online (when autostart is enabled) AND reload any
-            // already-running sing-box whose config is out of sync (e.g. after upgrading Isola to
-            // route `via-clash` through the built-in split relay). Runs off the main thread.
-            {
-                let handle = app.handle().clone();
-                std::thread::spawn(move || {
-                    let mgr = handle.state::<ManagedState>();
-                    let snapshot = mgr.app_state.lock().ok().map(|g| g.clone());
-                    if let Some(st) = snapshot {
-                        let plist_exists = crate::singbox::launch_agent_plist_path().is_file();
-                        let autostart_ready = st.persistence.singbox_autostart
-                            && plist_exists
-                            && !crate::singbox::is_launch_agent_disabled_by_system();
-                        let eng = mgr.singbox.status(&st);
-                        let need_start =
-                            autostart_ready && (!eng.autostart_loaded || !eng.running);
-                        let need_sync = eng.running && !eng.config_in_sync;
-                        if need_start || need_sync {
-                            if let Ok(updated) = mgr.singbox.start_or_reload(&st) {
-                                update_tray_health_indicator(&handle, &updated);
-                                let _ = handle.emit("proxy-health-updated", &updated);
-                            }
-                        }
-                    }
-                });
-            }
-
             let status_item = MenuItem::with_id(
                 app,
                 "status",
@@ -1403,6 +1412,9 @@ pub fn run() {
                             let mgr = handle.state::<ManagedState>();
                             let snapshot = mgr.app_state.lock().ok().map(|g| g.clone());
                             if let Some(st) = snapshot {
+                                if crate::split_relay::active_split_relay_port().is_none() {
+                                    let _ = ensure_split_relay_for_app(&handle, &st);
+                                }
                                 let _ = mgr.singbox.start_or_reload(&st);
                                 mgr.wake_health_monitor();
                             }
@@ -1581,12 +1593,14 @@ pub fn run() {
                     .unwrap_or(true);
                 if !restarting && !keep_singbox {
                     crate::split_relay::clear_active_split_relay_port();
+                    crate::split_relay::uninstall_split_relay_agent();
                     let _ = mgr.singbox.stop();
                 } else {
                     // Leave main sing-box running independently even after GUI exits.
-                    // When explicitly quitting (not restarting), the in-process split relay stops
-                    // with this GUI process, so revert sing-box's `via-clash` back to direct Clash.
-                    if !restarting {
+                    // When backed by the persistent `--split-relay` LaunchAgent / detached daemon,
+                    // it stays alive across GUI quit, crash, update, restart, and macOS reboot.
+                    // Only in the in-process fallback mode do we revert `via-clash` to direct Clash.
+                    if !restarting && !crate::split_relay::is_external_split_relay_daemon() {
                         crate::split_relay::clear_active_split_relay_port();
                         if mgr.singbox.is_running_fast() {
                             if let Some(st) = mgr.app_state.lock().ok().map(|g| g.clone()) {

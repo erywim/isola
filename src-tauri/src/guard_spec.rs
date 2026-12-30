@@ -53,6 +53,10 @@ pub const ANTHROPIC_BLOCK_V6: &[&str] = &["2607:6bc0::/48", "2607:6bc0:11::/48"]
 /// Out-of-sandbox browser broker (LaunchAgent watching the queue dir). Chrome cannot start inside the
 /// L1 sandbox (its own seatbelt init fails), so sandboxed Claude only enqueues login URLs.
 pub const BROWSER_BROKER_LABEL: &str = "local.claude-proxy-hub.browser-broker";
+/// Persistent loopback split-traffic relay LaunchAgent (`127.0.0.1:22089`). Runs independently of
+/// the Isola GUI so `sing-box`'s `via-clash` outbound stays reachable across GUI quit, crash,
+/// atomic update, and macOS reboot.
+pub const SPLIT_RELAY_LABEL: &str = "local.claude-proxy-hub.split-relay";
 
 /// Domains REJECTed in Clash by the L3 guard.
 pub const CLAUDE_REJECT_DOMAINS: &[&str] = &[

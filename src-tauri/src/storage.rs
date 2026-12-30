@@ -64,6 +64,14 @@ pub fn singbox_pid_path() -> PathBuf {
     hub_root().join("runtime").join("sing-box.pid")
 }
 
+pub fn split_relay_state_path() -> PathBuf {
+    hub_root().join("runtime").join("split-relay.state")
+}
+
+pub fn split_relay_log_path() -> PathBuf {
+    hub_root().join("logs").join("split-relay.log")
+}
+
 pub fn singbox_stats_secret_path() -> PathBuf {
     hub_root().join("sing-box").join("stats-secret")
 }
