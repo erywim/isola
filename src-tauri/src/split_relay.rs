@@ -261,9 +261,13 @@ pub fn build_split_relay_plist_xml(exe: &Path, log_path: &Path) -> String {
 }
 
 /// Whether `exe` is a stable macOS `.app` bundle binary suitable for registering a persistent
-/// `LaunchAgent` (excludes mounted DMGs, App Translocation, temporary folders, and `target/debug`).
+/// `LaunchAgent` (excludes mounted DMGs, App Translocation, temporary folders, Downloads/Desktop,
+/// and Cargo `target/debug` / `target/release` build outputs).
 fn is_persistent_launch_agent_exe(exe: &Path) -> bool {
-    if resolve_macos_app_bundle_root(exe).is_none() {
+    let Some(bundle_root) = resolve_macos_app_bundle_root(exe) else {
+        return false;
+    };
+    if crate::updater::is_transient_app_location(&bundle_root) {
         return false;
     }
     let s = exe.to_string_lossy();
@@ -277,7 +281,10 @@ fn is_persistent_launch_agent_exe(exe: &Path) -> bool {
     if ephemeral_prefixes.iter().any(|p| s.starts_with(p)) {
         return false;
     }
-    if s.contains("/AppTranslocation/") || s.contains("/target/debug/") {
+    if s.contains("/AppTranslocation/")
+        || s.contains("/target/debug/")
+        || s.contains("/target/release/")
+    {
         return false;
     }
     true
@@ -1648,6 +1655,9 @@ mod tests {
         )));
         assert!(!is_persistent_launch_agent_exe(Path::new(
             "/Users/test/project/src-tauri/target/debug/claude-proxy-hub"
+        )));
+        assert!(!is_persistent_launch_agent_exe(Path::new(
+            "/Users/test/project/src-tauri/target/release/bundle/macos/Isola.app/Contents/MacOS/claude-proxy-hub"
         )));
         assert!(!is_persistent_launch_agent_exe(Path::new(
             "/private/var/folders/xx/AppTranslocation/abc/d/Isola.app/Contents/MacOS/claude-proxy-hub"

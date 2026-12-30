@@ -4086,11 +4086,16 @@ export function App() {
                   </h2>
                   <p className="text-[12.5px] leading-relaxed text-[#6e6e73]">
                     {installContext.otherRunningInstances.length > 0
-                      ? "检测到旧版 Isola 正在后台运行，点击将自动退出旧版、替换应用并重启，后台代理不断线。"
+                      ? "检测到另一份 Isola 正在后台运行。两份副本并存会导致 macOS「App 管理」权限互相覆盖并反复弹窗；点击将自动退出旧版、替换应用并重启，后台代理不断线。"
                       : installContext.targetExists
-                      ? "将替换「应用程序」中的旧版 Isola 并自动重启，后台代理不断线。"
+                      ? "检测到「应用程序」中已存在另一份 Isola。多份副本并存会导致 macOS「App 管理」权限互相覆盖；点击将替换旧版并自动重启，后台代理不断线。"
                       : "移入「应用程序」后可保持系统权限稳定并支持一键更新。"}
                   </p>
+                  {installContext.currentBundlePath && (
+                    <div className="pt-1 text-[11px] font-mono text-[#86868b] break-all">
+                      当前路径：{installContext.currentBundlePath}
+                    </div>
+                  )}
                 </div>
               </div>
 

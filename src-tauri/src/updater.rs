@@ -454,13 +454,80 @@ pub fn terminate_other_isola_pids(pids: &[u32]) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartupPeerAction {
+    Focus,
+    Terminate,
+    Continue,
+}
+
+/// Decide how an incoming Isola startup should handle an already-running Isola GUI peer.
+///
+/// Crucially, an installed `/Applications/Isola.app` (or `~/Applications/Isola.app`) must never
+/// run alongside another `.app` copy: both share `io.github.erywim.isola` and (when ad-hoc signed)
+/// carry different CDHashes, so coexisting copies repeatedly overwrite each other's macOS TCC
+/// "App Management" authorization.
+pub(crate) fn decide_startup_peer_action(
+    self_is_bundle: bool,
+    self_is_installed: bool,
+    self_version: &str,
+    same_location: bool,
+    same_binary: bool,
+    peer_is_installed: bool,
+    peer_version: Option<&str>,
+) -> StartupPeerAction {
+    if same_location {
+        return if same_binary {
+            StartupPeerAction::Focus
+        } else {
+            StartupPeerAction::Terminate
+        };
+    }
+
+    // Unbundled `pnpm tauri dev` binary: don't interfere with an installed `.app` at another path.
+    if !self_is_bundle {
+        return StartupPeerAction::Continue;
+    }
+
+    let peer_is_strictly_newer = peer_version
+        .map(|pv| compare_semver(pv, self_version) == Ordering::Greater)
+        .unwrap_or(false);
+
+    if self_is_installed {
+        // Installed copy launched while another copy is already running:
+        // - If the running peer is strictly newer (or also installed and >= our version),
+        //   focus it so we never downgrade or double-run.
+        // - Otherwise terminate the stray non-installed peer so the canonical installed copy
+        //   takes over cleanly as the sole GUI instance.
+        let peer_installed_not_older = peer_is_installed
+            && peer_version.is_some_and(|pv| compare_semver(pv, self_version) != Ordering::Less);
+        if peer_is_strictly_newer || peer_installed_not_older {
+            StartupPeerAction::Focus
+        } else {
+            StartupPeerAction::Terminate
+        }
+    } else if peer_is_installed {
+        // Non-installed `.app` bundle (DMG / Downloads / `target/release`) launched while
+        // `/Applications/Isola.app` is running: continue startup so the UI immediately presents
+        // the one-click "更新并替换「应用程序」中的 Isola" modal above the permission gate.
+        StartupPeerAction::Continue
+    } else if peer_is_strictly_newer {
+        // Two different non-installed `.app` copies: never coexist.
+        StartupPeerAction::Focus
+    } else {
+        StartupPeerAction::Terminate
+    }
+}
+
 /// Early startup single-instance handoff (called before building the Tauri app / tray / split relay).
 ///
 /// - Waits for `--wait-pid` when launched via restart or atomic update.
 /// - Duplicate launch of the exact same running binary -> focuses the existing window and exits.
 /// - Same install path with a newer/different binary -> terminates the stale process and takes over.
-/// - Different bundle path (e.g., opened new `Isola.app` from DMG / Downloads while `/Applications/Isola.app`
-///   is running) -> continues startup so the UI can show the one-click "replace old version" prompt.
+/// - Installed `/Applications/Isola.app` launched while another copy runs -> focuses strictly newer
+///   peer or terminates stray non-installed peer so two ad-hoc copies never fight over macOS TCC.
+/// - Non-installed `.app` bundle (DMG / Downloads / `target/release`) launched while installed
+///   `/Applications/Isola.app` runs -> continues startup so the UI shows the one-click replace prompt.
 pub fn handle_startup_single_instance() {
     if let Some(wait_pid) = parse_wait_pid_from_args() {
         if wait_pid != std::process::id() && pid_exists(wait_pid) {
@@ -472,6 +539,11 @@ pub fn handle_startup_single_instance() {
         return;
     };
     let self_bundle = resolve_macos_app_bundle_root(&self_exe);
+    let self_is_bundle = self_bundle.is_some();
+    let self_is_installed = self_bundle
+        .as_deref()
+        .is_some_and(is_installed_applications_location);
+    let self_version = current_app_version();
     let self_loc = self_bundle
         .as_deref()
         .map(canonical_or_self)
@@ -484,51 +556,71 @@ pub fn handle_startup_single_instance() {
         return;
     }
 
-    let mut same_loc_stale_pids = Vec::new();
+    let mut focus_pid: Option<u32> = None;
+    let mut stale_pids = Vec::new();
     for peer in &peers {
         let peer_exe = pid_exe_path(peer.pid);
-        let peer_loc = peer
-            .bundle_path
-            .as_deref()
-            .map(|p| canonical_or_self(Path::new(p)))
+        let peer_bundle_path = peer.bundle_path.as_deref().map(Path::new);
+        let peer_is_installed = peer_bundle_path.is_some_and(is_installed_applications_location);
+        let peer_loc = peer_bundle_path
+            .map(canonical_or_self)
             .or_else(|| peer_exe.as_deref().map(canonical_or_self));
 
         let same_location = peer_loc.as_ref().is_some_and(|p| p == &self_loc);
-        if !same_location {
-            continue;
-        }
-
-        let same_binary = if let Some(ref pong) = sock_pong {
-            if pong.pid == peer.pid {
-                pong.bin_id == self_bin_id
+        let same_binary = if same_location {
+            if let Some(ref pong) = sock_pong {
+                if pong.pid == peer.pid {
+                    pong.bin_id == self_bin_id
+                } else {
+                    peer_exe
+                        .as_deref()
+                        .is_some_and(|p| binary_identity(p) == self_bin_id)
+                }
             } else {
                 peer_exe
                     .as_deref()
                     .is_some_and(|p| binary_identity(p) == self_bin_id)
             }
         } else {
-            peer_exe
-                .as_deref()
-                .is_some_and(|p| binary_identity(p) == self_bin_id)
+            false
         };
 
-        if same_binary {
-            // Exact same installed binary is already running: bring its window to front and exit.
-            let focused = sock_pong
-                .as_ref()
-                .is_some_and(|p| p.pid == peer.pid)
-                && send_socket_command("FOCUS").is_some();
-            if !focused {
-                let _ = activate_pid_appkit(peer.pid);
+        match decide_startup_peer_action(
+            self_is_bundle,
+            self_is_installed,
+            self_version,
+            same_location,
+            same_binary,
+            peer_is_installed,
+            peer.version.as_deref(),
+        ) {
+            StartupPeerAction::Focus => {
+                // Prefer focusing a same-location peer or the active socket owner if multiple exist.
+                if focus_pid.is_none()
+                    || same_location
+                    || sock_pong.as_ref().is_some_and(|p| p.pid == peer.pid)
+                {
+                    focus_pid = Some(peer.pid);
+                }
             }
-            std::process::exit(0);
-        } else {
-            same_loc_stale_pids.push(peer.pid);
+            StartupPeerAction::Terminate => {
+                stale_pids.push(peer.pid);
+            }
+            StartupPeerAction::Continue => {}
         }
     }
 
-    if !same_loc_stale_pids.is_empty() {
-        let _ = terminate_other_isola_pids(&same_loc_stale_pids);
+    if let Some(pid) = focus_pid {
+        let focused = sock_pong.as_ref().is_some_and(|p| p.pid == pid)
+            && send_socket_command("FOCUS").is_some();
+        if !focused {
+            let _ = activate_pid_appkit(pid);
+        }
+        std::process::exit(0);
+    }
+
+    if !stale_pids.is_empty() {
+        let _ = terminate_other_isola_pids(&stale_pids);
     }
 }
 
@@ -688,10 +780,28 @@ pub(crate) fn is_transient_app_location(bundle: &Path) -> bool {
         || canon_s.contains("/AppTranslocation/")
         || raw.starts_with("/tmp/")
         || canon_s.starts_with("/private/tmp/")
+        || raw.starts_with("/var/folders/")
+        || canon_s.starts_with("/private/var/folders/")
+        || raw.contains("/target/release/")
+        || canon_s.contains("/target/release/")
+        || raw.contains("/target/debug/")
+        || canon_s.contains("/target/debug/")
         || bundle.starts_with(&downloads)
         || canon.starts_with(&downloads_c)
         || bundle.starts_with(&desktop)
         || canon.starts_with(&desktop_c)
+}
+
+pub(crate) fn should_prompt_install_for_context(
+    running_in_bundle: bool,
+    running_from_target: bool,
+    running_from_transient_location: bool,
+    target_exists: bool,
+    has_other_running_instances: bool,
+) -> bool {
+    running_in_bundle
+        && !running_from_target
+        && (running_from_transient_location || target_exists || has_other_running_instances)
 }
 
 fn preferred_update_target_path(current_bundle: Option<&Path>) -> PathBuf {
@@ -725,9 +835,13 @@ pub fn inspect_app_install_context() -> AppInstallContext {
     };
 
     let other_running_instances = find_other_isola_processes();
-    let should_prompt_install = running_in_bundle
-        && !running_from_target
-        && (running_from_transient_location || !other_running_instances.is_empty());
+    let should_prompt_install = should_prompt_install_for_context(
+        running_in_bundle,
+        running_from_target,
+        running_from_transient_location,
+        target_exists,
+        !other_running_instances.is_empty(),
+    );
 
     let host_arch = match host_cpu_arch() {
         "x86_64" => "intel".to_string(),
@@ -2015,14 +2129,84 @@ not-a-valid-hash  broken.zip
     }
 
     #[test]
-    fn transient_location_detection_covers_dmg_translocation_and_downloads() {
+    fn transient_location_detection_covers_dmg_translocation_downloads_and_build_outputs() {
         assert!(is_transient_app_location(Path::new("/Volumes/Isola/Isola.app")));
         assert!(is_transient_app_location(Path::new(
             "/private/var/folders/ab/cd/T/AppTranslocation/1234/d/Isola.app"
         )));
         assert!(is_transient_app_location(&home_dir().join("Downloads/Isola.app")));
         assert!(is_transient_app_location(&home_dir().join("Desktop/Isola.app")));
+        assert!(is_transient_app_location(Path::new(
+            "/Users/dev/claude-hub/src-tauri/target/release/bundle/macos/Isola.app"
+        )));
+        assert!(is_transient_app_location(Path::new(
+            "/Users/dev/claude-hub/src-tauri/target/debug/bundle/macos/Isola.app"
+        )));
         assert!(!is_transient_app_location(Path::new("/Applications/Isola.app")));
+    }
+
+    #[test]
+    fn startup_peer_decision_prevents_cross_path_tcc_ping_pong() {
+        // Same path, same binary -> focus existing window.
+        assert_eq!(
+            decide_startup_peer_action(true, true, "0.1.2", true, true, true, Some("0.1.2")),
+            StartupPeerAction::Focus
+        );
+        // Same path, replaced binary -> terminate stale peer and take over.
+        assert_eq!(
+            decide_startup_peer_action(true, true, "0.1.2", true, false, true, Some("0.1.1")),
+            StartupPeerAction::Terminate
+        );
+        // Installed `/Applications/Isola.app` (0.1.1) opened while newer build-dir copy (0.1.2)
+        // is running in background -> focus the newer running peer instead of double-running.
+        assert_eq!(
+            decide_startup_peer_action(true, true, "0.1.1", false, false, false, Some("0.1.2")),
+            StartupPeerAction::Focus
+        );
+        // Installed `/Applications/Isola.app` (0.1.2) opened while stray same/older build-dir copy
+        // is running -> terminate stray copy so installed `/Applications/Isola.app` is sole owner.
+        assert_eq!(
+            decide_startup_peer_action(true, true, "0.1.2", false, false, false, Some("0.1.2")),
+            StartupPeerAction::Terminate
+        );
+        assert_eq!(
+            decide_startup_peer_action(true, true, "0.1.2", false, false, false, Some("0.1.1")),
+            StartupPeerAction::Terminate
+        );
+        // Non-installed bundle (DMG / Downloads / target/release) launched while installed
+        // `/Applications/Isola.app` runs -> continue so UI presents one-click replace prompt.
+        assert_eq!(
+            decide_startup_peer_action(true, false, "0.1.2", false, false, true, Some("0.1.1")),
+            StartupPeerAction::Continue
+        );
+        // Two different non-installed bundles -> never coexist.
+        assert_eq!(
+            decide_startup_peer_action(true, false, "0.1.1", false, false, false, Some("0.1.2")),
+            StartupPeerAction::Focus
+        );
+        assert_eq!(
+            decide_startup_peer_action(true, false, "0.1.2", false, false, false, Some("0.1.1")),
+            StartupPeerAction::Terminate
+        );
+        // Unbundled `pnpm tauri dev` binary does not disturb installed copy at another path.
+        assert_eq!(
+            decide_startup_peer_action(false, false, "0.1.2", false, false, true, Some("0.1.2")),
+            StartupPeerAction::Continue
+        );
+    }
+
+    #[test]
+    fn install_prompt_triggers_when_duplicate_target_exists_or_in_transient_location() {
+        // Running from `/Applications/Isola.app` never prompts.
+        assert!(!should_prompt_install_for_context(true, true, false, true, false));
+        // Unbundled dev build never prompts.
+        assert!(!should_prompt_install_for_context(false, false, true, true, true));
+        // Build output or Downloads always prompts even if `/Applications/Isola.app` is absent.
+        assert!(should_prompt_install_for_context(true, false, true, false, false));
+        // Any non-target `.app` prompts if `/Applications/Isola.app` already exists (avoids dual-bundle TCC conflicts).
+        assert!(should_prompt_install_for_context(true, false, false, true, false));
+        // Custom standalone folder on a clean machine with no `/Applications/Isola.app` and no peers does not prompt.
+        assert!(!should_prompt_install_for_context(true, false, false, false, false));
     }
 
     #[test]
