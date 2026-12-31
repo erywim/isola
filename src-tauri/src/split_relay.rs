@@ -19,10 +19,13 @@
 //! 3. **Smart Clash-first forwarding**: whenever a local Clash proxy (e.g. `127.0.0.1:7897`) is
 //!    listening — even if macOS System Proxy and TUN mode are switched off for selective `proxy_on`
 //!    workflows — forwards everyday traffic through it so GitHub / npm / PyPI stay reachable.
-//! 4. **Seamless direct fallback + adaptive backoff**: when Clash is absent, closed, or returns
-//!    502/503/504/timeout, falls back directly for non-protected public sites. When System Proxy &
-//!    TUN are both off and Clash fails repeatedly (e.g. expired airport), applies a short cooldown
-//!    so direct sites don't stall on every request while automatically re-probing later.
+//! 4. **Seamless direct fallback + adaptive backoff**: when Clash is absent, closed, returns
+//!    502/503/504/timeout, or replies with optimistic `200 Connection established` and then drops
+//!    with 0 upstream bytes (real Clash/mihomo lazy-dial failure on a dead/expired node), replays
+//!    the buffered idempotent initial flight (TLS ClientHello / safe HTTP GET/HEAD/OPTIONS)
+//!    directly for non-protected public sites. When System Proxy & TUN are both off and Clash
+//!    fails while direct succeeds, applies a short cooldown (cleared immediately if System Proxy
+//!    or TUN is re-enabled) so requests don't stall on every call while automatically re-probing.
 
 use std::fs::{self, OpenOptions};
 use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
@@ -52,13 +55,16 @@ use crate::sys_fast::{self, FileStamp};
 use crate::window_mgmt::resolve_macos_app_bundle_root;
 
 const MAX_HEADER_BYTES: usize = 32 * 1024;
+const MAX_CONNECT_REPLAY_BYTES: usize = 32 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 512;
 const CLASH_CACHE_TTL: Duration = Duration::from_secs(2);
 const DAEMON_CACHE_TTL: Duration = Duration::from_secs(2);
 const CLASH_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const CLASH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
+const CLASH_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(10);
 const CLASH_SOFT_OFF_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 const CLASH_SOFT_OFF_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+const CLASH_SOFT_OFF_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(6);
 const CLASH_SOFT_OFF_BACKOFF_TTL: Duration = Duration::from_secs(30);
 const CLASH_SOFT_OFF_FAIL_THRESHOLD: u32 = 2;
 const DIRECT_DNS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -817,49 +823,63 @@ pub fn is_blocked_resolved_ip(ip: IpAddr, allow_loopback_for_test: bool) -> bool
 }
 
 async fn resolve_live_clash(cfg: &RelayConfig) -> Option<ResolvedClash> {
-    if let Ok(b) = cfg.backoff.lock() {
-        if b.should_skip(Instant::now()) {
-            return None;
-        }
-    }
-    if cfg.allow_loopback_for_test {
+    let resolved = if cfg.allow_loopback_for_test {
         let port = (cfg.preferred_clash_port)()
             .filter(|&p| p != 0 && p != cfg.relay_port && !(cfg.is_hub_port)(p))?;
-        return Some(ResolvedClash {
-            port,
-            soft_disabled: (cfg.is_clash_soft_disabled)(),
-        });
-    }
-    let lock = LIVE_CLASH_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(g) = lock.lock() {
-        if let Some((at, resolved)) = *g {
-            if at.elapsed() < CLASH_CACHE_TTL {
-                return resolved;
-            }
-        }
-    }
-    let cfg_bg = cfg.clone();
-    let detected = tokio::task::spawn_blocking(move || {
-        // Always use a live listening Clash port (e.g. :7897) even if macOS System Proxy & TUN are
-        // both switched off: many users keep Clash open for selective proxy (`proxy_on` / Isola).
-        // `soft_disabled` only tunes timeouts and enables failure backoff if Clash's airport is dead.
-        let valid_upstream =
-            |p: u16| p != 0 && p != cfg_bg.relay_port && !(cfg_bg.is_hub_port)(p);
-        let port = (cfg_bg.preferred_clash_port)()
-            .filter(|&p| valid_upstream(p) && crate::storage::is_port_listening(p))
-            .or_else(|| crate::installer::detect_clash_local().filter(|&p| valid_upstream(p)))?;
         Some(ResolvedClash {
             port,
-            soft_disabled: (cfg_bg.is_clash_soft_disabled)(),
+            soft_disabled: (cfg.is_clash_soft_disabled)(),
         })
-    })
-    .await
-    .ok()
-    .flatten();
-    if let Ok(mut g) = lock.lock() {
-        *g = Some((Instant::now(), detected));
+    } else {
+        let lock = LIVE_CLASH_CACHE.get_or_init(|| Mutex::new(None));
+        let cached = lock.lock().ok().and_then(|g| {
+            g.and_then(|(at, res)| (at.elapsed() < CLASH_CACHE_TTL).then_some(res))
+        });
+        if let Some(res) = cached {
+            res
+        } else {
+            let cfg_bg = cfg.clone();
+            let detected = tokio::task::spawn_blocking(move || {
+                // Always use a live listening Clash port (e.g. :7897) even if macOS System Proxy &
+                // TUN are both switched off: many users keep Clash open for selective proxy
+                // (`proxy_on` / Isola). `soft_disabled` only tunes timeouts and enables failure
+                // backoff if Clash's airport is dead.
+                let valid_upstream =
+                    |p: u16| p != 0 && p != cfg_bg.relay_port && !(cfg_bg.is_hub_port)(p);
+                let port = (cfg_bg.preferred_clash_port)()
+                    .filter(|&p| valid_upstream(p) && crate::storage::is_port_listening(p))
+                    .or_else(|| {
+                        crate::installer::detect_clash_local().filter(|&p| valid_upstream(p))
+                    })?;
+                Some(ResolvedClash {
+                    port,
+                    soft_disabled: (cfg_bg.is_clash_soft_disabled)(),
+                })
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Ok(mut g) = lock.lock() {
+                *g = Some((Instant::now(), detected));
+            }
+            detected
+        }
+    }?;
+
+    if resolved.soft_disabled {
+        if let Ok(b) = cfg.backoff.lock() {
+            if b.should_skip(Instant::now()) {
+                return None;
+            }
+        }
+    } else if let Ok(mut b) = cfg.backoff.lock() {
+        // User re-enabled System Proxy or TUN in Clash Verge -> clear soft-off backoff immediately.
+        if b.skip_until.is_some() {
+            b.record_success();
+        }
     }
-    detected
+
+    Some(resolved)
 }
 
 fn bind_relay_listener(port_override: Option<u16>) -> Option<(StdTcpListener, u16)> {
@@ -1278,6 +1298,244 @@ fn record_clash_failure(cfg: &RelayConfig, soft_disabled: bool, immediate_backof
     }
 }
 
+/// Whether initial client bytes buffered after Clash's optimistic `200 Connection Established`
+/// can be safely replayed onto a fresh direct TCP connection if Clash drops with 0 upstream bytes.
+fn is_replayable_connect_initial_flight(buf: &[u8]) -> bool {
+    if buf.is_empty() {
+        return true;
+    }
+    // TLS Handshake ClientHello (ContentType=0x16, LegacyVersion=0x03 0x00..=0x04,
+    // HandshakeType=0x01). Strictly read-only/idempotent; no encrypted HTTP request has been sent.
+    if buf.len() >= 6 && buf[0] == 0x16 && buf[1] == 0x03 && buf[2] <= 0x04 && buf[5] == 0x01 {
+        return true;
+    }
+    // Plain HTTP tunneled over CONNECT (e.g. sing-box's `http` outbound tunnels port-80 HTTP
+    // through CONNECT). Replay only strictly idempotent methods with complete buffered bodies.
+    if let Some(pos) = find_header_end(buf) {
+        if let Ok(head_str) = std::str::from_utf8(&buf[..pos + 4]) {
+            let method = head_str
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().next())
+                .unwrap_or("");
+            let leftover_len = buf.len().saturating_sub(pos + 4);
+            return is_plain_http_retry_safe(method, head_str, leftover_len);
+        }
+    }
+    false
+}
+
+enum FirstByteOutcome {
+    UpstreamLive,
+    ClientClosed,
+    UpstreamFailedBeforeFirstByte,
+}
+
+/// Bridge an already-accepted (`200 Connection Established`) Clash CONNECT tunnel while guarding
+/// against Clash/mihomo's lazy-dial behavior: mihomo replies `200` immediately before dialing the
+/// upstream proxy node, then drops with 0 bytes (EOF) after ~5s if the node/subscription is dead.
+///
+/// Until Clash returns at least 1 byte from the remote server, we keep a bounded copy of the
+/// client's initial flight (e.g. TLS ClientHello or safe HTTP GET/HEAD/OPTIONS). If Clash drops
+/// or times out with 0 bytes, we transparently reconnect directly, replay the initial flight, and
+/// record the Clash failure so dead soft-disabled Clash enters cooldown instead of stalling every
+/// subsequent request.
+async fn relay_optimistic_connect_tunnel(
+    mut client: TcpStream,
+    mut upstream: TcpStream,
+    cfg: &RelayConfig,
+    host: &str,
+    port: u16,
+    soft_disabled: bool,
+    leftover: &[u8],
+) -> Result<(), ()> {
+    let first_byte_timeout = if soft_disabled {
+        CLASH_SOFT_OFF_FIRST_BYTE_TIMEOUT
+    } else {
+        CLASH_FIRST_BYTE_TIMEOUT
+    };
+
+    let mut replay_buf: Vec<u8> = Vec::new();
+    let mut replayable = true;
+    let mut saw_client_data = false;
+    let mut client_eof = false;
+    let mut first_byte_deadline: Option<tokio::time::Instant> = None;
+    let mut preset_outcome: Option<FirstByteOutcome> = None;
+
+    if !leftover.is_empty() {
+        saw_client_data = true;
+        first_byte_deadline = Some(tokio::time::Instant::now() + first_byte_timeout);
+        if leftover.len() <= MAX_CONNECT_REPLAY_BYTES {
+            replay_buf.extend_from_slice(leftover);
+        } else {
+            replayable = false;
+        }
+        if upstream.write_all(leftover).await.is_err() {
+            preset_outcome = Some(FirstByteOutcome::UpstreamFailedBeforeFirstByte);
+        }
+    }
+
+    let outcome = if let Some(o) = preset_outcome {
+        o
+    } else {
+        let mut up_buf = [0u8; 4096];
+        let mut cli_buf = [0u8; 4096];
+        loop {
+            tokio::select! {
+                biased;
+                res = upstream.read(&mut up_buf) => {
+                    match res {
+                        Ok(n) if n > 0 => {
+                            record_clash_success(cfg);
+                            if client.write_all(&up_buf[..n]).await.is_err() {
+                                break FirstByteOutcome::ClientClosed;
+                            }
+                            break FirstByteOutcome::UpstreamLive;
+                        }
+                        _ => break FirstByteOutcome::UpstreamFailedBeforeFirstByte,
+                    }
+                }
+                _ = async {
+                    match first_byte_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    break FirstByteOutcome::UpstreamFailedBeforeFirstByte;
+                }
+                res = client.read(&mut cli_buf), if !client_eof => {
+                    match res {
+                        Ok(0) => {
+                            client_eof = true;
+                            if !saw_client_data {
+                                break FirstByteOutcome::ClientClosed;
+                            }
+                            let _ = upstream.shutdown().await;
+                        }
+                        Err(_) => break FirstByteOutcome::ClientClosed,
+                        Ok(n) => {
+                            if !saw_client_data {
+                                saw_client_data = true;
+                                first_byte_deadline =
+                                    Some(tokio::time::Instant::now() + first_byte_timeout);
+                            }
+                            if replayable {
+                                if replay_buf.len() + n <= MAX_CONNECT_REPLAY_BYTES {
+                                    replay_buf.extend_from_slice(&cli_buf[..n]);
+                                } else {
+                                    replayable = false;
+                                    replay_buf.clear();
+                                }
+                            }
+                            if upstream.write_all(&cli_buf[..n]).await.is_err() {
+                                break FirstByteOutcome::UpstreamFailedBeforeFirstByte;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    match outcome {
+        FirstByteOutcome::UpstreamLive => {
+            drop(replay_buf);
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            return Ok(());
+        }
+        FirstByteOutcome::ClientClosed => {
+            return Ok(());
+        }
+        FirstByteOutcome::UpstreamFailedBeforeFirstByte => {
+            drop(upstream);
+        }
+    }
+
+    if !replayable || !is_replayable_connect_initial_flight(&replay_buf) {
+        record_clash_failure(cfg, soft_disabled, false);
+        let _ = client.shutdown().await;
+        return Ok(());
+    }
+
+    let Ok(mut direct) = connect_direct_verified(host, port, cfg.allow_loopback_for_test).await
+    else {
+        record_clash_failure(cfg, soft_disabled, false);
+        let _ = client.shutdown().await;
+        return Ok(());
+    };
+
+    if !replay_buf.is_empty() && direct.write_all(&replay_buf).await.is_err() {
+        record_clash_failure(cfg, soft_disabled, false);
+        let _ = client.shutdown().await;
+        return Ok(());
+    }
+    if client_eof {
+        let _ = direct.shutdown().await;
+    }
+
+    if replay_buf.is_empty() {
+        record_clash_failure(cfg, soft_disabled, false);
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut direct).await;
+        return Ok(());
+    }
+
+    // Confirm the direct fallback actually returns application bytes (e.g. TLS ServerHello) so we
+    // only trip immediate soft-off backoff when Clash is demonstrably broken on a directly
+    // reachable host (never when direct itself is blocked/reset).
+    let mut dir_buf = [0u8; 4096];
+    let mut cli_buf = [0u8; 4096];
+    let direct_deadline = tokio::time::Instant::now() + DIRECT_CONNECT_TIMEOUT;
+    let direct_live = loop {
+        tokio::select! {
+            biased;
+            res = direct.read(&mut dir_buf) => {
+                match res {
+                    Ok(n) if n > 0 => {
+                        if client.write_all(&dir_buf[..n]).await.is_err() {
+                            record_clash_failure(cfg, soft_disabled, true);
+                            return Ok(());
+                        }
+                        break true;
+                    }
+                    _ => break false,
+                }
+            }
+            _ = tokio::time::sleep_until(direct_deadline) => {
+                break false;
+            }
+            res = client.read(&mut cli_buf), if !client_eof => {
+                match res {
+                    Ok(0) => {
+                        client_eof = true;
+                        let _ = direct.shutdown().await;
+                    }
+                    Err(_) => {
+                        record_clash_failure(cfg, soft_disabled, false);
+                        return Ok(());
+                    }
+                    Ok(n) => {
+                        if direct.write_all(&cli_buf[..n]).await.is_err() {
+                            break false;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    drop(replay_buf);
+    if direct_live {
+        // Clash dropped with 0 bytes while direct succeeded -> immediately enter soft-off cooldown
+        // so subsequent requests don't stall on the dead Clash node for 5s each.
+        record_clash_failure(cfg, soft_disabled, true);
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut direct).await;
+    } else {
+        record_clash_failure(cfg, soft_disabled, false);
+        let _ = client.shutdown().await;
+    }
+    Ok(())
+}
+
 async fn handle_connect(
     mut client: TcpStream,
     cfg: &RelayConfig,
@@ -1317,23 +1575,33 @@ async fn handle_connect(
                     {
                         match parse_http_status_code(&resp_head) {
                             Some(200..=299) => {
-                                record_clash_success(cfg);
                                 if client.write_all(&resp_head).await.is_err() {
                                     return Ok(());
                                 }
-                                if !resp_extra.is_empty()
-                                    && client.write_all(&resp_extra).await.is_err()
-                                {
+                                if !resp_extra.is_empty() {
+                                    record_clash_success(cfg);
+                                    if client.write_all(&resp_extra).await.is_err() {
+                                        return Ok(());
+                                    }
+                                    if !leftover.is_empty()
+                                        && upstream.write_all(leftover).await.is_err()
+                                    {
+                                        return Ok(());
+                                    }
+                                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream)
+                                        .await;
                                     return Ok(());
                                 }
-                                if !leftover.is_empty()
-                                    && upstream.write_all(leftover).await.is_err()
-                                {
-                                    return Ok(());
-                                }
-                                let _ =
-                                    tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-                                return Ok(());
+                                return relay_optimistic_connect_tunnel(
+                                    client,
+                                    upstream,
+                                    cfg,
+                                    &host,
+                                    port,
+                                    clash.soft_disabled,
+                                    leftover,
+                                )
+                                .await;
                             }
                             Some(403 | 407) => {
                                 // Respect explicit Clash REJECT / auth challenge.
@@ -1904,6 +2172,230 @@ mod tests {
             clash_hits.load(Ordering::Acquire),
             hits_after_trip,
             "soft-disabled backoff must skip dead Clash without stalling"
+        );
+
+        let _ = stop_tx.send(true);
+    }
+
+    #[test]
+    fn replayable_connect_initial_flight_classifier_handles_tls_and_http_safely() {
+        assert!(is_replayable_connect_initial_flight(&[]));
+        // TLS 1.2 / 1.3 ClientHello record (0x16 0x03 0x01 len_hi len_lo 0x01 ...)
+        assert!(is_replayable_connect_initial_flight(&[
+            0x16, 0x03, 0x01, 0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0x00
+        ]));
+        assert!(is_replayable_connect_initial_flight(&[
+            0x16, 0x03, 0x03, 0x00, 0x05, 0x01, 0x00
+        ]));
+        // TLS ApplicationData (0x17) or ServerHello (0x02) must NOT be classified as ClientHello
+        assert!(!is_replayable_connect_initial_flight(&[
+            0x17, 0x03, 0x03, 0x00, 0x05, 0x01, 0x00
+        ]));
+        assert!(!is_replayable_connect_initial_flight(&[
+            0x16, 0x03, 0x03, 0x00, 0x05, 0x02, 0x00
+        ]));
+        // Tunneled plain HTTP safe methods
+        assert!(is_replayable_connect_initial_flight(
+            b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        ));
+        assert!(is_replayable_connect_initial_flight(
+            b"HEAD /health HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        ));
+        // Non-idempotent plain HTTP POST must NOT be replayed
+        assert!(!is_replayable_connect_initial_flight(
+            b"POST /repos HTTP/1.1\r\nHost: example.com\r\nContent-Length: 2\r\n\r\n{}"
+        ));
+        // Arbitrary opaque binary protocol must NOT be replayed
+        assert!(!is_replayable_connect_initial_flight(b"SSH-2.0-OpenSSH_9.0\r\n"));
+    }
+
+    #[tokio::test]
+    async fn optimistic_connect_200_then_eof_falls_back_directly_and_clears_backoff_when_reenabled()
+    {
+        // Direct target server that distinguishes TLS ClientHello vs HTTP requests
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let direct_hits_srv = direct_hits.clone();
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = target_listener.accept().await else {
+                    break;
+                };
+                let hits = direct_hits_srv.clone();
+                tokio::spawn(async move {
+                    hits.fetch_add(1, Ordering::AcqRel);
+                    let mut buf = [0u8; 512];
+                    if let Ok(n) = s.read(&mut buf).await {
+                        if n >= 6 && buf[0] == 0x16 && buf[5] == 0x01 {
+                            let _ = s.write_all(b"DIRECT_TLS_OK").await;
+                        } else {
+                            let _ = s
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nDIRECT_HTTP_OK",
+                                )
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        // Mock real Clash/mihomo lazy-dial CONNECT: ALWAYS replies 200 Connection established first!
+        // When `clash_dead` is true, reads ClientHello then closes with 0 bytes (EOF), just like
+        // an expired/dead Clash airport node.
+        let clash_dead = Arc::new(AtomicBool::new(true));
+        let clash_dead_srv = clash_dead.clone();
+        let clash_hits = Arc::new(AtomicUsize::new(0));
+        let clash_hits_srv = clash_hits.clone();
+        let clash_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let clash_port = clash_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = clash_listener.accept().await else {
+                    break;
+                };
+                let dead = clash_dead_srv.load(Ordering::Acquire);
+                let hits = clash_hits_srv.clone();
+                tokio::spawn(async move {
+                    hits.fetch_add(1, Ordering::AcqRel);
+                    let Some((head, _)) = read_http_head(&mut s).await else {
+                        return;
+                    };
+                    if !String::from_utf8_lossy(&head).starts_with("CONNECT ") {
+                        return;
+                    }
+                    // Optimistic 200 before dialing upstream node (real mihomo behavior)
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        .await;
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf).await;
+                    if dead {
+                        // Drop TCP with 0 bytes returned (EOF)
+                        let _ = s.shutdown().await;
+                    } else {
+                        let _ = s.write_all(b"VIA_CLASH_TLS_OK").await;
+                    }
+                });
+            }
+        });
+
+        let soft_disabled = Arc::new(AtomicBool::new(true));
+        let soft_disabled_cfg = soft_disabled.clone();
+        let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_port = relay_listener.local_addr().unwrap().port();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let cfg = RelayConfig {
+            relay_port,
+            preferred_clash_port: Arc::new(move || Some(clash_port)),
+            is_hub_port: Arc::new(|_| false),
+            is_clash_soft_disabled: Arc::new(move || soft_disabled_cfg.load(Ordering::Acquire)),
+            backoff: Arc::new(Mutex::new(ClashBackoff::default())),
+            allow_loopback_for_test: true,
+        };
+        tokio::spawn(serve_listener(relay_listener, cfg, stop_rx));
+
+        let fake_client_hello = [0x16u8, 0x03, 0x01, 0x00, 0x08, 0x01, 0x00, 0x00, 0x04, 1, 2, 3, 4];
+
+        // 1. First HTTPS request hits dead Clash (optimistic 200 -> 0-byte EOF) -> transparently
+        //    replays ClientHello to direct target and succeeds on the very first attempt!
+        {
+            let mut c = TcpStream::connect(("127.0.0.1", relay_port)).await.unwrap();
+            let req = format!(
+                "CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\n\r\n"
+            );
+            c.write_all(req.as_bytes()).await.unwrap();
+            let (resp_head, _) = read_http_head(&mut c).await.unwrap();
+            assert_eq!(parse_http_status_code(&resp_head), Some(200));
+            c.write_all(&fake_client_hello).await.unwrap();
+            let mut body = Vec::new();
+            c.read_to_end(&mut body).await.unwrap();
+            assert_eq!(body, b"DIRECT_TLS_OK");
+        }
+        assert_eq!(clash_hits.load(Ordering::Acquire), 1);
+
+        // 2. Second request during soft-disabled backoff skips dead Clash completely (0 extra hits)
+        {
+            let mut c = TcpStream::connect(("127.0.0.1", relay_port)).await.unwrap();
+            let req = format!(
+                "CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\n\r\n"
+            );
+            c.write_all(req.as_bytes()).await.unwrap();
+            let (resp_head, _) = read_http_head(&mut c).await.unwrap();
+            assert_eq!(parse_http_status_code(&resp_head), Some(200));
+            c.write_all(&fake_client_hello).await.unwrap();
+            let mut body = Vec::new();
+            c.read_to_end(&mut body).await.unwrap();
+            assert_eq!(body, b"DIRECT_TLS_OK");
+        }
+        assert_eq!(
+            clash_hits.load(Ordering::Acquire),
+            1,
+            "verified direct fallback after Clash 0-byte EOF must trip soft-off backoff immediately"
+        );
+
+        // 3. User re-enables System Proxy in Clash Verge (soft_disabled=false) with a healthy node
+        //    -> backoff clears immediately and request goes via Clash again!
+        clash_dead.store(false, Ordering::Release);
+        soft_disabled.store(false, Ordering::Release);
+        {
+            let mut c = TcpStream::connect(("127.0.0.1", relay_port)).await.unwrap();
+            let req = format!(
+                "CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\n\r\n"
+            );
+            c.write_all(req.as_bytes()).await.unwrap();
+            let (resp_head, _) = read_http_head(&mut c).await.unwrap();
+            assert_eq!(parse_http_status_code(&resp_head), Some(200));
+            c.write_all(&fake_client_hello).await.unwrap();
+            let mut body = Vec::new();
+            c.read_to_end(&mut body).await.unwrap();
+            assert_eq!(body, b"VIA_CLASH_TLS_OK");
+        }
+        assert_eq!(clash_hits.load(Ordering::Acquire), 2);
+
+        // 4. Even when System Proxy is ON (soft_disabled=false), if Clash's node dies mid-session:
+        //    - Tunneled plain HTTP GET (as sent by sing-box) transparently falls back to direct
+        //    - Non-idempotent plain HTTP POST is NOT replayed to direct (zero extra direct hits)
+        clash_dead.store(true, Ordering::Release);
+        let direct_before_get = direct_hits.load(Ordering::Acquire);
+        {
+            let mut c = TcpStream::connect(("127.0.0.1", relay_port)).await.unwrap();
+            let req = format!(
+                "CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\n\r\n"
+            );
+            c.write_all(req.as_bytes()).await.unwrap();
+            let (resp_head, _) = read_http_head(&mut c).await.unwrap();
+            assert_eq!(parse_http_status_code(&resp_head), Some(200));
+            c.write_all(b"GET /check HTTP/1.1\r\nHost: test\r\n\r\n")
+                .await
+                .unwrap();
+            let mut body = Vec::new();
+            c.read_to_end(&mut body).await.unwrap();
+            assert!(String::from_utf8_lossy(&body).ends_with("DIRECT_HTTP_OK"));
+        }
+        assert_eq!(direct_hits.load(Ordering::Acquire), direct_before_get + 1);
+
+        let direct_before_post = direct_hits.load(Ordering::Acquire);
+        {
+            let mut c = TcpStream::connect(("127.0.0.1", relay_port)).await.unwrap();
+            let req = format!(
+                "CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\n\r\n"
+            );
+            c.write_all(req.as_bytes()).await.unwrap();
+            let (resp_head, _) = read_http_head(&mut c).await.unwrap();
+            assert_eq!(parse_http_status_code(&resp_head), Some(200));
+            c.write_all(b"POST /mutate HTTP/1.1\r\nHost: test\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            let mut body = Vec::new();
+            c.read_to_end(&mut body).await.unwrap();
+            assert!(body.is_empty(), "non-idempotent plain HTTP POST must not be replayed");
+        }
+        assert_eq!(
+            direct_hits.load(Ordering::Acquire),
+            direct_before_post,
+            "direct server must never receive a replayed plain HTTP POST"
         );
 
         let _ = stop_tx.send(true);
